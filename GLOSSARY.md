@@ -1,0 +1,63 @@
+# Reelign glossary
+
+[Product scope](README.md) · [Decisions](DECISIONS.md) · [Engineering plan](DESIGN.md)
+
+The library tracks how well existing subtitles fit a particular recording. These terms separate the title people browse from the files and timing evidence the application checks.
+
+## Library
+
+### Library root
+
+A folder the user chooses, including a mounted network share. A server can describe the same files under a different path.
+
+### Item
+
+One movie or one episode. A season or series groups episodes and counts each episode once.
+
+### Edition
+
+A specific video file for an item. Two files can represent the same cut and still need separate timing checks.
+
+### Reference
+
+The timing evidence for an edition and selected audio track, derived from a reliable dialogue subtitle or from audio activity.
+
+## Subtitles
+
+### Target
+
+One desired output track. A target can allow several alternatives in preference order, while two targets request two independent tracks.
+
+### Bilingual subtitle
+
+One track containing dialogue in two languages. Two independently selectable tracks are separate targets.
+
+### Candidate
+
+An existing subtitle under consideration for a target, with its original contents and source recorded.
+
+### Cue
+
+A timed subtitle entry with a start, an end and text. A cue may contain several lines.
+
+### Timing map
+
+A rule that converts a candidate's cue times to the edition's timeline. It may change at verified edit points.
+
+### Sidecar
+
+A subtitle file stored alongside its video. An embedded track lives inside the video file.
+
+## Decisions
+
+### Check
+
+An assessment of one edition and one target against the selected reference. A result applies only while its inputs and rules remain current.
+
+### Review
+
+A decision reserved for a person because the proposed match, correction or destination is uncertain.
+
+### Publication
+
+A verified write of a specific subtitle to its destination. A completed check can require review or find no match without publishing anything.
