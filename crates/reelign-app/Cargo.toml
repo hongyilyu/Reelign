@@ -11,8 +11,10 @@ workspace = true
 dirs = "6"
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 reelign-core.workspace = true
-thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs"] }
-
-[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "process", "time", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+webrtc-vad = "0.4"

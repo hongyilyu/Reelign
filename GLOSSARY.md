@@ -20,7 +20,7 @@ A specific video file for an item. Two files can represent the same cut and stil
 
 ### Reference
 
-The timing evidence for an edition and selected audio track, derived from a reliable dialogue subtitle or from audio activity.
+The timing evidence for an edition and selected audio track, derived from speech activity in the video.
 
 ## Subtitles
 

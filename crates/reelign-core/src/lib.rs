@@ -1,10 +1,15 @@
-//! Library concepts and check progress, independent of storage and the desktop.
+//! Subtitle cues, library concepts and check progress, independent of storage and the desktop.
 
 #![deny(missing_docs)]
 
 use std::path::PathBuf;
 
-use reelign_align::Alignment;
+mod srt;
+
+pub use reelign_align::{
+    Alignment, Fit, ReviewReason, Section, SpeechFit, SpeechTrack, assess, compare, review_sections,
+};
+pub use srt::{Cue, SrtError, parse_srt};
 
 /// A folder chosen by the user. Its record survives a disconnected mount.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +64,6 @@ pub fn item_status(checks: &[Check]) -> ItemStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reelign_align::ReviewReason;
 
     #[test]
     fn active_work_precedes_blocked_then_waiting() {

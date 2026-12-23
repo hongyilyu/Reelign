@@ -1,0 +1,366 @@
+//! Local, bounded media decoding. Only the speech decisions survive a batch.
+
+use std::{
+    io::{self, BufReader, Read},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
+
+use reelign_core::SpeechTrack;
+use serde::Deserialize;
+use tokio::{
+    io::AsyncReadExt,
+    process::{ChildStdout, Command},
+    runtime::Handle,
+    task::spawn_blocking,
+    time::timeout,
+};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use webrtc_vad::{SampleRate, Vad, VadMode};
+
+use crate::{Backend, Comparison, comparison, discovery};
+pub(super) mod subtitles;
+
+/// A local video and the audio stream to use as its timing source.
+#[derive(Clone, Debug)]
+pub struct Video {
+    path: PathBuf,
+    tracks: Vec<Stream>,
+    selected: usize,
+    nearby: Vec<PathBuf>,
+    subtitles: Vec<Stream>,
+    start_ms: i64,
+    pub(super) duration_ms: Option<u32>,
+}
+
+impl Video {
+    /// File selected by the user.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Matching SRTs beside the video and in its subtitle folders.
+    pub fn nearby(&self) -> &[PathBuf] {
+        &self.nearby
+    }
+
+    /// Total local and readable embedded subtitle candidates.
+    pub fn found_count(&self) -> usize {
+        self.nearby.len() + self.subtitles.iter().filter(|s| s.text_track()).count()
+    }
+
+    /// Audio track number, language and title, when present in the container.
+    pub fn audio_label(&self) -> String {
+        let stream = &self.tracks[self.selected];
+        let mut label = format!("Audio {} of {}", self.selected + 1, self.tracks.len());
+        for part in [stream.tags.language(), stream.tags.title.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if !part.is_empty() && part != "und" {
+                label.push_str(" · ");
+                label.push_str(part);
+            }
+        }
+        label
+    }
+
+    /// Whether the user can switch between different streams.
+    pub fn multiple_tracks(&self) -> bool {
+        self.tracks.len() > 1
+    }
+
+    /// Move to the next audio stream in container order.
+    pub fn next_track(&mut self) {
+        self.selected = (self.selected + 1) % self.tracks.len();
+    }
+}
+
+#[derive(Deserialize)]
+struct Probe {
+    streams: Vec<Stream>,
+    #[serde(default)]
+    format: Format,
+}
+
+#[derive(Default, Deserialize)]
+struct Format {
+    format_name: Option<String>,
+    duration: Option<String>,
+    start_time: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Stream {
+    index: u32,
+    codec_type: String,
+    codec_name: Option<String>,
+    #[serde(default)]
+    tags: Tags,
+    #[serde(default)]
+    disposition: Disposition,
+}
+
+#[derive(Default, Clone, Debug, Deserialize)]
+struct Tags {
+    language: Option<String>,
+    title: Option<String>,
+}
+
+impl Tags {
+    fn language(&self) -> Option<&str> {
+        self.language.as_deref().filter(|code| {
+            !code.is_empty()
+                && *code != "und"
+                && code.len() <= 12
+                && code.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    }
+}
+
+#[derive(Default, Clone, Debug, Deserialize)]
+#[serde(default)]
+struct Disposition {
+    default: u8,
+    attached_pic: u8,
+    forced: u8,
+}
+
+impl Backend {
+    /// Read container metadata without decoding the movie.
+    pub fn open_video(&self, path: PathBuf) -> impl Future<Output = Result<Video, String>> + use<> {
+        self.background(probe(path))
+    }
+
+    /// Detect speech once on the chosen stream and compare all selected SRTs to it.
+    /// Dropping the future stops the decoder. No media or subtitle is modified.
+    pub fn sync_video(
+        &self,
+        video: Video,
+        paths: Vec<PathBuf>,
+    ) -> impl Future<Output = Result<Comparison, String>> + use<> {
+        self.background(async move {
+            let metadata = tokio::fs::metadata(&video.path)
+                .await
+                .map_err(|err| err.to_string())?;
+            if !metadata.is_file() {
+                return Err("Choose a local video file.".into());
+            }
+            let id = (metadata.dev(), metadata.ino());
+            let track = decode(&video).await?;
+            let extra = subtitles::read(&video).await;
+            // Blocking tasks cannot be aborted once started. Stop between files.
+            let stop = CancellationToken::new();
+            let _guard = stop.clone().drop_guard();
+            spawn_blocking(move || comparison::from_speech(video, id, paths, track, extra, stop))
+                .await
+                .map_err(|e| format!("Comparison stopped ({e})"))
+        })
+    }
+
+    fn background<T: Send + 'static, F: Future<Output = Result<T, String>> + Send + 'static>(
+        &self,
+        job: F,
+    ) -> impl Future<Output = Result<T, String>> + use<T, F> {
+        let handle = AbortOnDropHandle::new(self.runtime.spawn(job));
+        async move {
+            handle
+                .await
+                .map_err(|e| format!("Media analysis stopped ({e})"))?
+        }
+    }
+}
+
+// Only allow local media containers, never playlists or network protocols.
+fn media_command(tool: &str) -> Command {
+    let mut cmd = Command::new(tool);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-format_whitelist",
+            "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpeg,mpegts,asf,flv,ogg",
+        ]);
+    cmd
+}
+
+async fn probe(path: PathBuf) -> Result<Video, String> {
+    // Keep the selected name and directory for symlinks and relative arguments.
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    if !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
+        return Err("Choose a readable local video file.".into());
+    }
+    let file = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|err| err.to_string())?;
+    let mut cmd = media_command("ffprobe");
+    cmd.args([
+        "-show_entries",
+        "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default,attached_pic,forced:format=format_name,duration,start_time",
+        "-of", "json", "-i",
+    ]).arg(file);
+    let output = timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| "Reading the video timed out.")?
+        .map_err(|e| format!("Cannot start ffprobe. Install FFmpeg and check your PATH ({e})."))?;
+    if !output.status.success() {
+        return Err(
+            "Cannot read this video. Choose a local movie or episode such as MP4 or MKV.".into(),
+        );
+    }
+    let Probe {
+        mut streams,
+        format,
+    } = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Could not read the video's stream information.")?;
+    if !streams
+        .iter()
+        .any(|s| s.codec_type == "video" && s.disposition.attached_pic == 0)
+    {
+        return Err("Choose a movie or episode with a video track.".into());
+    }
+    let subtitles = streams
+        .iter()
+        .filter(|s| s.codec_type == "subtitle" && s.disposition.forced == 0)
+        .cloned()
+        .collect();
+    streams.retain(|s| s.codec_type == "audio");
+    if streams.is_empty() {
+        return Err("This video has no audio track. Choose a video with dialogue.".into());
+    }
+    let selected = streams
+        .iter()
+        .position(|s| s.disposition.default != 0)
+        .unwrap_or(0);
+    let lookup = path.clone();
+    let nearby = spawn_blocking(move || discovery::nearby(&lookup))
+        .await
+        .map_err(|e| e.to_string())?;
+    let start_ms = format
+        .start_time
+        .and_then(|s| subtitles::milliseconds(&s))
+        .unwrap_or(0);
+    let duration_ms = format
+        .duration
+        .and_then(|s| subtitles::milliseconds(&s))
+        // Matroska stores the end timestamp on the container timeline.
+        .map(|end| {
+            if format.format_name.as_deref() == Some("matroska,webm") {
+                end - start_ms
+            } else {
+                end
+            }
+        })
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&v| v > 0);
+    Ok(Video {
+        nearby,
+        subtitles,
+        start_ms,
+        duration_ms,
+        path,
+        tracks: streams,
+        selected,
+    })
+}
+
+const READ_TIMEOUT: Duration = Duration::from_secs(90);
+
+// WebRTC runs on a blocking worker. Bound each pipe read so a stalled
+// mount cannot hang analysis, without timing out a slow but active transfer.
+struct AudioPipe(ChildStdout);
+
+impl Read for AudioPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Handle::current().block_on(timeout(READ_TIMEOUT, self.0.read(buf)))?
+    }
+}
+
+async fn decode(video: &Video) -> Result<SpeechTrack, String> {
+    let path = tokio::fs::canonicalize(&video.path)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Keep delays before the first audio packet and gaps between packets on
+    // the playback timeline. Ignoring them shifts otherwise correct subtitles.
+    let mut child = media_command("ffmpeg")
+        .args(["-nostdin", "-xerror", "-i"])
+        .arg(path)
+        .arg("-map")
+        .arg(format!("0:{}", video.tracks[video.selected].index))
+        .args([
+            "-vn",
+            "-sn",
+            "-dn",
+            "-ac",
+            "1",
+            "-af",
+            "aresample=8000:async=1:first_pts=0",
+            "-ar",
+            "8000",
+            "-f",
+            "s16le",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Cannot start ffmpeg. Install FFmpeg and check your PATH ({e})."))?;
+    let pcm = AudioPipe(
+        child
+            .stdout
+            .take()
+            .ok_or("Could not open the audio stream.")?,
+    );
+    let track = spawn_blocking(move || detect(pcm))
+        .await
+        .map_err(|e| format!("Speech analysis stopped ({e})"))??;
+    if !child.wait().await.map_err(|e| e.to_string())?.success() {
+        return Err("Could not decode the selected audio. Try another track or video.".into());
+    }
+    Ok(track)
+}
+
+fn detect(pcm: impl Read) -> Result<SpeechTrack, String> {
+    let mut reader = BufReader::new(pcm);
+    let mut vad = Vad::new_with_rate_and_mode(SampleRate::Rate8kHz, VadMode::Aggressive);
+    let mut frame = [0; 160]; // 80 signed 16-bit samples per 10 ms
+    let mut speech = Vec::new();
+    loop {
+        match reader.read_exact(&mut frame) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("Cannot read decoded audio ({e})")),
+        }
+        if speech.len() >= 12 * 3600 * 100 {
+            return Err("Choose a video shorter than 12 hours.".into());
+        }
+        let samples: [i16; 80] =
+            std::array::from_fn(|i| i16::from_le_bytes([frame[2 * i], frame[2 * i + 1]]));
+        let voice = vad
+            .is_voice_segment(&samples)
+            .map_err(|_| "Invalid audio frame.")?;
+        speech.push(voice);
+    }
+    // WebRTC keeps its speech flag on for another 60–90 ms. Trim that tail,
+    // remove isolated clicks, and bridge pauses shorter than a syllable.
+    for run in speech.chunk_by_mut(|a, b| a == b) {
+        if run[0] {
+            let keep = if run.len() < 15 { 0 } else { run.len() - 8 };
+            run[keep..].fill(false);
+        }
+    }
+    for run in speech.chunk_by_mut(|a, b| a == b) {
+        if !run[0] && run.len() <= 18 {
+            run.fill(true);
+        }
+    }
+    Ok(SpeechTrack::new(&speech))
+}
+
+#[cfg(test)]
+mod tests;

@@ -3,6 +3,14 @@
 #![deny(missing_docs)]
 
 mod catalog;
+mod comparison;
+mod discovery;
+mod review;
+pub use reelign_core::Section;
+pub use review::Review;
+mod export;
+pub use export::CopyKind;
+mod video;
 
 use std::{io, path::PathBuf, process::ExitCode};
 
@@ -17,7 +25,9 @@ use tokio::{
 };
 
 pub use catalog::Command;
-pub use reelign_core::LibraryRoot;
+pub use comparison::{Assessment, Candidate, Comparison, Evidence};
+pub use reelign_core::{Alignment, Cue, Fit, LibraryRoot, ReviewReason};
+pub use video::Video;
 
 db::migrations!(fn migrations = "database/migrations");
 
@@ -97,7 +107,7 @@ struct Request {
 /// An ordered command channel and its background Tokio runtime.
 pub struct Backend {
     requests: mpsc::Sender<Request>,
-    _runtime: Runtime,
+    runtime: Runtime,
 }
 
 impl Backend {
@@ -123,10 +133,25 @@ impl Backend {
                 let _ = reply.send(result);
             }
         });
-        Ok(Self {
-            requests,
-            _runtime: runtime,
-        })
+        Ok(Self { requests, runtime })
+    }
+
+    /// Compare local subtitles against a trusted reference without modifying any files.
+    /// Reference failures stop the comparison. Each candidate reports its own errors.
+    /// Each file may contain up to 4 MiB. Successfully parsed files, including the
+    /// reference, share a 16 MiB input budget in selection order.
+    pub fn compare(
+        &self,
+        reference: PathBuf,
+        candidates: Vec<PathBuf>,
+    ) -> impl Future<Output = Result<Comparison, String>> + use<> {
+        let runtime = self.runtime.handle().clone();
+        async move {
+            runtime
+                .spawn_blocking(move || comparison::compare(reference, candidates))
+                .await
+                .map_err(|err| format!("Subtitle comparison stopped ({err})"))?
+        }
     }
 
     /// Return the current folder list after executing a command.
@@ -149,7 +174,7 @@ mod tests {
 
     impl Backend {
         fn send(&self, command: Command) -> Snapshot {
-            self._runtime.block_on(self.execute(command))
+            self.runtime.block_on(self.execute(command))
         }
     }
 

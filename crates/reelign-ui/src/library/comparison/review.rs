@@ -1,0 +1,241 @@
+use super::{
+    ACCENT, Alignment, Candidate, Inspection, Library, MUTED, Save, Screen, button, file_header,
+    proposal, secondary_button, summary,
+};
+use gpui::{Context, Div, FontWeight, ListOffset, div, prelude::*, px, rgb};
+use reelign_app::{Assessment, Review};
+
+pub(super) fn explanation(a: &Assessment) -> String {
+    let Some(review) = &a.review else {
+        return proposal(a.alignment());
+    };
+    if let Some(rate) = review.scale_ppm() {
+        return format!(
+            "Review · Check the scale ×{:.6} and shift {:+} ms before saving.",
+            f64::from(rate) / 1_000_000.,
+            review.sections()[0].shift_ms
+        );
+    }
+    if review.edited() {
+        return if let [section] = review.sections() {
+            format!(
+                "Review · Your adjustment is {:+} ms. Check it before saving.",
+                section.shift_ms
+            )
+        } else {
+            "Review · You edited the timing. Check each section before saving.".into()
+        };
+    }
+    if let Some(source) = &review.source {
+        let n = review.sections().len();
+        if n == 1 {
+            if review.sections()[0].shift_ms == 0 && !review.trims_end(&a.cues) {
+                return format!("Review · {source} suggests no shift. Speech timing is uncertain.");
+            }
+            return format!(
+                "Review · {source} suggests a shift of {:+} ms. Check it before saving.",
+                review.sections()[0].shift_ms
+            );
+        }
+        return format!("Review · {source} · Check the shifts for all {n} sections before saving.");
+    }
+    if a.alignment() == Alignment::Review(reelign_app::ReviewReason::SpeechMismatch) {
+        return "Review · The section shifts are uncertain. Adjust all lines together or try another SRT.".into();
+    }
+    format!(
+        "{} Try a manual shift or add another SRT.",
+        proposal(a.alignment())
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Next,
+    Nudge(i32),
+    Reset,
+}
+
+impl Library {
+    fn edit_timing(&mut self, edit: Edit, cx: &mut Context<Self>) {
+        let Screen::Results {
+            inspection: Some(current),
+            comparison,
+            ..
+        } = &mut self.screen
+        else {
+            return;
+        };
+        if matches!(current.save, Save::Pending { .. }) {
+            return;
+        }
+        let Ok(a) = &mut comparison.candidates[current.candidate].result else {
+            return;
+        };
+        let Some(review) = &mut a.review else { return };
+        match edit {
+            Edit::Next => {
+                current.section = (current.section + 1) % review.sections().len();
+                current.cues.scroll_to(ListOffset {
+                    item_ix: review.sections()[current.section].first,
+                    ..Default::default()
+                });
+            }
+            Edit::Nudge(ms) => review.adjust(current.section, ms),
+            Edit::Reset => review.reset(current.section),
+        }
+        if !matches!(edit, Edit::Next) {
+            current.save = Save::Ready;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn inspection_header(
+        &self,
+        candidate: &Candidate,
+        current: &Inspection,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> (Div, String) {
+        let mut header = file_header("SRT", &candidate.path).min_h(px(41.));
+        let Ok(a) = &candidate.result else {
+            return (header, "Cannot read this file.".into());
+        };
+        let (label, valid, hint) = if let Some(review) = &a.review {
+            let status = review.validate(&a.cues);
+            let valid = status.is_ok();
+            let hint = match status {
+                Err(error) => error,
+                Ok(separated) => {
+                    let mut hint = separated.map_or_else(
+                        || "Review the timing before saving.".to_owned(),
+                        |line| format!("Check the removed overlap at line {line}."),
+                    );
+                    if review.trims_end(&a.cues) {
+                        hint.push_str(" The last line ends at the video boundary.");
+                    }
+                    hint
+                }
+            };
+            ("Save reviewed copy", valid, hint)
+        } else {
+            let valid = matches!(
+                a.alignment(),
+                Alignment::Offset(_) | Alignment::Drift { .. }
+            );
+            let hint = format!(
+                "{} entries · Scroll with ↑ ↓ or press Esc to return.",
+                a.cues.len()
+            );
+            ("Save synced copy", valid, hint)
+        };
+        if valid {
+            header = header.child(
+                button("save-copy", label)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| view.save_copy(cx))),
+            );
+        } else if a.review.is_some() {
+            header = header.child(div().text_color(rgb(MUTED)).child("Save unavailable"));
+        }
+        let mut content = div().child(header);
+        if let Some(review) = &a.review {
+            content = content.child(self.adjustments(review, current, compact, cx));
+        } else {
+            content = content.child(div().mt_2().child(summary(candidate)));
+        }
+        let hint = match &current.save {
+            Save::Ready => hint,
+            Save::Pending { .. } => "Saving a new SRT file…".into(),
+            Save::Done(path) => format!("Saved {}", path.display()),
+            Save::Error(error) => error.clone(),
+        };
+        (content, hint)
+    }
+
+    fn adjustments(
+        &self,
+        review: &Review,
+        current: &Inspection,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sections = review.sections();
+        let i = current.section;
+        let section = sections[i];
+        let last = sections
+            .get(i + 1)
+            .map_or(current.cues.item_count(), |s| s.first);
+        let label = if sections.len() > 1 {
+            let first = section.first + 1;
+            let range = if first == last {
+                format!("Line {first}")
+            } else {
+                format!("Lines {first}–{last}")
+            };
+            format!("Section {} of {} · {range}", i + 1, sections.len())
+        } else if let Some(rate) = review.scale_ppm() {
+            format!("All {last} lines · ×{:.6}", f64::from(rate) / 1_000_000.)
+        } else {
+            format!("All {last} lines")
+        };
+        let source = if review.edited() {
+            "Your adjustment"
+        } else {
+            review.source.as_deref().unwrap_or("Manual adjustment")
+        };
+        let action = |id: &'static str, text: &'static str, edit: Edit| {
+            secondary_button(id, text)
+                .px_2()
+                .py_1()
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| view.edit_timing(edit, cx)))
+        };
+        let mut controls = div()
+            .mt_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                    .when(!compact, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(source.to_owned()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(ACCENT))
+                    .child(format!("{:+} ms", section.shift_ms)),
+            );
+        if sections.len() > 1 {
+            controls = controls.child(action(
+                "next-section",
+                if i + 1 == sections.len() {
+                    "First section"
+                } else {
+                    "Next section"
+                },
+                Edit::Next,
+            ));
+        }
+        let actions = div()
+            .mt_2()
+            .flex()
+            .gap_2()
+            .items_center()
+            .child(action("earlier-second", "−1 s", Edit::Nudge(-1000)))
+            .child(action("earlier", "−50 ms", Edit::Nudge(-50)))
+            .child(action("later", "+50 ms", Edit::Nudge(50)))
+            .child(action("later-second", "+1 s", Edit::Nudge(1000)))
+            .child(action("reset", "Reset", Edit::Reset));
+        div().child(controls).child(actions)
+    }
+}

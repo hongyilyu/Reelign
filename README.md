@@ -6,30 +6,61 @@
 
 Reelign is a desktop application in development for finding and synchronizing existing subtitles across a movie and TV library.
 
-## Run the skeleton
+## Run Reelign
 
-The GPUI window can add, remember and forget readable folders, including mounted shares. Forgetting a folder removes only its catalog entry. Scanning, subtitle discovery, Plex and export are still planned.
-
-Use stable Rust with Cargo and a native build toolchain. The desktop targets macOS and Linux. On Linux, use a Wayland or X11 session with a working desktop file picker.
+Use stable Rust with Cargo and a native build toolchain. Install FFmpeg with both `ffmpeg` and `ffprobe` on your PATH. The desktop targets macOS and Linux. On Linux, use a Wayland or X11 session with a working desktop file picker.
 
 ```sh
 cargo run --locked -p reelign-ui
 ```
 
-The app boots Laravel Rust in the background and migrates a local SQLite database on startup. The database lives at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS. The folder list works without a server, a worker or Plex credentials.
+### Sync subtitles to a video
+
+1. Select **Choose video** or pass a local movie or episode path to the executable. Reelign looks beside it and in nearby `Subs` and `Subtitles` folders for matching SRTs. It also checks embedded SubRip, MOV text and WebVTT tracks. It needs no library setup or synchronized SRT.
+2. If there is one audio track and subtitles were found, analysis starts immediately. For multiple tracks, use **Next track** to select the dialogue, then **Check subtitles**. Use **Choose SRTs** when nothing matched, or **Add SRTs** to compare other releases with the same video.
+3. Select **Inspect** for a reliable match, **Review timing** for estimated section shifts or **Adjust timing** to set a delay yourself. A positive shift displays lines later. A negative shift displays them earlier.
+4. Check the proposed times and select **Save synced copy** or **Save reviewed copy**. Choose a new filename. Reelign preserves SRT text and line breaks and refuses to overwrite files. Nothing is saved automatically.
+
+### When a single correction fails
+
+A different edit can require different delays in different scenes. If there is no embedded timing guide, Reelign can use **Detected speech** to suggest a shift for one sustained change and a return to the original delay. Check the first and last lines of the section against the video before choosing **Save reviewed copy**. A short exchange, background noise or two plausible boundaries can leave the timing uncertain.
+
+For embedded text, Reelign first checks the track against speech and applies any measured correction to its timestamps. It can then use those times to suggest section shifts for another track. Blu-ray PGS image timestamps can also provide estimates for review. Reelign cannot read the words in these images or verify their timing against the dialogue. If the speed differs and every start and end matches after scaling, the preview shows a multiplier such as ×1.041667. The adjustment buttons shift the lines after scaling. Conflicting estimates leave the adjustment to you. **Next section** jumps to each change. Use the one-second and 50 ms controls to adjust the displayed range. **Reset** restores that range's original estimate. If the final line extends past the video, the preview indicates that its end will be shortened to the video runtime.
+
+When Reelign cannot identify the section shifts, **Adjust timing** applies a manual shift to the whole file. Try another file if different sections need different changes. A conflicting episode number blocks correction. Timing alone cannot confirm episode identity or translation quality. The app analyzes speech locally without transcription or translation. Music and sound effects can make speech detection unreliable. Even a good match can miss an isolated line or a brief edit. Check the timing on both sides of scene changes before saving.
+
+The automatic speech comparison covers shifts up to two minutes in either direction and one playback speed adjustment of up to 5%. It needs at least nine distinct dialogue intervals spanning 20 seconds. It checks short stretches throughout the video for matching speech starts. When the evidence is weak or a scene changes timing, the app asks you to review it. Use numbered SRT entries with comma-separated milliseconds, for example `00:00:05,200 --> 00:00:07,772`. The limits are 4 MiB per SRT and 16 MiB of successfully parsed SRTs per batch. Video size does not count toward either limit. Decoding stops after 12 hours of audio. An audio or embedded subtitle read times out after 90 seconds without data.
+
+Use Tab and Shift+Tab to move between files, Enter to inspect, arrow or page keys to scroll and Escape to return or cancel analysis.
+
+### Remember folders
+
+Select **Library** to add a local folder or mounted share. Library-wide scans, online subtitle search, automatic saving and Plex integration are planned. Forgetting a folder removes only its catalog entry. The app stores these entries in SQLite at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS.
 
 ### Development checks
 
-The [alignment fixtures](crates/reelign-align/tests/ground_truth.rs) run without a display or media files. The baseline compares already paired intervals and recovers exact constant offsets. It flags inconsistent timing for review. The first milestone below still requires real candidate matching, drift recovery and accuracy benchmarks.
+The [speech tests](crates/reelign-align/tests/speech.rs) cover timing recovery, ambiguity, silence and cuts. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video in a temporary folder, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. Run it with the following command.
 
 ```sh
-cargo test --locked -p reelign-align -p reelign-core
+cargo test --locked -p reelign-app --lib video::tests::generated_dialogue -- --ignored --nocapture
+```
+
+The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/accuracy.rs). Independent editions still need separate evaluation.
+
+```sh
+cargo test --locked -p reelign-align --test accuracy -- --nocapture
 cargo test --locked --workspace
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
-Run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` to check the SQLite queue without opening a window. The skeleton creates the queue tables. It does not dispatch media jobs yet.
+To compare the five synthetic subtitle-only tracks with [FFsubsync](https://github.com/smacke/ffsubsync) and [ALASS](https://github.com/kaegi/alass), install `ffsubsync` and `alass-cli` on your PATH and run the optional test below. The [benchmark](crates/reelign-app/tests/baselines.rs) uses temporary SRT files and reports median, 95th-percentile and maximum error across all 144 entry boundaries per track. Neither tool is needed to run Reelign.
+
+```sh
+cargo test --locked -p reelign-app --test baselines -- --ignored --nocapture
+```
+
+Run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` to check the SQLite queue without opening a window. The queue has no media jobs yet.
 
 ## What Reelign will do
 
@@ -96,9 +127,9 @@ Safety takes priority over preference. Reject a wrong episode regardless of form
 
 | Milestone | What must work before moving on |
 | --- | --- |
-| 1. Prove alignment | Compare multiple local SRT candidates for the same edition. Recover known shifts and drift, leave an aligned file untouched, and send a wrong episode or uncertain cut to review. |
+| 1. Prove alignment | Compare one or more local SRTs with the selected video’s dialogue. Recover shifts and drift, leave aligned files untouched, send suspected mismatches or cuts to review and let the user save a corrected copy. |
 | 2. Browse a real library | Scan mounted folders, navigate shows and movies, select targets, run persistent jobs, inspect cues, and resume after quitting. |
-| 3. Expand discovery | Read embedded text and local ASS/SSA, add configurable online search and connect Plex directly. A failed Plex import still leaves the folder workflow usable. |
+| 3. Expand discovery | Expand embedded format support, read local ASS/SSA, add configurable online search and connect Plex directly. A failed Plex import still leaves the folder workflow usable. |
 | 4. Enable assisted saving | Validate automatic decisions on held-out media, protect originals, verify writes on mounted shares, support undo and refresh the affected Plex item when enabled. |
 
 The MVP uses deterministic alignment throughout. It excludes playback, AI, transcription, translation, optical character recognition, plugins and additional media servers. The [engineering plan](DESIGN.md) gives the implementation and acceptance tests.
