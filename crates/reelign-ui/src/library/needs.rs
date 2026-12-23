@@ -17,8 +17,8 @@ use crate::theme::{INK, OUTLINE, PAPER, link, primary, quiet, soft, title};
 
 impl Library {
     /// The way in, from any state of the library.
-    pub(super) fn pick_link(&self, cx: &Context<Self>) -> impl IntoElement {
-        link("pick", "Some don’t need subtitles")
+    pub(super) fn tick_link(&self, cx: &Context<Self>) -> impl IntoElement {
+        link("tick", "Some don’t need subtitles")
             .cursor_pointer()
             .on_click(cx.listener(|view, _, window, cx| {
                 view.show(None, window, cx);
@@ -30,7 +30,7 @@ impl Library {
     }
 
     /// Takes the place of the headline while the map is a list to tick.
-    pub(super) fn pick_head(&self, ticked: &HashSet<i64>, narrow: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn tick_head(&self, ticked: &HashSet<i64>, narrow: bool, cx: &Context<Self>) -> Div {
         let items = self.shelf.catalog.items.iter();
         let count = items
             .filter(|item| item.editions.iter().all(|e| ticked.contains(&e.id)))
@@ -54,11 +54,13 @@ impl Library {
                     .mt_3()
                     .flex()
                     .gap_1()
-                    .child(self.action(primary("picked", "Done"), cx, |view, _, cx| {
-                        view.picked(cx);
-                    }))
                     .child(
-                        quiet("cancel-pick", "Cancel")
+                        self.action(primary("store-ticks", "Done"), cx, |view, _, cx| {
+                            view.store_ticks(cx);
+                        }),
+                    )
+                    .child(
+                        quiet("cancel-ticks", "Cancel")
                             .cursor_pointer()
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.ticked = None;
@@ -94,17 +96,10 @@ impl Library {
         )
     }
 
-    /// Only a changed tick replaces an earlier answer.
-    fn picked(&mut self, cx: &mut Context<Self>) {
+    fn store_ticks(&mut self, cx: &mut Context<Self>) {
         let ticked = self.ticked.take().unwrap_or_default();
-        let answers: Vec<_> = self
-            .shelf
-            .editions()
-            .filter(|e| ticked.contains(&e.id) != e.skipped)
-            .map(|e| (e.id, ruled(e, e.skipped)))
-            .collect();
-        let skips = answers.iter().filter(|(_, needs)| needs.nothing).count();
-        let what = match skips {
+        let answers = self.shelf.ticked(&ticked);
+        let what = match answers.iter().filter(|(_, needs)| needs.nothing).count() {
             0 => "Subtitles needed for",
             n if n == answers.len() => "No subtitles needed for",
             _ => "Updated",
@@ -163,7 +158,7 @@ impl Library {
             ),
         };
         let changed = |e: &Edition| {
-            let needs = ruled(e, needed);
+            let needs = e.needs.changed(needed);
             (needs != e.needs).then_some((e.id, needs))
         };
         let answers: Vec<_> = item.editions.iter().filter_map(changed).collect();
@@ -179,20 +174,8 @@ impl Library {
         self.begin(Sent::Answer(Answer::Needs {
             text: format!("{what} {}.", self.shelf.names(&files)),
             before: before.map(|e| (e.id, e.needs.clone())).collect(),
-            after: answers.clone(),
         }));
         self.send(Command::Need(answers), cx);
-    }
-}
-
-/// The answers for this file once it needs subtitles, or none at all.
-fn ruled(edition: &Edition, needed: bool) -> Needs {
-    if needed {
-        return edition.needs.reopened();
-    }
-    Needs {
-        nothing: true,
-        ..edition.needs.clone()
     }
 }
 

@@ -159,7 +159,7 @@ impl Library {
                 .filter(|d| d.cases.iter().any(|case| group.contains(&case.item)));
             let state = match decision.clone().count() {
                 0 => match self.shelf.tally(group.iter().copied()) {
-                    count if count.total + count.skipped == 0 => "not found".into(),
+                    count if count.all() == 0 => "not found".into(),
                     count if count.waiting + count.checking > 0 => "to check".into(),
                     _ if group.len() == 1 => status(&items[group[0]]),
                     count if count.total == 0 => "no subtitles needed".into(),

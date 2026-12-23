@@ -369,5 +369,34 @@ fn a_skipped_title_does_not_count() {
     assert_eq!(shelf.wanted(Kind::Film).len(), 1);
     assert_eq!(shelf.titles_in(&[EditionState::Queued]), 0);
     assert!(shelf.unchecked().is_empty() && shelf.decisions.is_empty());
+}
+
+#[test]
+fn only_a_changed_tick_replaces_an_answer() {
+    let mut catalog = Catalog {
+        items: vec![
+            film(1, "Moon (2009)", Verdict::Missing),
+            film(2, "Salt Flats (1998)", Verdict::Missing),
+            film(3, "Dog (2018)", Verdict::InSync),
+        ],
+        ..Catalog::default()
+    };
+    let english = |needed| Needs {
+        nothing: false,
+        languages: [(Target::English, needed)].into(),
+    };
+    catalog.items[0].editions[0].needs = english(true);
+    catalog.items[1].editions[0].needs = english(false);
+    catalog.items[1].editions[0].skipped = true;
+    let shelf = Shelf::new(catalog);
+    assert!(shelf.ticked(&[2].into()).is_empty());
+    // A new tick keeps the language answers. A cleared one turns a no into a yes.
+    let ticked = Needs {
+        nothing: true,
+        ..english(true)
+    };
+    let answers = shelf.ticked(&[1].into());
+    assert_eq!(answers, [(1, ticked), (2, english(true))]);
     assert_eq!(shelf.names(&[1].into()), "Moon (2009)");
+    assert_eq!(shelf.names(&[1, 2].into()), "2 titles");
 }

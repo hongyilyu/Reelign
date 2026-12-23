@@ -482,7 +482,7 @@ impl Library {
                     .flex()
                     .flex_col()
                     .child(match &self.ticked {
-                        Some(ticked) => self.pick_head(ticked, narrow, cx),
+                        Some(ticked) => self.tick_head(ticked, narrow, cx),
                         None => self.head(narrow, side.is_some(), cx),
                     })
                     .child(
@@ -536,9 +536,6 @@ impl Library {
             } else if self.panel.is_some() {
                 self.show(None, window, cx);
             } else {
-                if self.find.query().is_empty() {
-                    self.ticked = None;
-                }
                 self.find.clear();
                 window.focus(&self.focus, cx);
                 cx.notify();

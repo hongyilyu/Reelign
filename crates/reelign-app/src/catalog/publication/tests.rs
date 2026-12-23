@@ -801,6 +801,10 @@ async fn an_answer_about_needing_subtitles_outlives_the_check() -> Result<(), Er
         }
         // The video still lacks subtitles after a yes.
         assert_eq!(run(need(false, &[(English, true)])).await?, (1, false));
+        let stored = execute(Command::List).await?.items[0].editions[0]
+            .needs
+            .clone();
+        assert_eq!(stored.languages, [(English, true)].into());
 
         // A no covers its own language, whatever is requested later.
         execute(Command::Targets(vec![English, French])).await?;

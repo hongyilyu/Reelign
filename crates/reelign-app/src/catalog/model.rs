@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, ops::Range, path::PathBuf};
 
-use reelign_core::{EditionState, ItemStatus, LibraryRoot, item_status};
+use reelign_core::{EditionState, LibraryRoot};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -109,14 +109,17 @@ pub struct Needs {
 }
 
 impl Needs {
-    /// The same answers without those that rule subtitles out.
-    pub fn reopened(&self) -> Self {
-        let mut languages = self.languages.clone();
-        languages.retain(|_, needed| *needed);
-        Self {
-            nothing: false,
-            languages,
+    /// The answers once the user says that they do need subtitles, or none at all.
+    pub fn changed(&self, needed: bool) -> Self {
+        let mut needs = self.clone();
+        needs.nothing = !needed;
+        if needed {
+            needs
+                .languages
+                .values_mut()
+                .for_each(|answer| *answer = true);
         }
+        needs
     }
 }
 
@@ -175,11 +178,6 @@ impl Item {
     /// Year in the title, if any.
     pub fn year(&self) -> Option<u16> {
         scan::split_year(&self.title).1
-    }
-
-    /// Count this item once, prioritizing active, blocked and unfinished work in order.
-    pub fn status(&self) -> ItemStatus {
-        item_status(self.editions.iter().filter(|e| e.wanted()).map(|e| e.state))
     }
 }
 

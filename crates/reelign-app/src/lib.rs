@@ -31,7 +31,7 @@ pub use catalog::{
     Shared, Target, Verdict,
 };
 pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
-pub use reelign_core::{Alignment, Cue, EditionState, Fit, ItemStatus, LibraryRoot, ReviewReason};
+pub use reelign_core::{Alignment, Cue, EditionState, Fit, LibraryRoot, ReviewReason};
 pub use video::Video;
 
 db::migrations!(fn migrations = "database/migrations");

@@ -63,11 +63,10 @@ pub(super) enum Answer {
     /// Files and the copies saved for them.
     Saved(Vec<(i64, i64)>),
     Left(Vec<Question>),
-    /// What was stored for these files before and after.
+    /// What was stored for these files before.
     Needs {
         text: String,
         before: Vec<(i64, Needs)>,
-        after: Vec<(i64, Needs)>,
     },
     Split(String),
 }
@@ -283,9 +282,9 @@ impl Library {
                     edition.generation == q.generation && edition.left.contains(&q.target)
                 })
             }),
-            Answer::Needs { after, .. } => after.iter().any(|(id, needs)| {
+            Answer::Needs { before, .. } => before.iter().any(|(id, needs)| {
                 let found = self.shelf.find(*id);
-                found.is_some_and(|(_, edition)| edition.needs == *needs)
+                found.is_some_and(|(_, edition)| edition.needs != *needs)
             }),
             Answer::Split(series) => self.shelf.row(&Key::Series(series.clone())).is_none(),
         }

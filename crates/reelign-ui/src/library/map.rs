@@ -288,14 +288,16 @@ impl Library {
                 .items()
                 .next()
                 .map_or_else(String::new, |i| status(&items[i])),
-            Kind::Show => format!(
+            kind => format!(
                 "{}, {} need you",
-                plural(count.total + count.skipped, "episode"),
-                count.needs_user()
-            ),
-            Kind::Series => format!(
-                "{}, {} need you",
-                plural(count.total + count.skipped, "film"),
+                plural(
+                    count.all(),
+                    if kind == Kind::Show {
+                        "episode"
+                    } else {
+                        "film"
+                    }
+                ),
                 count.needs_user()
             ),
         };

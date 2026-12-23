@@ -34,15 +34,24 @@ fn queue(catalog: &Catalog) -> Command {
     }
 }
 
+/// Titles waiting, being checked, checked and blocked.
 fn counts(catalog: &Catalog) -> [usize; 4] {
-    use ItemStatus::*;
-    [Waiting, Checking, Checked, Blocked].map(|status| {
-        catalog
-            .items
-            .iter()
-            .filter(|i| i.status() == status)
-            .count()
-    })
+    use EditionState::*;
+    let mut counts = [0; 4];
+    for item in &catalog.items {
+        let any = |states: &[EditionState]| {
+            let mut files = item.editions.iter().filter(|e| !e.unavailable);
+            files.any(|e| states.contains(&e.state))
+        };
+        let slot = match () {
+            () if any(&[Checking]) => 1,
+            () if any(&[Blocked]) => 3,
+            () if any(&[Checked]) && !any(&[Idle, Queued, Paused]) => 2,
+            () => 0,
+        };
+        counts[slot] += 1;
+    }
+    counts
 }
 
 /// Compare snapshots across checks of the same files.

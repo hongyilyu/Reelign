@@ -104,7 +104,7 @@ impl Library {
                 },
                 format!("{kinds}Check them for {} subtitles?", list(&languages)),
             )
-        } else if count.total + count.skipped == 0 {
+        } else if count.all() == 0 {
             action = Some(self.folder_action(
                 primary(NEXT, "Choose folders"),
                 cx,
@@ -205,7 +205,7 @@ impl Library {
                                     .items_center()
                                     .gap_x_4()
                                     .child(self.view_switch(cx))
-                                    .child(self.pick_link(cx)),
+                                    .child(self.tick_link(cx)),
                             )
                             .when(self.view == View::Map, |el| el.child(self.legend())),
                     )
