@@ -44,11 +44,14 @@ impl Library {
         // Room for the picture matters most while the subtitles are being moved.
         let hidden = alone && self.adjusting();
         let undo = (!hidden).then(|| self.taken_back(cx)).flatten();
+        // Its own ground, since the picture can scroll below it.
         let close = quiet("close-panel", "Close")
+            .bg(rgb(PAPER))
             .cursor_pointer()
             .on_click(cx.listener(|view, _, window, cx| view.show(None, window, cx)));
         Some(
             div()
+                .track_focus(&self.panel_focus)
                 .relative()
                 .size_full()
                 .flex()
@@ -118,7 +121,7 @@ impl Library {
                 .flex_wrap()
                 .gap_x_2()
                 .text_color(rgb(SOFT))
-                .child(text)
+                .child(div().max_w_full().child(text))
                 .when_some(exported, |el, path| {
                     el.child(
                         link("show-copy", "Show")

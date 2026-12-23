@@ -392,8 +392,11 @@ impl Library {
             .chosen
             .iter()
             .any(|&e| item.editions.iter().any(|f| f.id == e));
-        // A whole row needs no outline. Its marks already stand out from the faded ones.
-        let single = matches!(self.panel, Some(Panel::Title(_)));
+        // The panel can be about a whole season. The outline shows which episode is open.
+        let open = match self.panel {
+            Some(Panel::Title((id, _))) => item.editions.iter().any(|e| e.id == id),
+            _ => false,
+        };
         let dimmed = !self.chosen.is_empty() && !chosen && kind.needs_user();
         let tip: SharedString = format!("{}: {}", item_name(item), status(item)).into();
         let film = item.episode.is_none() && !item.is_tv();
@@ -417,7 +420,16 @@ impl Library {
             .id(("mark", opens.0 as usize))
             .role(Role::Button)
             .aria_label(tip.clone())
-            .when_some(tick, |el, tick| el.role(Role::CheckBox).aria_toggled(tick))
+            .when_some(tick, |el, tick| {
+                el.role(Role::CheckBox)
+                    .aria_toggled(tick)
+                    .focusable()
+                    .tab_stop(true)
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus_visible(|el| el.border_color(rgb(TODO)))
+            })
             .flex()
             .items_center()
             .gap(px(6.))
@@ -428,7 +440,7 @@ impl Library {
                     .p(px(1.))
                     .border_1()
                     .rounded(px(5.))
-                    .border_color(if chosen && film && single {
+                    .border_color(if open {
                         rgb(INK).into()
                     } else {
                         gpui::transparent_black()
@@ -459,20 +471,16 @@ impl Library {
             }))
     }
 
-    /// Explains the two blue shapes while any of them is on the map.
+    /// Explains the shapes that are on the map.
     pub(super) fn legend(&self) -> Div {
         let count = self.shelf.count;
-        let entry = |filled: bool, text: &'static str| {
-            let square = div().size(px(12.)).rounded(px(3.));
+        let square = || div().size(px(12.)).rounded(px(3.));
+        let entry = |square: Div, text: &'static str| {
             div()
                 .flex()
                 .items_center()
                 .gap(px(7.))
-                .child(if filled {
-                    square.bg(rgb(TODO))
-                } else {
-                    square.border_2().border_color(rgb(TODO))
-                })
+                .child(square)
                 .child(text)
         };
         div()
@@ -482,10 +490,14 @@ impl Library {
             .text_sm()
             .text_color(rgb(SOFT))
             .when(count.decide > 0, |el| {
-                el.child(entry(true, "Needs a decision"))
+                el.child(entry(square().bg(rgb(TODO)), "Needs a decision"))
             })
             .when(count.stuck > 0, |el| {
-                el.child(entry(false, "No subtitles, or couldn’t check"))
+                let outline = square().border_2().border_color(rgb(TODO));
+                el.child(entry(outline, "No subtitles, or couldn’t check"))
+            })
+            .when(count.fine > 0, |el| {
+                el.child(entry(square().bg(rgb(LINE)), "Fine"))
             })
     }
 }

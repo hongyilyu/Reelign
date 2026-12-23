@@ -81,7 +81,12 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         if !self.find.focus.is_focused(window) {
-            window.focus(&self.focus, cx);
+            let focus = if panel.is_some() {
+                &self.panel_focus
+            } else {
+                &self.focus
+            };
+            window.focus(focus, cx);
         }
         self.error = None;
         self.panel = panel;

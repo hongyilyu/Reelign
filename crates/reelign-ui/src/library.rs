@@ -63,6 +63,8 @@ pub struct Library {
     backend: Backend,
     focus: FocusHandle,
     review_focus: FocusHandle,
+    /// Holds the focus of an opened panel, so Tab continues with its controls.
+    panel_focus: FocusHandle,
     /// Unknown until the first snapshot arrives.
     loaded: bool,
     shelf: Shelf,
@@ -111,6 +113,7 @@ impl Library {
             backend,
             focus,
             review_focus: cx.focus_handle(),
+            panel_focus: cx.focus_handle(),
             loaded: false,
             shelf: Shelf::default(),
             view: View::Map,
@@ -541,6 +544,14 @@ impl Library {
                 self.find.clear();
                 window.focus(&self.focus, cx);
                 cx.notify();
+            }
+            return;
+        }
+        // Left and right reach the single marks of a row while they are being ticked.
+        if self.ticked.is_some() && matches!(key, "left" | "right") {
+            match key {
+                "right" => window.focus_next(cx),
+                _ => window.focus_prev(cx),
             }
             return;
         }

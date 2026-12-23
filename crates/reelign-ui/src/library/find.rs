@@ -100,7 +100,6 @@ impl Library {
     }
 
     fn found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show(None, window, cx);
         window.focus(&self.find.focus, cx);
         self.rows.scroll_to(gpui::ListOffset::default());
         cx.notify();

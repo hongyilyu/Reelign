@@ -61,7 +61,8 @@ impl Library {
             let found = self.backend.videos_found();
             (plural(found, "video"), "Still looking.".to_owned())
         } else if count.needs_user() > 0 {
-            if !panel {
+            // Decisions come from the whole library, not from what a search found.
+            if !panel && self.find.query().is_empty() {
                 action = Some(
                     primary(NEXT, "Start")
                         .cursor_pointer()
