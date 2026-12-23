@@ -6,7 +6,7 @@ use gpui::{
     App, Bounds, Context, Div, PathBuilder, Pixels, Stateful, Toggled, Window, canvas, div, point,
     prelude::*, px, rgb,
 };
-use reelign_app::{Command, Edition, Item, Needs, Target};
+use reelign_app::{Command, Edition, Item, Needs};
 
 use super::{
     Library,
@@ -142,35 +142,30 @@ impl Library {
         asks: bool,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let targets = &self.shelf.catalog.targets;
-        let refused = |e: &Edition, target: &Target| e.needs.languages.get(target) == Some(&false);
-        let skipped = editions.iter().any(|e| e.skipped);
-        let mut languages = targets.clone();
-        if !skipped {
-            languages.retain(|target| editions.iter().any(|e| refused(e, target)));
-        }
-        let needed = !languages.is_empty();
-        if asks && !needed {
+        let all = self.shelf.catalog.targets.len();
+        let languages = self.shelf.refused(editions);
+        if asks && languages.is_empty() {
             return None;
         }
         let names: Vec<_> = languages.iter().map(|t| t.label().to_owned()).collect();
         let names = list(&names);
-        let (label, what) = match (needed, skipped) {
-            (false, _) => ("I don’t need subtitles", "No subtitles needed for"),
-            (true, true) => ("I do need subtitles", "Subtitles needed for"),
-            (true, false) => (
+        let (label, what) = match languages.len() {
+            0 => ("I don’t need subtitles", "No subtitles needed for"),
+            n if n == all => ("I do need subtitles", "Subtitles needed for"),
+            _ => (
                 &*format!("I do need {names} subtitles"),
                 &*format!("{names} subtitles needed for"),
             ),
         };
         let what = what.to_owned();
-        let files = editions.iter();
-        let answers: Vec<_> = if needed {
-            let changes = |e: &&&Edition| e.skipped || languages.iter().any(|t| refused(e, t));
-            let files = files.filter(changes);
-            files.map(|e| (e.id, e.needs.with(&languages))).collect()
-        } else {
+        let answers: Vec<_> = if languages.is_empty() {
+            let files = editions.iter();
             files.map(|e| (e.id, e.needs.without_any())).collect()
+        } else {
+            let files = editions
+                .iter()
+                .filter(|e| !self.shelf.refused(&[e]).is_empty());
+            files.map(|e| (e.id, e.needs.with(&languages))).collect()
         };
         Some(
             self.action(link("needs", label.to_owned()), cx, move |view, _, cx| {

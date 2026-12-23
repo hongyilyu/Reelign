@@ -8,7 +8,7 @@ use gpui::{
 
 use super::{
     Library, Panel,
-    shelf::{Case, Decision, Kind, Topic, list, number, plural, skipping},
+    shelf::{Decision, Kind, Topic, list, number, plural, skipping},
 };
 use crate::theme::{HOVER, INK, LINE, SOFT, TODO, quiet, soft};
 
@@ -141,16 +141,10 @@ impl Library {
     ) -> Div {
         let all = titles > 1;
         let cases: Vec<_> = decisions.iter().flat_map(|d| d.cases.clone()).collect();
-        // Files that came back after a scan missed them need a new check before a save.
-        let fix = |&case: &Case| {
-            let fix = self.shelf.fix(case, None, self.adjusted(case))?;
-            Some((self.shelf.edition(case).id, fix))
-        };
-        let fixes: Vec<_> = cases.iter().filter_map(fix).collect();
-        let stale = fixes.len() < cases.len();
+        let fixes = self.fixes(&cases);
         let label = match topic {
             Topic::Unconfirmed | Topic::Look => "Look",
-            Topic::Shift | Topic::Speed | Topic::Copy if stale => "Check again",
+            Topic::Shift | Topic::Speed | Topic::Copy if fixes.is_none() => "Check again",
             Topic::Shift | Topic::Speed if all => "Fix all",
             Topic::Shift | Topic::Speed => "Fix",
             Topic::Copy if all => "Copy all",
@@ -167,8 +161,8 @@ impl Library {
             label,
         ));
         let row = div().flex().flex_shrink_0().mr(px(-12.));
-        let button = match topic {
-            Topic::Unconfirmed | Topic::Look => {
+        let button = match (topic, fixes) {
+            (Topic::Unconfirmed | Topic::Look, _) => {
                 let first = self.shelf.subject(decisions[0].cases[0]);
                 button
                     .cursor_pointer()
@@ -176,12 +170,12 @@ impl Library {
                         view.show(Some(Panel::Title(first)), window, cx);
                     }))
             }
-            Topic::Shift | Topic::Speed | Topic::Copy if !stale => {
+            (Topic::Shift | Topic::Speed | Topic::Copy, Some(fixes)) => {
                 self.folder_action(button, cx, move |view, _, cx| {
                     view.publish(fixes.clone(), cx)
                 })
             }
-            Topic::Ask(_) => {
+            (Topic::Ask(_), _) => {
                 let no = strong(quiet(SharedString::from(format!("no-{topic:?}")), "No"));
                 return row
                     .child(self.answer(button, &cases, true, cx))

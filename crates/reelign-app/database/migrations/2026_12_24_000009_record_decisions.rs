@@ -17,7 +17,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
-    // A null target stands for a check that failed as a whole. An outdated
+    // A null target stands for a problem of the whole file. An outdated
     // generation leaves the row without effect.
     tx.query(
         "CREATE TABLE left_as_is (

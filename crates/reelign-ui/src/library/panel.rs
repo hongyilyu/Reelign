@@ -215,22 +215,21 @@ impl Library {
         });
     }
 
-    /// Milliseconds the user added to this file's times in the open panel.
-    pub(super) fn adjusted(&self, case: Case) -> i64 {
-        let (id, target) = self.shelf.subject(case);
-        match &self.evidence {
-            Some(open) if self.chosen.contains(&id) && open.about.1 == target => open.shift,
-            _ => 0,
-        }
+    /// What saving these files would write, with the choices made in the open panel.
+    /// `None` if one of them cannot be saved, or came back after a scan missed it.
+    pub(super) fn fixes(&self, cases: &[Case]) -> Option<Vec<(i64, Fix)>> {
+        let fix = |&case: &Case| {
+            let (id, target) = self.shelf.subject(case);
+            let open = self.evidence.as_ref();
+            let open = open.filter(|e| self.chosen.contains(&id) && e.about.1 == target);
+            let (picked, shift) = open.map_or((None, 0), |e| (e.picked, e.shift));
+            Some((id, self.shelf.fix(case, picked, shift)?))
+        };
+        cases.iter().map(fix).collect()
     }
 
     pub(super) fn publish(&mut self, fixes: Vec<(i64, Fix)>, cx: &mut Context<Self>) {
         if self.busy() {
-            return;
-        }
-        if fixes.is_empty() {
-            self.error = Some("These results are out of date. Check again before saving.".into());
-            cx.notify();
             return;
         }
         let saved = fixes.iter().map(|(id, fix)| (*id, fix.target)).collect();

@@ -400,3 +400,21 @@ fn a_changed_tick_reverses_the_answer() {
     assert_eq!(shelf.names(&[1].into()), "Moon (2009)");
     assert_eq!(shelf.names(&[1, 2].into()), "2 titles");
 }
+
+#[test]
+fn a_ruled_out_language_can_be_taken_back_alone() {
+    let mut moon = film(1, "Moon (2009)", Verdict::Missing);
+    moon.editions[0].needs.languages = [(Target::French, false), (Target::German, false)].into();
+    let mut skipped = edition(2, Verdict::InSync);
+    skipped.skipped = true;
+    let shelf = Shelf::new(Catalog {
+        items: vec![moon.clone()],
+        targets: vec![Target::English, Target::French],
+        ..Catalog::default()
+    });
+    // German was requested once, but not any more.
+    assert_eq!(shelf.refused(&[&moon.editions[0]]), [Target::French]);
+    let both = [&moon.editions[0], &skipped];
+    assert_eq!(shelf.refused(&both), [Target::English, Target::French]);
+    assert!(shelf.refused(&[&edition(3, Verdict::Missing)]).is_empty());
+}

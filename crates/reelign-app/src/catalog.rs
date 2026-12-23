@@ -575,11 +575,7 @@ async fn snapshot() -> Snapshot {
         if unavailable || state != "done" {
             results.retain(|r| r.verdict != Verdict::Missing);
         }
-        let skipped = row.try_get::<bool>("skipped")?;
-        let wanted = !unavailable && !skipped;
-        catalog.active |= wanted && matches!(state.as_str(), "queued" | "checking");
-        catalog.paused |= wanted && state == "paused";
-        item.editions.push(Edition {
+        let edition = Edition {
             id,
             unavailable,
             path: filename,
@@ -607,8 +603,14 @@ async fn snapshot() -> Snapshot {
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?
                 .unwrap_or_default(),
-            skipped,
-        });
+            skipped: row.try_get("skipped")?,
+        };
+        if edition.wanted() {
+            use EditionState::{Checking, Paused, Queued};
+            catalog.active |= matches!(edition.state, Queued | Checking);
+            catalog.paused |= edition.state == Paused;
+        }
+        item.editions.push(edition);
     }
     catalog.items = items.into_values().collect();
     series::group(&mut catalog.items, &catalog.roots, &separate);

@@ -340,12 +340,6 @@ impl Library {
                     .text_ellipsis_middle()
                     .child(row.name.clone()),
             )
-            .on_action(cx.listener(move |view, _: &crate::Tab, window, cx| {
-                view.focus_entry(index, true, window, cx);
-            }))
-            .on_action(cx.listener(move |view, _: &crate::BackTab, window, cx| {
-                view.focus_entry(index, false, window, cx);
-            }))
             .on_click(cx.listener(move |view, _, window, cx| {
                 if view.ticking.is_some() {
                     return view.tick(&files, cx);
@@ -382,7 +376,14 @@ impl Library {
                 self.mark(&items[i], label, cx)
             })),
         };
+        // Tab leaves the row from any of its marks.
         self.columns(stacked, name, marks)
+            .on_action(cx.listener(move |view, _: &crate::Tab, window, cx| {
+                view.focus_entry(index, true, window, cx);
+            }))
+            .on_action(cx.listener(move |view, _: &crate::BackTab, window, cx| {
+                view.focus_entry(index, false, window, cx);
+            }))
     }
 
     fn mark(&self, item: &Item, label: Option<SharedString>, cx: &Context<Self>) -> Stateful<Div> {
@@ -471,7 +472,7 @@ impl Library {
             }))
     }
 
-    /// Explains the shapes that are on the map.
+    /// Explains the most common shapes while they are on the map. Pointing at a mark names the rest.
     pub(super) fn legend(&self) -> Div {
         let count = self.shelf.count;
         let square = || div().size(px(12.)).rounded(px(3.));

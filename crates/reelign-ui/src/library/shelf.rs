@@ -339,6 +339,16 @@ impl Shelf {
             .collect()
     }
 
+    /// Requested languages the user has ruled out for any of these files.
+    pub fn refused(&self, editions: &[&Edition]) -> Vec<Target> {
+        let refused = |e: &Edition, target: &Target| {
+            e.skipped || e.needs.languages.get(target) == Some(&false)
+        };
+        let mut languages = self.catalog.targets.clone();
+        languages.retain(|target| editions.iter().any(|e| refused(e, target)));
+        languages
+    }
+
     pub fn item(&self, case: Case) -> &Item {
         &self.catalog.items[case.item]
     }

@@ -282,25 +282,18 @@ impl Library {
         let evidence = self.evidence.as_ref();
         let picked = evidence.and_then(|e| e.picked);
         let shift = evidence.map_or(0, |e| e.shift);
-        let fixes: Vec<_> = decision
-            .cases
-            .iter()
-            .filter_map(|&case| {
-                let fix = self.shelf.fix(case, picked, shift)?;
-                Some((self.shelf.edition(case).id, fix))
-            })
-            .collect();
+        let fixes = self.fixes(&decision.cases);
         match evidence.map(|e| &e.state) {
             Some(Loaded::Ready(inspection)) => {
                 let shown = picked.or_else(|| candidates.first().copied());
-                if candidates.len() > 1 && !fixes.is_empty() {
+                if candidates.len() > 1 && fixes.is_some() {
                     content = content.child(file_choice(&inspection.files, candidates, shown, cx));
                 }
                 if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
                     content = content
                         .child(
                             picture(file, &inspection.speech, shift)
-                                .when(!fixes.is_empty(), |lanes| lanes.child(self.handle(cx))),
+                                .when(fixes.is_some(), |lanes| lanes.child(self.handle(cx))),
                         )
                         .when(!tight, |el| el.child(legend(file, shift)))
                         .child(sample(file, shift));
@@ -312,7 +305,7 @@ impl Library {
             _ => {}
         }
         let asks = matches!(self.shelf.topic(case), Topic::Ask(_) | Topic::Missing(_));
-        let destination = self.destination(case, &fixes);
+        let destination = fixes.as_ref().and_then(|f| self.destination(case, f));
         let controls = div()
             .when(self.adjusting(), |el| el.child(self.adjustment(cx)))
             .child(self.buttons(decision, case, fixes, cx))
@@ -420,7 +413,7 @@ impl Library {
         &self,
         decision: &Decision,
         case: Case,
-        fixes: Vec<(i64, Fix)>,
+        fixes: Option<Vec<(i64, Fix)>>,
         cx: &Context<Self>,
     ) -> Div {
         let edition = self.shelf.edition(case);
@@ -504,10 +497,9 @@ impl Library {
                 }));
             return row.child(open).child(leave("Leave as is"));
         }
-        // Files that came back after a scan missed them need a new check before a save.
-        if fixes.len() < decision.cases.len() {
+        let Some(fixes) = fixes else {
             return row.child(again()).child(leave("Leave as is"));
-        }
+        };
         let shift = fixes[0].1.shift_ms;
         let label = match (verdict, fixes.len()) {
             (Verdict::Review(Doubt::Choice), _) => "Use this file".into(),

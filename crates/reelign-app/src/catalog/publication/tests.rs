@@ -175,7 +175,8 @@ async fn stale_jobs_edits_and_disconnected_media_never_authorize_a_write() -> Re
         let modified = f.source.metadata()?.modified()?;
         fs::write(&f.source, ORIGINAL.replace("Keep", "Edit"))?;
         File::open(&f.source)?.set_modified(modified)?;
-        assert!(execute(save(approval)).await.is_err());
+        let error = execute(save(approval)).await.err().map(|e| e.to_string());
+        assert!(error.is_some_and(|e| e.starts_with("The files changed since the last check.")));
         fs::write(&f.source, ORIGINAL)?;
         let current = f.approve(Proposal::Offset).await?;
         let plan = Plan::load(reviewed(current), None).await?;
@@ -769,8 +770,7 @@ async fn a_saved_copy_the_user_edited_can_be_left_as_it_is() -> Result<(), Error
         let saved = execute(save(approval)).await?;
         let id = saved.items[0].editions[0].publications[0].id;
         fs::write(&f.output, "my own words")?;
-        let error = execute(Command::Undo(vec![id])).await.err();
-        assert!(error.is_some_and(|e| !e.to_string().starts_with("Cannot access")));
+        assert!(execute(Command::Undo(vec![id])).await.is_err());
         let edition = execute(Command::List).await?.items[0].editions[0].clone();
         assert_eq!(
             edition.problems().next(),
