@@ -15,7 +15,16 @@ Ship one Rust desktop application. [GPUI](https://github.com/zed-industries/gpui
 
 Use [SQLite](https://laravel.com/rust/docs/main/database) on the desktop's local disk for the catalog, results and [database queue](https://laravel.com/rust/docs/main/queues). Keep temporary downloads and reference data local too. Start a managed worker using the same executable in `queue:work` mode. Send commands from the UI to the application over a typed channel. Across processes, persist progress in SQLite and have the application read changes while a run is active. An in-memory event alone cannot update another process.
 
-The proposed Cargo workspace separates `reelign-align` (timing calculations), `reelign-core` (library and selection rules), `reelign-app` (startup, jobs and integrations) and `reelign-ui` (GPUI views). Start with the engine and its test fixtures. Create the other crates as their responsibilities arrive.
+The Cargo workspace has four crates. Each row can depend on the rows above it.
+
+| Crate | Current responsibility |
+| --- | --- |
+| [reelign-align](crates/reelign-align/src/lib.rs) | Compare paired timing intervals with a constant-offset baseline. No external dependencies. |
+| [reelign-core](crates/reelign-core/src/lib.rs) | Describe library roots and derive item status from current checks. |
+| [reelign-app](crates/reelign-app/src/lib.rs) | Boot Laravel, apply [migrations](crates/reelign-app/database/migrations), handle [catalog commands](crates/reelign-app/src/catalog.rs) and expose worker mode. |
+| [reelign-ui](crates/reelign-ui/src/main.rs) | Start the `reelign` executable and display the [library folders](crates/reelign-ui/src/library.rs). |
+
+The desktop currently sends one catalog command at a time and displays the returned folder list. The worker entry point uses the same database. Managed workers and progress polling will follow when the first media jobs exist.
 
 ## Plex first
 

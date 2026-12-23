@@ -4,7 +4,32 @@
 
 **MVP plan for macOS and Linux** · [Decisions](DECISIONS.md) · [Engineering plan](DESIGN.md) · [Glossary](GLOSSARY.md)
 
-Reelign is a planned desktop application for finding and synchronizing existing subtitles across a movie and TV library. This repository currently contains the product and engineering plans. The first implementation milestone is the alignment benchmark.
+Reelign is a desktop application in development for finding and synchronizing existing subtitles across a movie and TV library.
+
+## Run the skeleton
+
+The GPUI window can add, remember and forget readable folders, including mounted shares. Forgetting a folder removes only its catalog entry. Scanning, subtitle discovery, Plex and export are still planned.
+
+Use stable Rust with Cargo and a native build toolchain. The desktop targets macOS and Linux. On Linux, use a Wayland or X11 session with a working desktop file picker.
+
+```sh
+cargo run --locked -p reelign-ui
+```
+
+The app boots Laravel Rust in the background and migrates a local SQLite database on startup. The database lives at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS. The folder list works without a server, a worker or Plex credentials.
+
+### Development checks
+
+The [alignment fixtures](crates/reelign-align/tests/ground_truth.rs) run without a display or media files. The baseline compares already paired intervals and recovers exact constant offsets. It flags inconsistent timing for review. The first milestone below still requires real candidate matching, drift recovery and accuracy benchmarks.
+
+```sh
+cargo test --locked -p reelign-align -p reelign-core
+cargo test --locked --workspace
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+```
+
+Run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` to check the SQLite queue without opening a window. The skeleton creates the queue tables. It does not dispatch media jobs yet.
 
 ## What Reelign will do
 
@@ -12,7 +37,7 @@ Pick a folder of movies or TV shows and choose the subtitles you want. Reelign c
 
 Two releases of a movie can have different opening logos, playback speeds or cuts. A subtitle labeled “1080p” may fit a 4K edition better than one labeled “4K”. Reelign checks timing across the actual edition before choosing a candidate.
 
-## First run
+## Planned first run
 
 1. **Add a folder.** Choose a local directory or an SMB or NFS share already mounted by the operating system. The app checks whether the folder is readable and writable. A read-only folder still supports analysis and export to another location.
 2. **Optionally connect Plex.** Match the server's library path to a mounted folder. For example, Plex may call the same folder `/media/TV` that a Mac sees at `/Volumes/TV`. Verify one mapping before using it across the library. Folder scans work independently.
