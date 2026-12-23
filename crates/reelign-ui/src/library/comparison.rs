@@ -12,9 +12,8 @@ use gpui::{
 };
 use reelign_app::{Alignment, Candidate, Comparison, CopyKind, Cue, Evidence, Origin, Video};
 
-use super::{ACCENT, LINE, Library, MUTED, button, secondary_button};
-
-const WARNING: u32 = 0xffae94;
+use super::Library;
+use crate::theme::{INK, LINE, SOFT, primary, quiet, secondary};
 
 pub(super) enum Screen {
     Library,
@@ -64,7 +63,6 @@ enum Save {
 impl Screen {
     pub(super) fn title(&self) -> &'static str {
         match self {
-            Self::Library => "Library",
             Self::Results {
                 comparison,
                 inspection: Some(current),
@@ -81,7 +79,7 @@ impl Screen {
                 }
             }
             Self::Results { .. } => "Timing results",
-            _ => "Sync subtitles",
+            _ => "One video",
         }
     }
 
@@ -136,34 +134,34 @@ fn rows(count: usize) -> ListState {
 }
 
 impl Library {
-    pub(super) fn navigation(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(super) fn comparison_bar(&self, cx: &Context<Self>) -> Div {
         let label = match &self.screen {
-            Screen::Library => "Sync subtitles",
-            Screen::Picking { .. } => return div().id("picking"),
-            Screen::Waiting { .. } => "Cancel",
+            Screen::Library | Screen::Picking { .. } => None,
+            Screen::Waiting { .. } => Some("Cancel"),
             Screen::Results {
                 inspection: Some(_),
                 ..
-            } => "Back to results",
-            Screen::Results { .. } => "Back to video",
-            _ => "Library",
+            } => Some("Back to results"),
+            Screen::Results { .. } => Some("Back to video"),
+            Screen::Setup { .. } => Some("Back to library"),
         };
-        let action = if matches!(self.screen, Screen::Library) {
-            button("navigation", label)
-        } else {
-            secondary_button("navigation", label)
-        };
-        action
-            .cursor_pointer()
-            .on_click(cx.listener(|view, _, window, cx| {
-                if matches!(view.screen, Screen::Library) {
-                    window.focus(&view.focus, cx);
-                    view.screen = Screen::setup(None);
-                    cx.notify();
-                } else {
-                    view.go_back(window, cx);
-                }
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .h(px(56.))
+            .px(px(13.))
+            .children(label.map(|label| {
+                quiet("navigation", label)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, window, cx| view.go_back(window, cx)))
             }))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.screen.title()),
+            )
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -214,7 +212,7 @@ impl Library {
                     let error = match selection {
                         Ok(Ok(Some(mut paths))) if !paths.is_empty() => {
                             match role {
-                                FileRole::Video => view.read_video(paths.remove(0), cx),
+                                FileRole::Video => view.read_video(paths.remove(0), false, cx),
                                 FileRole::Candidates => {
                                     view.screen = previous;
                                     match &view.screen {
@@ -266,15 +264,25 @@ impl Library {
         cx.notify();
     }
 
-    pub(super) fn read_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// `search` goes straight to the configured online sources.
+    pub(super) fn read_video(&mut self, path: PathBuf, search: bool, cx: &mut Context<Self>) {
         let response = self.backend.open_video(path);
+        let previous = match self.screen {
+            Screen::Library => Screen::Library,
+            _ => Screen::setup(None),
+        };
         self.screen = Screen::Waiting {
-            previous: Box::new(Screen::setup(None)),
+            previous: Box::new(previous),
             activity: "Looking for subtitles and audio tracks…",
             _task: cx.spawn(async move |this, cx| {
                 let result = response.await;
                 let _ = this.update(cx, |view, cx| {
                     view.screen = match result {
+                        Ok(video) if search => {
+                            view.screen = Screen::setup(Some(video));
+                            view.search_sources(cx);
+                            return;
+                        }
                         Ok(video) if video.found_count() > 0 && !video.multiple_tracks() => {
                             let paths = video.nearby().to_vec();
                             view.compare_files(video, paths, cx);
@@ -510,7 +518,7 @@ impl Library {
                 .child(
                     div()
                         .mt_2()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(SOFT))
                         .child("You can cancel at any point."),
                 ),
             Screen::Setup { video, error } => setup::render(
@@ -549,7 +557,7 @@ impl Library {
                             |row| row.child(search_button(retry, cx)),
                         )
                         .child(
-                            secondary_button("add-srt", "Add subtitles")
+                            secondary("add-srt", "Add subtitles")
                                 .cursor_pointer()
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     window.focus(&view.focus, cx);
@@ -557,7 +565,7 @@ impl Library {
                                 })),
                         )
                         .child(
-                            button("new-comparison", "New video")
+                            primary("new-comparison", "New video")
                                 .cursor_pointer()
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     window.focus(&view.focus, cx);
@@ -586,11 +594,11 @@ impl Library {
                                 .child(
                                     div()
                                         .mt_2()
-                                        .text_color(rgb(MUTED))
+                                        .text_color(rgb(SOFT))
                                         .child(comparison.source_summary()),
                                 )
                                 .when_some(picker_error.clone(), |el, error| {
-                                    el.child(div().mt_2().text_color(rgb(WARNING)).child(error))
+                                    el.child(div().mt_2().text_color(rgb(INK)).child(error))
                                 }),
                         );
                     }
@@ -705,16 +713,16 @@ impl Library {
                     .when(matches!(candidate.origin, Origin::Embedded(_)), |el| {
                         el.child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_sm()
+                                .text_color(rgb(SOFT))
                                 .child("Embedded subtitle"),
                         )
                     })
                     .when(!candidate.sources.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_sm()
+                                .text_color(rgb(SOFT))
                                 .child(candidate.sources.join(" · ")),
                         )
                     })
@@ -730,7 +738,7 @@ impl Library {
                                     format!("{} matched intervals", s.intervals)
                                 }
                             };
-                            el.child(div().text_xs().text_color(rgb(MUTED)).child(detail))
+                            el.child(div().text_sm().text_color(rgb(SOFT)).child(detail))
                         },
                     ),
             )
@@ -739,7 +747,7 @@ impl Library {
                 |el, (handle, assessment)| {
                     let count = assessment.cues.len();
                     el.child(
-                        secondary_button(("inspect", index), action)
+                        secondary(("inspect", index), action)
                             .track_focus(handle)
                             .on_action(cx.listener(move |view, _: &crate::Tab, window, cx| {
                                 view.focus_inspect(index + 1, window, cx);
@@ -799,7 +807,7 @@ fn result_row() -> Div {
 }
 
 fn search_button(retry: bool, cx: &mut Context<Library>) -> Stateful<Div> {
-    secondary_button(
+    secondary(
         "sources",
         if retry {
             "Retry sources (F6)"
@@ -831,8 +839,8 @@ fn footer(hint: impl IntoElement) -> Div {
         .flex_shrink_0()
         .border_t_1()
         .border_color(rgb(LINE))
-        .text_xs()
-        .text_color(rgb(MUTED))
+        .text_sm()
+        .text_color(rgb(SOFT))
         .child(hint)
 }
 
@@ -848,7 +856,7 @@ fn file_header(label: &'static str, path: &Path) -> Div {
         .flex()
         .items_center()
         .gap_3()
-        .child(div().text_color(rgb(MUTED)).child(label))
+        .child(div().text_color(rgb(SOFT)).child(label))
         .child(
             div()
                 .flex_1()
@@ -860,19 +868,11 @@ fn file_header(label: &'static str, path: &Path) -> Div {
 }
 
 fn summary(candidate: &Candidate) -> Div {
-    let (label, color) = match &candidate.result {
-        Ok(assessment) if assessment.review.is_some() => (review::explanation(assessment), WARNING),
-        Ok(assessment) => {
-            let color = if matches!(assessment.alignment(), Alignment::Review(_)) {
-                WARNING
-            } else {
-                ACCENT
-            };
-            (proposal(assessment.alignment()), color)
-        }
-        Err(error) => (format!("File error · {error}"), WARNING),
-    };
-    div().text_color(rgb(color)).child(label)
+    div().child(match &candidate.result {
+        Ok(assessment) if assessment.review.is_some() => review::explanation(assessment),
+        Ok(assessment) => proposal(assessment.alignment()),
+        Err(error) => format!("File error · {error}"),
+    })
 }
 
 fn proposal(alignment: Alignment) -> String {
@@ -895,7 +895,7 @@ pub(super) fn cue_row(index: usize, cue: &Cue, proposed: Option<String>) -> Div 
     let line = |label: &'static str, time: String, color| {
         div()
             .flex()
-            .child(div().w_24().text_color(rgb(MUTED)).child(label))
+            .child(div().w_24().text_color(rgb(SOFT)).child(label))
             .child(div().text_color(rgb(color)).child(time))
     };
     div()
@@ -904,18 +904,16 @@ pub(super) fn cue_row(index: usize, cue: &Cue, proposed: Option<String>) -> Div 
         .child(
             div()
                 .w_12()
-                .text_color(rgb(MUTED))
-                .text_xs()
+                .text_color(rgb(SOFT))
+                .text_sm()
                 .child(format!("#{}", index + 1)),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(line("Original", original, 0xf0f3ed))
-                .when_some(proposed, |el, times| {
-                    el.child(line("Proposed", times, ACCENT))
-                })
+                .child(line("Original", original, SOFT))
+                .when_some(proposed, |el, times| el.child(line("Proposed", times, INK)))
                 .child(div().mt_1().child(cue.text.clone())),
         )
 }

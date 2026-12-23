@@ -1,0 +1,718 @@
+//! How the open row or title looks.
+
+use gpui::{
+    AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
+};
+use reelign_app::{
+    Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SaveState,
+    Shared, Verdict,
+};
+
+use super::{
+    Answer, Library, Loaded, PANEL_PADDING, Panel, Sent,
+    picture::{legend, picture, sample},
+};
+use crate::{
+    library::{
+        map::group_name,
+        shelf::{
+            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number, plural,
+            seconds, status, subject,
+        },
+        summary::choice,
+    },
+    theme::{LINE, PAPER, SOFT, link, primary, quiet, soft},
+};
+
+/// The panel's main button. One identity lets the pointer state survive the next decision.
+const ANSWER: &str = "answer";
+
+impl Library {
+    /// What there is to read scrolls. Controls stay below it, in view at any height.
+    /// `alone` means that the panel fills a small window.
+    pub(in crate::library) fn side(&self, alone: bool, cx: &Context<Self>) -> Option<AnyElement> {
+        // Room for the picture matters most while the subtitles are being moved.
+        let tight = alone && self.adjusting();
+        let mut error = self.error.as_ref();
+        let (content, controls) = match self.panel.as_ref()? {
+            Panel::Row(key) => (self.row_panel(key, cx)?, div()),
+            Panel::Title(subject) => match self.shelf.decision_for(*subject) {
+                Some(index) => {
+                    let decision = &self.shelf.decisions[index];
+                    // A failed undo is already the sentence above.
+                    error = error.filter(|error| **error != self.shelf.sentence(decision));
+                    self.decision(decision, subject.0, tight, cx)
+                }
+                None => {
+                    let (item, edition) = self.shelf.find(subject.0)?;
+                    self.settled(item, edition, cx)
+                }
+            },
+        };
+        let undo = (!tight).then(|| self.taken_back(cx)).flatten();
+        // Its own ground, since the picture can scroll below it.
+        let close = quiet("close-panel", "Close")
+            .bg(rgb(PAPER))
+            .cursor_pointer()
+            .on_click(cx.listener(|view, _, window, cx| view.show(None, window, cx)));
+        Some(
+            div()
+                .track_focus(&self.panel_focus)
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(rgb(PAPER))
+                .py(px(18.))
+                .child(
+                    div()
+                        .id("panel")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(PANEL_PADDING))
+                        .child(content),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(PANEL_PADDING))
+                        .child(controls)
+                        .children(error.map(|error| alert(error).mt_4()))
+                        .children(undo.map(|undo| undo.mt_5())),
+                )
+                .child(close.absolute().top(px(11.)).right(px(PANEL_PADDING - 11.)))
+                .into_any_element(),
+        )
+    }
+
+    /// Says what the last answer did, with a way back.
+    pub(in crate::library) fn taken_back(&self, cx: &Context<Self>) -> Option<Div> {
+        let (answer, _) = self
+            .last
+            .as_ref()
+            .filter(|(answer, _)| self.stands(answer))?;
+        let mut exported = None;
+        let text = match answer {
+            Answer::Saved(saved) => {
+                let copies = || {
+                    let copy = |&(id, copy): &(i64, i64)| Some((id, self.copy(id, copy)?));
+                    saved.iter().filter_map(copy)
+                };
+                let mut exports = copies().filter(|(_, c)| c.state == SaveState::Exported);
+                exported = exports.next().map(|(_, copy)| copy.path.clone());
+                let away = usize::from(exported.is_some()) + exports.count();
+                let files = copies().map(|(id, _)| id).collect();
+                let mut text = format!("Fixed {}.", self.shelf.names(&files));
+                match away {
+                    0 => {}
+                    n if n == copies().count() => {
+                        text.push_str(" Saved in Reelign’s exports folder.");
+                    }
+                    n => {
+                        text.push_str(&format!(" {} went to Reelign’s exports folder.", number(n)))
+                    }
+                }
+                text
+            }
+            Answer::Left(left) => {
+                let files = left.iter().map(|q| q.edition).collect();
+                format!("Left {} as is.", self.shelf.names(&files))
+            }
+            Answer::Needs { text, .. } => text.clone(),
+            Answer::Split(name) => format!("{name} is now listed as separate films."),
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_x_2()
+                .text_color(rgb(SOFT))
+                .child(div().max_w_full().child(text))
+                .when_some(exported, |el, path| {
+                    el.child(
+                        link("show-copy", "Show")
+                            .aria_label("Show the copy in its folder")
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    )
+                })
+                .child(
+                    self.folder_action(link("undo", "Undo"), cx, |view, _, cx| view.take_back(cx)),
+                ),
+        )
+    }
+
+    fn row_panel(&self, key: &Key, cx: &Context<Self>) -> Option<Div> {
+        let row = self.shelf.row(key)?;
+        let items = &self.shelf.catalog.items;
+        let count = self.shelf.tally(row.items());
+        let mut text = match row.kind() {
+            Kind::Series => format!(
+                "{}, each with its own timing.",
+                plural(row.items().count(), "film")
+            ),
+            _ if *key == Key::Loose => format!("{}.", plural(row.items().count(), "file")),
+            _ => format!(
+                "{}, {}.",
+                plural(row.groups.len(), "season"),
+                plural(row.items().count(), "episode")
+            ),
+        };
+        match count.needs_user() {
+            0 => {}
+            1 => text.push_str(" 1 needs you."),
+            n => text.push_str(&format!(" {} need you.", number(n))),
+        }
+        let entry = |index: usize, name: String, group: &[usize]| {
+            let decision = self
+                .shelf
+                .decisions
+                .iter()
+                .filter(|d| d.cases.iter().any(|case| group.contains(&case.item)));
+            let state = match decision.clone().count() {
+                0 => match self.shelf.tally(group.iter().copied()) {
+                    count if count.all() == 0 => "not found".into(),
+                    count if count.waiting + count.checking > 0 => "to check".into(),
+                    _ if group.len() == 1 => status(&items[group[0]]),
+                    count if count.total == 0 => "no subtitles needed".into(),
+                    _ => "settled".into(),
+                },
+                1 => decision
+                    .clone()
+                    .next()
+                    .map_or_else(String::new, |d| self.shelf.brief(d)),
+                n => plural(n, "problem"),
+            };
+            let target = decision
+                .clone()
+                .next()
+                .map(|d| self.shelf.subject(d.cases[0]))
+                .or_else(|| Some(subject(&items[*group.first()?])));
+            choice(("part", index), name, state).on_click(cx.listener(
+                move |view, _, window, cx| {
+                    view.show(target.map(Panel::Title), window, cx);
+                },
+            ))
+        };
+        let parts: Vec<_> = match row.kind() {
+            Kind::Series => row
+                .items()
+                .enumerate()
+                .map(|(n, i)| entry(n, items[i].title.clone(), &[i]))
+                .collect(),
+            _ => row
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(n, (season, group))| entry(n, group_name(row, *season), group))
+                .collect(),
+        };
+        let editions: Vec<_> = row
+            .items()
+            .flat_map(|i| &items[i].editions)
+            .filter(|e| e.wanted())
+            .map(|e| e.id)
+            .collect();
+        let series = row
+            .items()
+            .next()
+            .and_then(|i| items[i].series.clone())
+            .filter(|_| row.kind() == Kind::Series);
+        Some(
+            heading(row.name.clone(), text)
+                .child(div().mt_4().children(parts))
+                .when(!editions.is_empty(), |el| {
+                    el.child(div().mt_3().flex().child(self.action(
+                        link("recheck-row", "Check all again"),
+                        cx,
+                        move |view, _, cx| view.recheck(editions.clone(), cx),
+                    )))
+                })
+                .when_some(series, |el, series| {
+                    let why = match series.evidence {
+                        Shared::Folder => "Grouped because they share a folder.",
+                        Shared::Titles => "Grouped because their titles match.",
+                    };
+                    el.child(
+                        div()
+                            .mt_4()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x_2()
+                            .child(soft(why))
+                            .child(self.action(
+                                link("split", "Not a series"),
+                                cx,
+                                move |view, window, cx| {
+                                    let series = series.name.clone();
+                                    view.show(None, window, cx);
+                                    view.begin(Sent::Answer(Answer::Split(series.clone())));
+                                    let together = false;
+                                    view.send(Command::GroupFilms { series, together }, cx);
+                                },
+                            )),
+                    )
+                }),
+        )
+    }
+
+    fn decision(
+        &self,
+        decision: &Decision,
+        open: i64,
+        tight: bool,
+        cx: &Context<Self>,
+    ) -> (Div, Div) {
+        // The picture belongs to the open file, so the rest of the panel does too.
+        let shown = |&&case: &&Case| self.shelf.edition(case).id == open;
+        let case = decision.cases.iter().find(shown).copied();
+        let case = case.unwrap_or(decision.cases[0]);
+        let (item, edition) = (self.shelf.item(case), self.shelf.edition(case));
+        let language = self.shelf.language(case).map(|l| format!("{l}."));
+        let scope = join(&language.unwrap_or_default(), &self.scope(decision, item));
+        let sentence = self.shelf.sentence(decision);
+        let mut content = heading(self.shelf.title(decision), join(&scope, &sentence));
+        if item.editions.len() > 1 && decision.cases.len() == 1 {
+            content = content.child(soft(file_name(edition)).text_sm());
+        }
+        let candidates = case
+            .problem
+            .target()
+            .and_then(|target| edition.outcome(target))
+            .map_or(&[][..], |outcome| &outcome.files);
+        let evidence = self.evidence.as_ref();
+        let picked = evidence.and_then(|e| e.picked);
+        let shift = evidence.map_or(0, |e| e.shift);
+        let fixes = self.fixes(&decision.cases);
+        match evidence.map(|e| &e.state) {
+            Some(Loaded::Ready(inspection)) => {
+                let shown = picked.or_else(|| candidates.first().copied());
+                if candidates.len() > 1 && fixes.is_some() {
+                    content = content.child(file_choice(&inspection.files, candidates, shown, cx));
+                }
+                if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
+                    content = content
+                        .child(
+                            picture(file, &inspection.speech, shift)
+                                .when(fixes.is_some(), |lanes| lanes.child(self.handle(cx))),
+                        )
+                        .when(!tight, |el| el.child(legend(file, shift)))
+                        .child(sample(file, shift));
+                }
+            }
+            Some(Loaded::Loading { .. }) => {
+                content = content.child(soft("Loading the timing…").mt_4());
+            }
+            _ => {}
+        }
+        let asks = matches!(self.shelf.topic(case), Topic::Ask(_) | Topic::Missing(_));
+        let destination = fixes.as_ref().and_then(|f| self.destination(case, f));
+        let controls = div()
+            .when(self.adjusting(), |el| el.child(self.adjustment(cx)))
+            .child(self.buttons(decision, case, fixes, cx))
+            .children(destination.map(|text| soft(text).mt_3().text_sm()))
+            .when(!tight, |el| {
+                let items = decision.items().into_iter();
+                let items = items.map(|i| &self.shelf.catalog.items[i]);
+                let editions: Vec<_> = items.flat_map(|item| &item.editions).collect();
+                el.child(self.links(edition, &editions, asks, cx))
+            });
+        (content, controls)
+    }
+
+    fn adjusting(&self) -> bool {
+        self.evidence.as_ref().is_some_and(|e| e.adjusting)
+    }
+
+    fn scope(&self, decision: &Decision, item: &Item) -> String {
+        match self.shelf.titles(decision) {
+            1 => self.place(item),
+            n => format!("{}.", plural(n, "episode")),
+        }
+    }
+
+    /// "Film 2 of 3 in Lantern Street."
+    fn place(&self, item: &Item) -> String {
+        item.series.as_ref().map_or_else(String::new, |series| {
+            let films = self
+                .shelf
+                .row(&Key::Series(series.name.clone()))
+                .map_or(0, |row| row.items().count());
+            format!("Film {} of {films} in {}.", series.position, series.name)
+        })
+    }
+
+    /// An invisible strip over the picture that moves the subtitles sideways.
+    fn handle(&self, cx: &Context<Self>) -> Stateful<Div> {
+        div()
+            .id("drag")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(28.))
+            .cursor_col_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                    if let Some(evidence) = &mut view.evidence {
+                        evidence.adjusting = true;
+                        evidence.drag = Some((event.position.x, evidence.shift));
+                        cx.notify();
+                    }
+                }),
+            )
+    }
+
+    fn adjustment(&self, cx: &Context<Self>) -> Div {
+        let shift = self.evidence.as_ref().map_or(0, |e| e.shift);
+        let text = match shift {
+            0 => "As proposed".into(),
+            ms => format!(
+                "{} {}",
+                seconds(ms),
+                if ms < 0 {
+                    "earlier than proposed"
+                } else {
+                    "later than proposed"
+                }
+            ),
+        };
+        let nudge = |id: &'static str, sign: &'static str, name: &'static str, ms: i64| {
+            quiet(id, sign)
+                .aria_label(name)
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(evidence) = &mut view.evidence {
+                        evidence.shift += ms;
+                        cx.notify();
+                    }
+                }))
+        };
+        div()
+            .mt_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .ml(px(-11.))
+                    .child(nudge(
+                        "earlier",
+                        "−",
+                        "Show a tenth of a second earlier",
+                        -100,
+                    ))
+                    .child(nudge("later", "+", "Show a tenth of a second later", 100))
+                    .child(div().id("shift").role(Role::Status).ml_2().child(text)),
+            )
+            .child(soft("Or drag the dark bars.").text_sm())
+    }
+
+    /// Each button carries the answer it was drawn for. A newer check makes the backend refuse it.
+    fn buttons(
+        &self,
+        decision: &Decision,
+        case: Case,
+        fixes: Option<Vec<(i64, Fix)>>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let edition = self.shelf.edition(case);
+        let row = div().mt_5().flex().flex_wrap().items_center().gap_1();
+        let leave = |label| {
+            let questions: Vec<_> = decision
+                .cases
+                .iter()
+                .map(|&case| self.shelf.edition(case).question(case.problem.target()))
+                .collect();
+            self.action(quiet("leave", label), cx, move |view, _, cx| {
+                view.leave(questions.clone(), cx)
+            })
+        };
+        let again = || {
+            let cases = decision.cases.iter();
+            let editions: Vec<_> = cases.map(|&case| self.shelf.edition(case).id).collect();
+            self.action(primary(ANSWER, "Check again"), cx, move |view, _, cx| {
+                view.recheck(editions.clone(), cx)
+            })
+        };
+        let verdict = match case.problem {
+            Problem::Unconfirmed(id) => {
+                let interrupted = edition
+                    .publications
+                    .iter()
+                    .any(|p| p.id == id && p.state == SaveState::Interrupted);
+                let label = if interrupted {
+                    "Check what was saved"
+                } else {
+                    "Undo the save"
+                };
+                let action = self.folder_action(primary(ANSWER, label), cx, move |view, _, cx| {
+                    view.send(
+                        if interrupted {
+                            Command::Recover(id)
+                        } else {
+                            Command::Undo(vec![id])
+                        },
+                        cx,
+                    )
+                });
+                // A copy the user has edited since cannot be undone, but it can stay.
+                return row
+                    .child(action)
+                    .when(!interrupted, |row| row.child(leave("Leave as is")));
+            }
+            Problem::Blocked => return row.child(again()).child(leave("Ignore")),
+            Problem::Result(_, Verdict::Missing) => {
+                let answer = |button, needed| self.answer(button, &decision.cases, needed, cx);
+                if matches!(self.shelf.topic(case), Topic::Ask(_)) {
+                    return row
+                        .child(answer(primary(ANSWER, "Yes"), true))
+                        .child(answer(quiet("no", "No"), false));
+                }
+                let path = edition.path.clone();
+                return row
+                    .child(again())
+                    .when(self.backend.has_sources(), |row| {
+                        let search = quiet("search", "Search online");
+                        row.child(self.action(search, cx, move |view, _, cx| {
+                            view.read_video(path.clone(), true, cx);
+                        }))
+                    })
+                    .child(answer(quiet("no", "Not needed"), false));
+            }
+            Problem::Result(_, verdict) => verdict,
+        };
+        let savable = matches!(
+            verdict,
+            Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut)
+        );
+        if !savable {
+            let path = edition.path.clone();
+            let open = primary(ANSWER, "Open video")
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    window.focus(&view.focus, cx);
+                    view.read_video(path.clone(), false, cx);
+                    cx.notify();
+                }));
+            return row.child(open).child(leave("Leave as is"));
+        }
+        let Some(fixes) = fixes else {
+            return row.child(again()).child(leave("Leave as is"));
+        };
+        let shift = fixes[0].1.shift_ms;
+        let label = match (verdict, fixes.len()) {
+            (Verdict::Review(Doubt::Choice), _) => "Use this file".into(),
+            (Verdict::Review(_), _) => "Save a fixed copy".into(),
+            (Verdict::Fix(Change::Copy), 1) if shift == 0 => "Copy".into(),
+            (Verdict::Fix(Change::Copy), n) if shift == 0 => format!("Copy all {}", number(n)),
+            (_, 1) => "Fix".into(),
+            (_, n) => format!("Fix all {}", number(n)),
+        };
+        let evidence = self.evidence.as_ref();
+        let adjustable =
+            evidence.is_some_and(|e| matches!(e.state, Loaded::Ready(_)) && !e.adjusting);
+        row.child(
+            self.folder_action(primary(ANSWER, label), cx, move |view, _, cx| {
+                view.publish(fixes.clone(), cx)
+            }),
+        )
+        .child(leave("Leave as is"))
+        .when(adjustable, |row| {
+            row.child(
+                quiet("adjust", "Adjust")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(evidence) = &mut view.evidence {
+                            evidence.adjusting = true;
+                            cx.notify();
+                        }
+                    })),
+            )
+        })
+    }
+
+    /// Where the fix will go. The original always stays as it is.
+    fn destination(&self, case: Case, fixes: &[(i64, Fix)]) -> Option<String> {
+        let (_, fix) = fixes.first()?;
+        let many = fixes.len() > 1;
+        Some(match (fix.save, case.problem) {
+            (_, Problem::Result(_, Verdict::Review(Doubt::Cut))) => {
+                "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
+                    .into()
+            }
+            (Save::Export, _) => format!(
+                "Your own {} the name a player looks for, so the fixed {} to Reelign’s exports folder.",
+                if many {
+                    "files already have"
+                } else {
+                    "file already has"
+                },
+                if many { "copies go" } else { "copy goes" },
+            ),
+            _ if many => "Saves a new file next to each video. Your files stay as they are.".into(),
+            _ => format!(
+                "Saves {} next to the video. Your files stay as they are.",
+                fix.target
+                    .sidecar_path(&self.shelf.edition(case).path)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ),
+        })
+    }
+
+    /// A title with nothing left to decide.
+    fn settled(&self, item: &Item, edition: &Edition, cx: &Context<Self>) -> (Div, Div) {
+        let state = mark(item);
+        let text = match state {
+            Mark::Waiting => "Not checked yet.".into(),
+            Mark::Checking => "Being checked now.".into(),
+            Mark::Gone => {
+                "The last scan didn’t find this file. Reconnect the drive, then look for new videos in Settings.".into()
+            }
+            _ => sentence_case(&status(item)),
+        };
+        let mut content = heading(item_name(item), join(&self.place(item), &text));
+        if let Some(evidence) = &self.evidence
+            && let Loaded::Ready(inspection) = &evidence.state
+            && state == Mark::Fine
+            && let Some(file) = inspection
+                .files
+                .iter()
+                .find(|f| f.proposal == Proposal::InSync)
+                .or_else(|| inspection.files.first().filter(|f| !f.cues.is_empty()))
+        {
+            content = content
+                .child(picture(file, &inspection.speech, 0))
+                .child(legend(file, 0));
+        }
+        let wanted = item.editions.iter().filter(|e| e.wanted());
+        let editions: Vec<_> = wanted.map(|e| e.id).collect();
+        let content = content.children(
+            item.editions
+                .iter()
+                .flat_map(|e| &e.publications)
+                .filter(|p| p.state != SaveState::Undone)
+                .map(|p| self.publication_row(p, cx).mt_4()),
+        );
+        let controls = div()
+            .when(!editions.is_empty() && state != Mark::Checking, |el| {
+                let label = if state == Mark::Waiting {
+                    "Check now"
+                } else {
+                    "Check again"
+                };
+                el.child(div().mt_5().flex().ml(px(-11.)).child(self.action(
+                    quiet("check-title", label),
+                    cx,
+                    move |view, _, cx| view.recheck(editions.clone(), cx),
+                )))
+            })
+            .child(self.links(
+                edition,
+                &item.editions.iter().collect::<Vec<_>>(),
+                false,
+                cx,
+            ));
+        (content, controls)
+    }
+
+    fn links(&self, edition: &Edition, all: &[&Edition], asks: bool, cx: &Context<Self>) -> Div {
+        let id = edition.id;
+        let details = link("details", "Files and details")
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.open_details(id, window, cx);
+            }));
+        div()
+            .mt_6()
+            .flex()
+            .flex_wrap()
+            .gap_x_4()
+            .child(details)
+            .children(self.change_need(all, asks, cx))
+    }
+}
+
+fn heading(name: String, text: String) -> Div {
+    div()
+        .child(
+            div()
+                .text_size(px(19.))
+                .line_height(px(25.))
+                .font_weight(FontWeight::SEMIBOLD)
+                // Leave room for the close button.
+                .pr(px(56.))
+                .child(name),
+        )
+        .child(soft(text).mt_1())
+}
+
+pub(in crate::library) fn alert(error: &str) -> Stateful<Div> {
+    div()
+        .id("error")
+        .role(Role::Alert)
+        .aria_label(error.to_owned())
+        .pl_3()
+        .border_l_2()
+        .border_color(rgb(crate::theme::TODO))
+        .child(error.to_owned())
+}
+
+fn join(a: &str, b: &str) -> String {
+    [a, b]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|c| c.to_uppercase().to_string());
+    format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+}
+
+fn file_name(edition: &Edition) -> String {
+    edition
+        .path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn file_choice(
+    files: &[Preview],
+    candidates: &[usize],
+    shown: Option<usize>,
+    cx: &Context<Library>,
+) -> Div {
+    div()
+        .mt_4()
+        .flex()
+        .flex_col()
+        .children(candidates.iter().filter_map(|&i| {
+            let file = files.get(i)?;
+            let selected = shown == Some(i);
+            let name = std::path::Path::new(&file.source).file_name().map_or_else(
+                || file.source.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let state = file.change().map_or_else(String::new, brief_change);
+            let row = choice(("file", i), name, state)
+                .aria_selected(selected)
+                .when(selected, |el| {
+                    el.font_weight(FontWeight::SEMIBOLD).border_color(rgb(LINE))
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(evidence) = &mut view.evidence {
+                        evidence.picked = Some(i);
+                        evidence.shift = 0;
+                        cx.notify();
+                    }
+                }));
+            Some(row)
+        }))
+}

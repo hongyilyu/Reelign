@@ -4,7 +4,7 @@ use super::{
     CheckEdition, LaunchFailure, Target, block_claims, block_launch, db, pending_requests,
     prepare_worker, summarize,
 };
-use crate::{Command, EditionState, Error, Outcome, Preview, Verdict, boot, catalog::execute};
+use crate::{Command, Doubt, EditionState, Error, Preview, Verdict, boot, catalog::execute};
 
 async fn queue_pair(media: &std::path::Path) -> Result<i64, Error> {
     fs::write(media.join("Harbor.S01E01.mp4"), [])?;
@@ -218,6 +218,62 @@ async fn rebuilding_the_queue_is_idempotent_and_crashes_are_scoped() -> Result<(
 }
 
 #[tokio::test]
+async fn a_video_that_needs_no_subtitles_keeps_its_request_without_being_checked()
+-> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let first = queue_pair(media.path()).await?;
+        let need = |nothing| {
+            let languages = Default::default();
+            Command::Need(vec![(first, crate::Needs { nothing, languages })])
+        };
+        let jobs = async || {
+            prepare_worker(None).await?;
+            let query = db::query!("SELECT COUNT(*) FROM jobs");
+            Ok::<_, Error>((
+                query.scalar::<i64>().await?,
+                pending_requests().await?.len(),
+            ))
+        };
+        assert_eq!(jobs().await?, (Some(2), 2));
+        db::query!("UPDATE editions SET state = 'checking' WHERE id = {first}")
+            .update()
+            .await?;
+        let claimed = pending_requests().await?[0].generation;
+        let skipped = execute(need(true)).await?.items[0].editions[0].clone();
+        // A running check stops, since its claim is out of date.
+        assert_eq!(skipped.state, EditionState::Queued);
+        assert!(skipped.generation > claimed);
+        assert_eq!(jobs().await?, (Some(1), 1));
+        // A failure meant for the whole batch passes it by.
+        let lock = data.path().join("worker.lock");
+        let request = |generation| CheckEdition {
+            id: first,
+            generation,
+        };
+        let batch = [request(skipped.generation)];
+        block_launch(&lock, &batch, LaunchFailure::Worker("no start")).await?;
+        request(skipped.generation).block("no claim".into()).await?;
+        // Taking the answer back also brings back the check asked for before it.
+        assert!(execute(need(false)).await?.active);
+        assert_eq!(jobs().await?, (Some(2), 2));
+        // A paused run has nothing to resume once its videos are skipped.
+        execute(Command::Cancel).await?;
+        let rest = execute(Command::List).await?.items[1].editions[0].id;
+        assert!(execute(need(true)).await?.paused);
+        let needs = crate::Needs {
+            nothing: true,
+            ..Default::default()
+        };
+        assert!(!execute(Command::Need(vec![(rest, needs)])).await?.paused);
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn boot_invalidates_outdated_evidence_and_keeps_pending_requests() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let media = tempfile::tempdir()?;
@@ -266,17 +322,15 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
         "audio".into(),
         &[Target::English, Target::French],
         vec![],
+        None,
     )?;
     assert!(report.error.is_some());
     let saved: Report = serde_json::from_slice(&report.source_retry.ok_or("missing retry")?)?;
     assert!(matches!(saved.attempts[0].result, Ok(Remote::Listings(1))));
     let evidence = report.evidence.ok_or("missing evidence")?;
-    let results = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+    let results = &evidence.results;
     assert_eq!(results.len(), 1);
-    assert_eq!(
-        (results[0].target, results[0].verdict),
-        (Target::English, Verdict::Review)
-    );
+    assert_eq!(results[0].target, Target::English);
     let previews = evidence.previews;
     assert_eq!(previews.len(), 2);
     assert_eq!(previews.iter().flat_map(|p| &p.cues).count(), 1);
@@ -335,7 +389,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     assert_eq!(inputs.candidates, std::slice::from_ref(&srt));
     let source = super::Source {
         root: video.parent().ok_or("missing parent")?.to_owned(),
-        lookup: None,
+        lookup: super::identity(&video, "Show".into(), Some(1), Some(2), false),
         retry: None,
         previous: false,
         stamp: inputs.stamp,
@@ -355,8 +409,8 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     .ok_or("unexpected deferral")?;
     assert!(report.error.is_none());
     let evidence = report.evidence.ok_or("missing evidence")?;
-    let results = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
-    assert_eq!(results[0].verdict, Verdict::Review);
+    let results = &evidence.results;
+    assert_eq!(results[0].verdict, Verdict::Review(Doubt::Cut));
     let previews = evidence.previews;
     assert_eq!(previews.len(), 1);
     assert!(previews[0].detail.contains("Detected speech"));
@@ -509,7 +563,7 @@ async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Res
         let list = execute(Command::List).await?;
         assert_eq!(list.items[0].editions[0].state, EditionState::Idle);
         assert_eq!(list.items[1].editions[0].state, EditionState::Queued);
-        assert_eq!(crate::catalog::inspect(id).await?, [preview]);
+        assert_eq!(crate::catalog::inspect(id).await?.files, [preview]);
         Ok::<_, Error>(())
     })
     .await
@@ -529,9 +583,9 @@ fn listings_and_incomplete_sources_cannot_prove_a_missing_target()
         let empty = matches!(result, Ok(Remote::Empty));
         let mut batch = crate::Comparison::empty("Film.mp4".into());
         batch.report.record(Source::PlexSearch, "en", result);
-        let report = summarize(batch, "audio".into(), &[Target::English], vec![])?;
+        let report = summarize(batch, "audio".into(), &[Target::English], vec![], None)?;
         let evidence = report.evidence.ok_or("missing evidence")?;
-        let outcomes = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+        let outcomes = &evidence.results;
         assert_eq!(report.error.is_none(), empty);
         assert!(evidence.previews.is_empty());
         if empty {
@@ -557,11 +611,11 @@ fn listings_block_only_the_requested_languages_without_usable_text()
         batch
             .report
             .record(Source::PlexSearch, lang, Ok(Remote::Listings(1)));
-        let report = summarize(batch, "audio".into(), &[target], vec![])?;
+        let report = summarize(batch, "audio".into(), &[target], vec![], None)?;
         assert_eq!(report.error.is_some(), blocked);
         assert_eq!(report.source_retry.is_some(), blocked);
         let evidence = report.evidence.ok_or("missing evidence")?;
-        let outcomes = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+        let outcomes = &evidence.results;
         if blocked {
             assert!(outcomes.is_empty());
         } else {

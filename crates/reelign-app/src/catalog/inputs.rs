@@ -90,7 +90,7 @@ pub(super) fn check_sources(
     let found = take_file(&mut current).ok_or("Invalid current video metadata.")?;
     if found != video && matches!(video_policy, VideoPolicy::RequireMatch) {
         return Err(
-            "The video changed. Reconnect and rescan, or use Remove unavailable after rescanning to accept a replacement.",
+            "The video changed. Reconnect the original, or look for new videos in Settings and remove the old entry there.",
         );
     }
     // Older fingerprints may include a sequel that no longer matches.
@@ -102,7 +102,7 @@ pub(super) fn check_sources(
             .contains(Path::new(std::ffi::OsStr::from_bytes(path)))
         {
             return Err(
-                "A subtitle is unavailable. Reconnect and rescan, or use Remove unavailable after rescanning if intentionally removed.",
+                "A subtitle file is missing. Reconnect it, or look for new videos in Settings and remove the old entry there.",
             );
         }
     }

@@ -132,7 +132,7 @@ impl Revision {
             || *self != Self::capture(root, video, &files)?
         {
             return Err(io::Error::other(
-                "Inputs changed. Rescan and check this edition again.",
+                "The files changed since the last check. Look for new videos in Settings, then check this title again.",
             ));
         }
         Ok(())

@@ -1,4 +1,5 @@
 mod library;
+mod theme;
 
 use std::process::ExitCode;
 
@@ -37,7 +38,8 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(820.), px(540.)), cx);
+        theme::load_fonts(cx);
+        let bounds = Bounds::centered(None, size(px(1120.), px(740.)), cx);
         let options = WindowOptions {
             app_id: Some("reelign".into()),
             titlebar: Some(TitlebarOptions {

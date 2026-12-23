@@ -16,18 +16,19 @@ async fn cleanup_keeps_interrupted_and_saved_versions_and_requires_a_new_check()
         let f = Fixture::new().await?;
         let first = f.approve(Proposal::Unchanged).await?;
         assert!(
-            execute(Command::Publish {
+            execute(Command::Publish(vec![crate::Fix {
                 approval: first,
                 target: Target::English,
-                save: Save::Replace(1)
-            })
+                save: Save::Replace(1),
+                shift_ms: 0
+            }]))
             .await
             .is_err()
         );
         assert!(!f.output.exists());
         let saved = execute(save(first)).await?;
         let id = saved.items[0].editions[0].publications[0].id;
-        let pending = Plan::load(first, Target::English, None)
+        let pending = Plan::load(reviewed(first), None)
             .await?
             .intent(Save::Export, None)
             .await?;
@@ -39,16 +40,16 @@ async fn cleanup_keeps_interrupted_and_saved_versions_and_requires_a_new_check()
         let offline = &after.items[0].editions[0];
         assert!(offline.unavailable && offline.has_preview);
         assert_eq!(offline.publications.len(), 2);
-        assert!(inspect(f.edition).await?[0].approval.is_none());
+        assert!(inspect(f.edition).await?.files[0].approval.is_none());
         assert!(execute(save(first)).await.is_err());
         execute(Command::Recover(pending.id)).await?;
         assert_eq!(execute(clean()).await?.items[0].editions[0].id, f.edition);
         fs::rename(&held, &f.video)?;
         let active = execute(Command::Rescan(f.folder)).await?;
         assert!(!active.items[0].editions[0].unavailable);
-        assert!(inspect(f.edition).await?[0].approval.is_none());
+        assert!(inspect(f.edition).await?.files[0].approval.is_none());
         assert!(execute(save(first)).await.is_err());
-        execute(Command::Undo(id)).await?;
+        execute(Command::Undo(vec![id])).await?;
         assert!(!f.output.exists());
         Ok(())
     })
@@ -65,7 +66,7 @@ async fn reconnect_after_failed_undo_recovers_replacement_and_backup() -> Result
         let id = saved.items[0].editions[0].publications[0].id;
         let offline = data.path().join("offline");
         fs::rename(f.root.path(), &offline)?;
-        assert!(execute(Command::Undo(id)).await.is_err());
+        assert!(execute(Command::Undo(vec![id])).await.is_err());
         assert_eq!(Record::get(id).await?.state, "unverified");
         fs::rename(&offline, f.root.path())?;
         execute(Command::Rescan(f.folder)).await?;
@@ -76,16 +77,17 @@ async fn reconnect_after_failed_undo_recovers_replacement_and_backup() -> Result
         assert!(copy.can_replace(&f.video, Target::English));
         assert!(!copy.can_replace(&f.video, Target::French));
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
-        let updated = execute(Command::Publish {
+        let updated = execute(Command::Publish(vec![crate::Fix {
             approval: next,
             target: Target::English,
             save: Save::Replace(id),
-        })
+            shift_ms: 0,
+        }]))
         .await?;
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
-        execute(Command::Undo(
+        execute(Command::Undo(vec![
             updated.items[0].editions[0].publications[0].id,
-        ))
+        ]))
         .await?;
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
         Ok(())
@@ -105,18 +107,19 @@ async fn target_and_identity_must_still_match() -> Result<(), Error> {
         assert!(execute(save(before)).await.is_err());
         let approval = f.approve(Proposal::Offset).await?;
         assert!(
-            execute(Command::Publish {
+            execute(Command::Publish(vec![crate::Fix {
                 approval,
                 target: Target::French,
-                save: Save::Export
-            })
+                save: Save::Export,
+                shift_ms: 0
+            }]))
             .await
             .is_err()
         );
         db::query!("UPDATE editions SET episode=2,season=NULL WHERE id={id}")
             .update()
             .await?;
-        assert!(inspect(id).await?[0].approval.is_none());
+        assert!(inspect(id).await?.files[0].approval.is_none());
         assert!(execute(save(approval)).await.is_err());
         db::query!("UPDATE editions SET episode=NULL,ambiguous=1 WHERE id={id}")
             .update()
@@ -194,7 +197,7 @@ fn only_local_srt_provenance_can_produce_a_library_copy() -> Result<(), Box<dyn 
             }),
         });
     }
-    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![])?
+    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
         .evidence
         .ok_or("no evidence")?;
     let files = checked.previews;
@@ -277,7 +280,7 @@ fn actual_episode_conflicts_and_disagreeing_image_guides_are_inspection_only()
             }),
         });
     }
-    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![])?
+    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
         .evidence
         .ok_or("no evidence")?;
     assert_eq!(checked.previews.len(), 3);
@@ -286,6 +289,51 @@ fn actual_episode_conflicts_and_disagreeing_image_guides_are_inspection_only()
             .previews
             .iter()
             .all(|p| p.proposal == Proposal::Inspect)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_check_records_language_identity_and_a_taken_name() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{Change, Doubt, Outcome, Verdict};
+    let video = Path::new("/fixture/Film (2025).mkv");
+    let targets = [Target::English, Target::French];
+    let check = |suffix: &str, identified: bool| -> Result<Vec<Outcome>, String> {
+        let mut batch = Comparison::empty(video.into());
+        batch.candidates.push(Candidate {
+            path: video.with_extension(suffix),
+            origin: Origin::File,
+            sources: vec![],
+            result: Ok(Assessment {
+                timing: Ok(Evidence::Subtitles(Fit {
+                    alignment: Alignment::Offset(-1000),
+                    intervals: 32,
+                    worst_error_ms: 0,
+                })),
+                cues: reelign_core::parse_srt(
+                    "1\n00:00:02,000 --> 00:00:03,000\nClose the door.\n",
+                )
+                .map_err(|e| e.to_string())?,
+                script: None,
+                review: None,
+            }),
+        });
+        let lookup = identified
+            .then(|| crate::services::Lookup::from_title("Film (2025)", None))
+            .flatten();
+        let report = worker::summarize(batch, "Audio".into(), &targets, vec![], lookup.as_ref())?;
+        Ok(report.evidence.ok_or("no evidence")?.results)
+    };
+    let fix = Verdict::Fix(Change::Shift(-1000));
+    let unlabeled = check("srt", true)?;
+    let verdicts: Vec<_> = unlabeled.iter().map(|r| r.verdict).collect();
+    assert_eq!(verdicts, [fix, Verdict::Missing]);
+    assert!(!unlabeled[0].name_taken);
+    let named = &check("en.srt", true)?[0];
+    assert_eq!((named.verdict, named.name_taken), (fix, true));
+    assert_eq!(
+        check("en.srt", false)?[0].verdict,
+        Verdict::Review(Doubt::Identity)
     );
     Ok(())
 }
@@ -317,7 +365,7 @@ fn incomplete_maps_are_inspection_only() -> Result<(), Box<dyn std::error::Error
             }),
         });
     }
-    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![])?
+    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
         .evidence
         .ok_or("no evidence")?;
     assert_eq!(checked.previews.len(), 2);
@@ -326,4 +374,71 @@ fn incomplete_maps_are_inspection_only() -> Result<(), Box<dyn std::error::Error
         assert_eq!(file.proposal, Proposal::Inspect);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn a_checked_fix_saves_the_file_it_was_measured_on() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let video = f.video.clone();
+        let cues = reelign_core::parse_srt(ORIGINAL).map_err(|_| Error::Invalid("bad fixture"))?;
+        let candidate = |suffix: &str, alignment| Candidate {
+            path: if suffix == "en.srt" {
+                f.source.clone()
+            } else {
+                video.with_extension(suffix)
+            },
+            origin: Origin::File,
+            sources: vec![],
+            result: Ok(Assessment {
+                timing: Ok(Evidence::Subtitles(Fit {
+                    alignment,
+                    intervals: 32,
+                    worst_error_ms: 0,
+                })),
+                cues: cues.clone(),
+                script: None,
+                review: None,
+            }),
+        };
+        // Files in sync come first, so the English fix is not the first preview.
+        let mut batch = Comparison::empty(video.clone());
+        batch.candidates = vec![
+            candidate("fr.srt", Alignment::Unchanged),
+            candidate("en.srt", Alignment::Offset(-1000)),
+        ];
+        let targets = [Target::English, Target::French, Target::Spanish];
+        let lookup = crate::services::Lookup::from_title("Film (2025)", None);
+        let report = worker::summarize(batch, "Audio".into(), &targets, vec![], lookup.as_ref())
+            .map_err(Error::Scan)?;
+        let checked = report.evidence.ok_or(Error::Invalid("no evidence"))?;
+        f.check(&checked.previews).await?;
+        let (id, results) = (f.edition, serde_json::to_string(&checked.results)?);
+        db::query!("UPDATE editions SET results = {results} WHERE id = {id}")
+            .update()
+            .await?;
+        let catalog = execute(Command::List).await?;
+        let edition = &catalog.items[0].editions[0];
+        let problems: Vec<_> = edition.problems().collect();
+        use crate::{Change, Problem, Verdict};
+        assert_eq!(
+            problems,
+            [
+                Problem::Result(Target::English, Verdict::Fix(Change::Shift(-1000))),
+                Problem::Result(Target::Spanish, Verdict::Missing),
+            ]
+        );
+        let outcome = edition
+            .outcome(Target::English)
+            .ok_or(Error::Invalid("no outcome"))?;
+        let approval = edition
+            .approval(outcome.files[0])
+            .ok_or(Error::Invalid("not current"))?;
+        execute(save(approval)).await?;
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        Ok(())
+    })
+    .await
 }

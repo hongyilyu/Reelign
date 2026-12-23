@@ -67,6 +67,17 @@ impl SpeechTrack {
         Self { prefix, starts }
     }
 
+    /// Voiced frames in each tenth of a second, from 0 to 10, for display.
+    pub fn levels(&self) -> Vec<u8> {
+        self.prefix
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]) as u8)
+            .collect::<Vec<_>>()
+            .chunks(10)
+            .map(|frames| frames.iter().sum())
+            .collect()
+    }
+
     fn len(&self) -> i64 {
         self.prefix.len() as i64 - 1
     }

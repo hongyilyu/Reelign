@@ -34,15 +34,39 @@ fn queue(catalog: &Catalog) -> Command {
     }
 }
 
+/// Titles waiting, being checked, checked and blocked.
 fn counts(catalog: &Catalog) -> [usize; 4] {
-    use ItemStatus::*;
-    [Waiting, Checking, Checked, Blocked].map(|status| {
-        catalog
-            .items
-            .iter()
-            .filter(|i| i.status() == status)
-            .count()
-    })
+    use EditionState::*;
+    let mut counts = [0; 4];
+    for item in &catalog.items {
+        let any = |states: &[EditionState]| {
+            let mut files = item.editions.iter().filter(|e| !e.unavailable);
+            files.any(|e| states.contains(&e.state))
+        };
+        let slot = match () {
+            () if any(&[Checking]) => 1,
+            () if any(&[Blocked]) => 3,
+            () if any(&[Checked]) && !any(&[Idle, Queued, Paused]) => 2,
+            () => 0,
+        };
+        counts[slot] += 1;
+    }
+    counts
+}
+
+/// Compare snapshots across checks of the same files.
+fn any_check(mut catalog: Catalog) -> Catalog {
+    for edition in catalog.items.iter_mut().flat_map(|i| &mut i.editions) {
+        edition.generation = 0;
+    }
+    catalog
+}
+
+fn has(item: &Item, verdict: impl Fn(Verdict) -> bool) -> bool {
+    item.editions
+        .iter()
+        .flat_map(Edition::problems)
+        .any(|problem| matches!(problem, Problem::Result(_, found) if verdict(found)))
 }
 
 #[test]
@@ -279,8 +303,20 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     let done = backend.send(Command::List)?;
     assert_eq!(counts(&done), [0, 0, 30, 0]);
     assert!(!done.active && !done.paused);
-    assert_eq!(done.items.iter().filter(|i| i.review()).count(), 3);
-    assert_eq!(done.items.iter().filter(|i| i.missing()).count(), 27);
+    assert_eq!(
+        done.items
+            .iter()
+            .filter(|i| has(i, |v| matches!(v, Verdict::Review(_))))
+            .count(),
+        3
+    );
+    assert_eq!(
+        done.items
+            .iter()
+            .filter(|i| has(i, |v| v == Verdict::Missing))
+            .count(),
+        27
+    );
     assert!(
         done.items
             .iter()
@@ -290,7 +326,7 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(backend.send(queue(&done))?, done);
     let edition = &done.items[0].editions[0];
     fs::rename(&media, root.join("disconnected"))?;
-    let previews = backend.runtime.block_on(backend.inspect(edition.id))?;
+    let previews = backend.runtime.block_on(backend.inspect(edition.id))?.files;
     assert_eq!(previews.len(), 2);
     assert_eq!(previews[0].cues[0].text, "First line\n第二行");
     assert_eq!(previews[0].cues[0].original, 100..750);
@@ -311,7 +347,7 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     assert!(worker().status()?.success());
     let blocked = backend.send(Command::List)?;
     assert_eq!(counts(&blocked), [0, 0, 29, 1]);
-    assert!(!blocked.items[0].missing());
+    assert!(!has(&blocked.items[0], |v| v == Verdict::Missing));
     assert!(blocked.items[0].editions[0].has_preview);
     assert_eq!(fs::read_to_string(&subtitle)?, "broken");
     let inspect = || backend.runtime.block_on(backend.inspect(edition.id));
@@ -326,7 +362,10 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&subtitle, SRT)?;
     backend.send(queue(&blocked))?;
     assert!(worker().status()?.success());
-    assert_eq!(backend.send(Command::Rescan(edition.root_id))?, done);
+    assert_eq!(
+        any_check(backend.send(Command::Rescan(edition.root_id))?),
+        any_check(done)
+    );
     Ok(())
 }
 
@@ -701,18 +740,30 @@ async fn disconnected_subtitles_and_replacement_videos_keep_evidence_until_remov
         fs::rename(&subs, &held)?;
         let missing = run(Command::Rescan(root)).await?;
         assert!(missing.items[0].editions[0].unavailable);
-        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        assert_eq!(
+            catalog::inspect(id).await?.files[0].cues[0].text,
+            "Stored line"
+        );
         fs::rename(&held, &subs)?;
         assert_eq!(run(Command::Rescan(root)).await?, original);
         fs::write(&video, b"different movie")?;
         let replaced = run(Command::Rescan(root)).await?;
         assert!(replaced.items[0].editions[0].unavailable);
-        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        assert_eq!(
+            catalog::inspect(id).await?.files[0].cues[0].text,
+            "Stored line"
+        );
         run(Command::Targets(vec![Target::French])).await?;
-        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        assert_eq!(
+            catalog::inspect(id).await?.files[0].cues[0].text,
+            "Stored line"
+        );
         let rescanned = run(Command::Rescan(root)).await?;
         assert!(rescanned.items[0].editions[0].unavailable);
-        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        assert_eq!(
+            catalog::inspect(id).await?.files[0].cues[0].text,
+            "Stored line"
+        );
         run(Command::RemoveUnavailable(vec![id])).await?;
         let restored = run(Command::Rescan(root)).await?;
         let new = &restored.items[0].editions[0];
@@ -740,7 +791,7 @@ fn rescan_accepts_a_finished_copy_but_preserves_previous_subtitle_paths() -> Res
     assert!(missing.items[0].editions[0].unavailable);
     fs::write(&sub, SRT)?;
     let refreshed = backend.send(Command::Rescan(root))?;
-    assert_eq!(refreshed, added);
+    assert_eq!(any_check(refreshed.clone()), any_check(added));
     assert!(backend.send(queue(&refreshed))?.active);
     Ok(())
 }
@@ -761,10 +812,13 @@ fn rescan_before_first_success_preserves_known_subtitles() -> Result<(), Error> 
     fs::rename(&subs, &offline)?;
     let detached = backend.send(Command::Rescan(root))?;
     assert!(detached.items[0].editions[0].unavailable);
-    assert!(!detached.active && !detached.items[0].missing());
+    assert!(!detached.active && !has(&detached.items[0], |v| v == Verdict::Missing));
     assert_eq!(backend.send(queue(&detached))?, detached);
     fs::rename(&offline, &subs)?;
-    assert_eq!(backend.send(Command::Rescan(root))?, queued);
+    assert_eq!(
+        any_check(backend.send(Command::Rescan(root))?),
+        any_check(queued)
+    );
     Ok(())
 }
 
@@ -810,5 +864,28 @@ fn styled_sidecars_share_the_inventory_fingerprint_and_disconnect_protection() -
                 .all(|e| !e.unavailable)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn splitting_a_film_series_survives_a_restart() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    for film in ["Lantern Street (1994)", "Lantern Street 2 (1997)"] {
+        fs::write(media.path().join(film).with_extension("mkv"), [])?;
+    }
+    let grouped = |catalog: &Catalog| catalog.items.iter().filter(|i| i.series.is_some()).count();
+    let change = |together| Command::GroupFilms {
+        series: "Lantern Street".into(),
+        together,
+    };
+    let backend = Backend::start_in(data.path().into())?;
+    let added = backend.send(Command::Add(vec![media.path().into()]))?;
+    assert_eq!(grouped(&added), 2);
+    assert_eq!(grouped(&backend.send(change(false))?), 0);
+    drop(backend);
+    let backend = Backend::start_in(data.path().into())?;
+    assert_eq!(grouped(&backend.send(Command::List)?), 0);
+    assert_eq!(grouped(&backend.send(change(true))?), 2);
     Ok(())
 }

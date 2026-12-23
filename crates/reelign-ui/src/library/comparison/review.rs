@@ -1,7 +1,7 @@
 use super::{
-    ACCENT, Alignment, Candidate, Inspection, Library, MUTED, Save, Screen, button, file_header,
-    proposal, secondary_button, summary,
+    Alignment, Candidate, Inspection, Library, Save, Screen, file_header, proposal, summary,
 };
+use crate::theme::{INK, SOFT, primary, secondary};
 use gpui::{Context, Div, FontWeight, ListOffset, div, prelude::*, px, rgb};
 use reelign_app::{Assessment, Review};
 
@@ -139,12 +139,12 @@ impl Library {
         };
         if valid {
             header = header.child(
-                button("save-copy", label)
+                primary("save-copy", label)
                     .cursor_pointer()
                     .on_click(cx.listener(|view, _, _, cx| view.save_copy(cx))),
             );
         } else if a.review.is_some() {
-            header = header.child(div().text_color(rgb(MUTED)).child("Save unavailable"));
+            header = header.child(div().text_color(rgb(SOFT)).child("Save unavailable"));
         }
         let mut content = div().child(header);
         if let Some(review) = &a.review {
@@ -193,7 +193,7 @@ impl Library {
             review.source.as_deref().unwrap_or("Manual adjustment")
         };
         let action = |id: &'static str, text: &'static str, edit: Edit| {
-            secondary_button(id, text)
+            secondary(id, text)
                 .px_2()
                 .py_1()
                 .cursor_pointer()
@@ -212,8 +212,8 @@ impl Library {
                     .when(!compact, |el| {
                         el.child(
                             div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_sm()
+                                .text_color(rgb(SOFT))
                                 .child(source.to_owned()),
                         )
                     }),
@@ -221,7 +221,7 @@ impl Library {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ACCENT))
+                    .text_color(rgb(INK))
                     .child(format!("{:+} ms", section.shift_ms)),
             );
         if sections.len() > 1 {

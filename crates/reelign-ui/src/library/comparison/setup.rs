@@ -1,7 +1,6 @@
 use super::super::waveform;
-use super::{
-    FileRole, LINE, Library, MUTED, Screen, WARNING, button, file_header, footer, secondary_button,
-};
+use super::{FileRole, Library, Screen, file_header, footer};
+use crate::theme::{INK, LINE, SOFT, primary, secondary};
 use gpui::{Context, Div, FontWeight, Stateful, div, prelude::*, px, rgb};
 use reelign_app::Video;
 
@@ -22,13 +21,13 @@ pub(super) fn render(
             }))
     };
     let setup = if let Some(video) = video {
-        let change = pick(secondary_button("change", "Change video"), FileRole::Video);
+        let change = pick(secondary("change", "Change video"), FileRole::Video);
         let found = video.found_count();
         let choose = pick(
             if found > 0 {
-                secondary_button("candidates", "Add subtitles")
+                secondary("candidates", "Add subtitles")
             } else {
-                button("candidates", "Choose subtitles")
+                primary("candidates", "Choose subtitles")
             },
             FileRole::Candidates,
         );
@@ -37,7 +36,7 @@ pub(super) fn render(
             .gap_2()
             .when(found > 0, |el| {
                 el.child(
-                    button("analyze", "Check subtitles")
+                    primary("analyze", "Check subtitles")
                         .cursor_pointer()
                         .on_click(cx.listener(|view, _, window, cx| {
                             if let Screen::Setup {
@@ -54,23 +53,22 @@ pub(super) fn render(
             .when(has_sources, |actions| {
                 actions.child(super::search_button(false, cx))
             });
-        let tracks = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_color(rgb(MUTED))
-                    .child(video.audio_label()),
-            )
-            .when(video.multiple_tracks(), |el| {
-                el.child(
-                    secondary_button("track", "Next track")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|view, _, _, cx| {
+        let tracks =
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgb(SOFT))
+                        .child(video.audio_label()),
+                )
+                .when(video.multiple_tracks(), |el| {
+                    el.child(secondary("track", "Next track").cursor_pointer().on_click(
+                        cx.listener(|view, _, _, cx| {
                             if let Screen::Setup {
                                 video: Some(v),
                                 error,
@@ -80,9 +78,9 @@ pub(super) fn render(
                                 *error = None;
                                 cx.notify();
                             }
-                        })),
-                )
-            });
+                        }),
+                    ))
+                });
         let (title, description) = match found {
             0 if has_sources => (
                 "No matching local subtitles found".to_owned(),
@@ -115,7 +113,7 @@ pub(super) fn render(
                     .child(title),
             )
             .when(!compact, |el| {
-                el.child(div().text_color(rgb(MUTED)).child(description))
+                el.child(div().text_color(rgb(SOFT)).child(description))
             })
             .child(actions)
     } else {
@@ -133,7 +131,7 @@ pub(super) fn render(
                     .child("Sync subtitles to a video"),
             )
             .child(
-                div().text_center().text_color(rgb(MUTED)).child(
+                div().text_center().text_color(rgb(SOFT)).child(
                     "Choose a movie or episode. Reelign finds nearby and embedded subtitles.",
                 ),
             )
@@ -141,7 +139,7 @@ pub(super) fn render(
                 div()
                     .mt_2()
                     .flex()
-                    .child(pick(button("video", "Choose video"), FileRole::Video)),
+                    .child(pick(primary("video", "Choose video"), FileRole::Video)),
             )
     };
     body.child(
@@ -161,12 +159,7 @@ pub(super) fn render(
                     .py(if compact { px(4.) } else { px(16.) })
                     .child(setup)
                     .when_some(error, |el, error| {
-                        el.child(
-                            div()
-                                .mt_4()
-                                .text_color(rgb(WARNING))
-                                .child(error.to_owned()),
-                        )
+                        el.child(div().mt_4().text_color(rgb(INK)).child(error.to_owned()))
                     }),
             ),
     )

@@ -4,23 +4,43 @@ use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, Task, Window, div,
     prelude::*, px, rgb,
 };
-use reelign_app::parse_check_limit;
+use reelign_app::{Command, LibraryRoot, parse_check_limit};
 
-use super::{ACCENT, LINE, Library, MUTED, WARNING, button, secondary_button};
+use super::{
+    Library,
+    panel::alert,
+    shelf::{list, plural},
+};
+use crate::theme::{
+    INK, LINE, OUTLINE, PAPER, SOFT, TODO, link, primary, quiet, secondary, soft, title,
+};
 
-const LABEL: &str = "Videos checked at a time";
-const RESOURCES: &str = "Checks run on this computer. Higher counts can increase CPU and memory use, plus network traffic for shared files.";
+const RESOURCES: &str = "More at once finishes sooner, but uses more of this computer and of the network for shared folders.";
+const TIMING: &str = "A change applies after you pause and resume the current check.";
 
-pub(super) enum Settings {
+pub(super) struct Settings {
+    checks: Checks,
+    /// Removal the user still has to confirm.
+    confirm: Option<Removal>,
+}
+
+/// How many videos are checked at a time. The other settings do not wait for it.
+enum Checks {
     Loading { _task: Task<()> },
     LoadFailed,
     Ready(Editor),
 }
 
-pub(super) struct Editor {
+struct Editor {
     input: FocusHandle,
     count: Count,
     saving: Option<Task<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Folder(i64),
+    Missing(i64),
 }
 
 struct Count {
@@ -91,57 +111,34 @@ impl Count {
 }
 
 impl Library {
-    pub(super) fn settings_button(&self, narrow: bool, cx: &Context<Self>) -> Div {
-        let controls = div().flex().items_center().gap_2();
-        if let Some(settings) = &self.settings {
-            if settings.saving() {
-                return controls.child("Saving…");
-            }
-            let changed = matches!(settings, Settings::Ready(editor) if editor.count.changed());
-            let close = secondary_button("close-settings", if changed { "Cancel" } else { "Done" });
-            return controls
-                .child(
-                    close
-                        .cursor_pointer()
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.close_settings(window, cx);
-                        })),
-                )
-                .when(changed, |el| {
-                    let save = button("save-settings", "Save");
-                    el.child(
-                        if matches!(settings, Settings::Ready(editor) if editor.count.value.is_ok())
-                        {
-                            save.cursor_pointer()
-                                .on_click(cx.listener(|view, _, _, cx| view.save_settings(cx)))
-                        } else {
-                            save.tab_stop(false)
-                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                    window.prevent_default()
-                                })
-                                .aria_description("Unavailable until the count is valid.")
-                                .opacity(0.4)
-                        },
-                    )
-                });
-        }
-        let (shortcut, accessible) = if cfg!(target_os = "macos") {
-            ("⌘,", "Meta+,")
-        } else {
-            ("Ctrl+,", "Control+,")
+    pub(super) fn settings_buttons(&self, cx: &Context<Self>) -> Div {
+        let controls = div().flex().items_center().gap_1();
+        let Some(settings) = &self.settings else {
+            return controls;
         };
-        controls.child(
-            secondary_button("settings", "Settings")
-                .aria_keyshortcuts(accessible)
-                .when(!narrow, |el| {
-                    el.flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(shortcut))
+        if settings.saving() {
+            return controls.child("Saving…");
+        }
+        let count = settings.editor().map(|editor| &editor.count);
+        let changed = count.is_some_and(Count::changed);
+        controls
+            .child(
+                quiet("close-settings", if changed { "Cancel" } else { "Done" })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, window, cx| view.close_settings(window, cx))),
+            )
+            .when(changed, |el| {
+                let save = primary("save-settings", "Save");
+                el.child(if count.is_some_and(|count| count.value.is_ok()) {
+                    save.cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| view.save_settings(cx)))
+                } else {
+                    save.tab_stop(false)
+                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .aria_description("Unavailable until the count is valid.")
+                        .opacity(0.4)
                 })
-                .cursor_pointer()
-                .on_click(cx.listener(|view, _, window, cx| view.open_settings(window, cx))),
-        )
+            })
     }
 
     pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -152,26 +149,29 @@ impl Library {
         let response = self.backend.check_limit();
         let task = cx.spawn(async move |this, cx| {
             let result = response.await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                view.settings = Some(match result {
-                    Ok(saved) => {
-                        let input = cx.focus_handle().tab_stop(true);
-                        window.focus(&input, cx);
-                        Settings::Ready(Editor {
-                            input,
-                            count: Count::new(saved),
-                            saving: None,
-                        })
-                    }
+            let _ = this.update(cx, |view, cx| {
+                let Some(settings) = &mut view.settings else {
+                    return;
+                };
+                settings.checks = match result {
+                    Ok(saved) => Checks::Ready(Editor {
+                        input: cx.focus_handle().tab_stop(true),
+                        count: Count::new(saved),
+                        saving: None,
+                    }),
                     Err(err) => {
                         eprintln!("Cannot read settings: {err}");
-                        Settings::LoadFailed
+                        Checks::LoadFailed
                     }
-                });
+                };
                 cx.notify();
             });
         });
-        self.settings = Some(Settings::Loading { _task: task });
+        self.settings = Some(Settings {
+            checks: Checks::Loading { _task: task },
+            confirm: None,
+        });
+        self.languages = None;
         cx.notify();
     }
 
@@ -181,11 +181,12 @@ impl Library {
         }
         window.focus(&self.focus, cx);
         self.settings = None;
+        self.languages = None;
         cx.notify();
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(Settings::Ready(editor)) = &mut self.settings else {
+        let Some(editor) = self.settings.as_mut().and_then(Settings::editor_mut) else {
             return;
         };
         let Ok(count) = editor.count.value else {
@@ -195,7 +196,7 @@ impl Library {
         editor.saving = Some(cx.spawn(async move |this, cx| {
             let result = response.await;
             let _ = this.update_in(cx, |view, window, cx| {
-                let Some(Settings::Ready(editor)) = &mut view.settings else {
+                let Some(editor) = view.settings.as_mut().and_then(Settings::editor_mut) else {
                     return;
                 };
                 editor.saving = None;
@@ -224,7 +225,7 @@ impl Library {
             self.close_settings(window, cx);
             return;
         }
-        let Some(Settings::Ready(editor)) = &mut self.settings else {
+        let Some(editor) = self.settings.as_mut().and_then(Settings::editor_mut) else {
             return;
         };
         if !editor.input.is_focused(window) || editor.saving.is_some() {
@@ -262,22 +263,73 @@ impl Library {
     }
 }
 
+impl Settings {
+    fn editor(&self) -> Option<&Editor> {
+        match &self.checks {
+            Checks::Ready(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    fn editor_mut(&mut self) -> Option<&mut Editor> {
+        match &mut self.checks {
+            Checks::Ready(editor) => Some(editor),
+            _ => None,
+        }
+    }
+
+    fn saving(&self) -> bool {
+        self.editor().is_some_and(|editor| editor.saving.is_some())
+    }
+
+    fn checks(&self, active: bool, window: &Window, cx: &Context<Library>) -> Div {
+        let content = div().flex().flex_col().gap_2();
+        let editor = match &self.checks {
+            Checks::Loading { .. } => return content.child("Loading…"),
+            Checks::LoadFailed => {
+                return content.child(alert(
+                    "Could not load settings. Close Settings and try again.",
+                ));
+            }
+            Checks::Ready(editor) => editor,
+        };
+        let error = if editor.count.save_failed {
+            Some("Could not save settings to the local catalog. Try again.")
+        } else {
+            editor.count.value.as_ref().err().map(String::as_str)
+        };
+        content
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(editor.field(active, window, cx))
+                    .child("at a time"),
+            )
+            .children(error.map(alert))
+            .child(soft(RESOURCES))
+            .when(active, |el| el.child(soft(TIMING)))
+    }
+}
+
 impl Editor {
     fn field(
         &self,
-        timing: &str,
+        active: bool,
         window: &Window,
         cx: &Context<Library>,
     ) -> impl IntoElement + use<> {
         let focused = self.input.is_focused(window) && self.saving.is_none();
         let preview = self.count.preview();
+        let timing = if active { TIMING } else { "" };
         div()
             .id("check-limit")
             .track_focus(&self.input)
             .tab_stop(true)
             .role(Role::NumberInput)
-            .aria_label(LABEL)
-            .aria_description(format!("Default is 1. {timing} {RESOURCES}"))
+            .aria_label("Videos checked at a time")
+            .aria_description(format!("Default is 1. {RESOURCES} {timing}"))
             .aria_value(preview.clone())
             .when_some(self.count.value.as_ref().ok(), |field, count| {
                 field.aria_numeric_value(f64::from(count.get()))
@@ -287,7 +339,7 @@ impl Editor {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, window, cx| {
-                    if let Some(Settings::Ready(editor)) = &mut view.settings {
+                    if let Some(editor) = view.settings.as_mut().and_then(Settings::editor_mut) {
                         editor.count.selected = true;
                         window.focus(&editor.input, cx);
                         cx.notify();
@@ -296,94 +348,223 @@ impl Editor {
             )
             .flex()
             .items_center()
-            .w(px(152.))
-            .h_10()
+            .w(px(120.))
+            .h(px(36.))
             .px_3()
             .rounded_md()
             .border_1()
-            .border_color(rgb(if focused { ACCENT } else { LINE }))
-            .bg(rgb(0x101517))
+            .border_color(rgb(if focused { INK } else { OUTLINE }))
+            .bg(rgb(PAPER))
             .overflow_hidden()
-            .text_lg()
             .child(
                 div()
-                    .when(focused && self.count.selected, |el| el.bg(rgb(0x415c37)))
+                    .when(focused && self.count.selected, |el| el.bg(rgb(LINE)))
                     .child(preview),
             )
             .when(focused && !self.count.selected, |row| {
-                row.child(div().w_px().h_5().bg(rgb(ACCENT)))
+                row.child(div().w_px().h_5().bg(rgb(INK)))
             })
     }
 }
 
-impl Settings {
-    fn saving(&self) -> bool {
-        matches!(self, Self::Ready(editor) if editor.saving.is_some())
-    }
-
-    pub(super) fn panel(&self, active: bool, window: &Window, cx: &Context<Library>) -> Div {
-        let timing = if active {
-            "Changes apply to the next batch. To switch sooner, save, then choose Cancel all and Resume."
-        } else {
-            "Changes apply to the next batch of library checks."
+impl Library {
+    pub(super) fn settings_page(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {
+        let Some(settings) = &self.settings else {
+            return div();
         };
-        let panel = div()
-            .id("settings-panel")
-            .overflow_y_scroll()
-            .w_full()
-            .max_w(px(540.))
-            .py_4()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Library checks"),
-            )
-            .child(div().h_px().bg(rgb(LINE)));
-        let alert = |error: &str| {
+        let section = |name: &'static str, content: Div| {
             div()
-                .id("settings-error")
-                .role(Role::Alert)
-                .aria_label(error.to_owned())
-                .text_color(rgb(WARNING))
-                .child(error.to_owned())
+                .py_5()
+                .flex()
+                .when(narrow, |el| el.flex_col().gap_2())
+                .child(
+                    div()
+                        .w(px(150.))
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .child(content.flex_1().min_w_0())
         };
-        let panel = match self {
-            Self::Loading { .. } => panel.child("Loading settings…"),
-            Self::LoadFailed => panel.child(alert(
-                "Could not load settings. Close Settings and try again.",
-            )),
-            Self::Ready(editor) => {
-                let error = if editor.count.save_failed {
-                    Some("Could not save settings to the local catalog. Try again.")
-                } else {
-                    editor.count.value.as_ref().err().map(String::as_str)
-                };
-                panel
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(LABEL))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(editor.field(timing, window, cx))
-                            .child(div().text_color(rgb(MUTED)).child("Default is 1")),
-                    )
-                    .when_some(error, |panel, message| panel.child(alert(message)))
-                    .child(div().text_color(rgb(MUTED)).child(RESOURCES))
-                    .child(timing)
-            }
-        };
+        let checks = settings.checks(self.shelf.catalog.active, window, cx);
+        let page = div()
+            .id("settings-page")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(if narrow { 20. } else { 32. }))
+            .pb_8()
+            .child(title("Settings"))
+            .child(section("Folders", self.folders(settings, cx)).mt_1())
+            .when(!self.shelf.catalog.roots.is_empty(), |el| {
+                el.child(section("Subtitles", self.languages_section(cx)))
+            })
+            .child(section("Checking", checks))
+            .child(section(
+                "One video",
+                div().flex().child(
+                    link("one-video", "Check one video")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.check_one_video(window, cx);
+                        })),
+                ),
+            ))
+            .children(self.error.as_ref().map(|error| alert(error).mt_3()));
         div()
             .flex_1()
             .min_h_0()
+            .w_full()
+            .max_w(px(900.))
+            .mx_auto()
+            .child(page)
+    }
+
+    fn languages_section(&self, cx: &Context<Self>) -> Div {
+        let targets = &self.shelf.catalog.targets;
+        if self.languages.is_some() {
+            return self.language_picker(cx);
+        }
+        let names: Vec<_> = targets.iter().map(|t| t.label().to_owned()).collect();
+        div()
             .flex()
-            .justify_center()
-            .px_6()
-            .child(panel)
+            .flex_wrap()
+            .gap_x_3()
+            .child(list(&names))
+            .child(self.change_languages("Change", cx))
+    }
+
+    fn folders(&self, settings: &Settings, cx: &Context<Self>) -> Div {
+        let roots = &self.shelf.catalog.roots;
+        let paths: Vec<_> = roots.iter().map(|root| root.path.clone()).collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(roots.is_empty(), |el| el.child(soft("None yet.")))
+            .children(roots.iter().map(|root| self.folder(root, settings, cx)))
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_5()
+                    .child(self.folder_action(
+                        link("add-folder", "Add a folder"),
+                        cx,
+                        |view, _, cx| view.choose_folder(cx),
+                    ))
+                    .when(!paths.is_empty(), |el| {
+                        el.child(self.folder_action(
+                            link("rescan", "Look for new videos"),
+                            cx,
+                            // Adding a saved folder scans it again.
+                            move |view, _, cx| view.send(Command::Add(paths.clone()), cx),
+                        ))
+                    }),
+            )
+    }
+
+    fn folder(&self, root: &LibraryRoot, settings: &Settings, cx: &Context<Self>) -> Div {
+        let id = root.id;
+        let path = root.path.display().to_string();
+        let files = self.shelf.editions().filter(|e| e.root_id == id);
+        let (missing, found): (Vec<_>, Vec<_>) = files.partition(|e| e.unavailable);
+        let missing: Vec<_> = missing.iter().map(|e| e.id).collect();
+        let ask = |key: &'static str, label: &'static str, removal: Removal| {
+            self.folder_action(link((key, id as usize), label), cx, move |view, _, _| {
+                if let Some(settings) = &mut view.settings {
+                    settings.confirm = Some(removal);
+                }
+            })
+            .aria_label(format!("{label}: {path}"))
+        };
+        let row = div().child(
+            div()
+                .flex()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(path.clone())
+                        .child(soft(plural(found.len(), "video"))),
+                )
+                .child(ask("remove", "Remove", Removal::Folder(id))),
+        );
+        let row = if missing.is_empty() {
+            row
+        } else {
+            row.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_3()
+                    .text_color(rgb(SOFT))
+                    .child(format!("{} not found.", plural(missing.len(), "video")))
+                    .child(ask(
+                        "forget-missing",
+                        "Remove from the library",
+                        Removal::Missing(id),
+                    )),
+            )
+        };
+        let Some(removal) = settings
+            .confirm
+            .filter(|r| matches!(r, Removal::Folder(f) | Removal::Missing(f) if *f == id))
+        else {
+            return row;
+        };
+        let (question, label) = match removal {
+            Removal::Folder(_) => (
+                "Remove this folder and its results? Your files stay where they are, but Reelign can no longer undo its saves there.",
+                "Remove folder",
+            ),
+            Removal::Missing(_) => (
+                "Remove the videos that weren’t found, and their results? Any with a saved copy stay.",
+                "Remove videos",
+            ),
+        };
+        row.child(
+            div()
+                .my_2()
+                .pl_3()
+                .border_l_2()
+                .border_color(rgb(TODO))
+                .child(question)
+                .child(
+                    div()
+                        .mt_2()
+                        .flex()
+                        .gap_1()
+                        .child(self.folder_action(
+                            secondary(("confirm", id as usize), label),
+                            cx,
+                            move |view, _, cx| {
+                                if let Some(settings) = &mut view.settings {
+                                    settings.confirm = None;
+                                }
+                                let missing = missing.clone();
+                                view.send(
+                                    match removal {
+                                        Removal::Folder(id) => Command::Forget(id),
+                                        Removal::Missing(_) => Command::RemoveUnavailable(missing),
+                                    },
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(
+                            quiet(("keep", id as usize), "Keep")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    if let Some(settings) = &mut view.settings {
+                                        settings.confirm = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
     }
 }
 
