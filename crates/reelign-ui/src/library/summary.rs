@@ -142,8 +142,10 @@ impl Library {
         let all = titles > 1;
         let cases: Vec<_> = decisions.iter().flat_map(|d| d.cases.clone()).collect();
         // Files that came back after a scan missed them need a new check before a save.
-        let fix =
-            |&case: &Case| Some((self.shelf.edition(case).id, self.shelf.fix(case, None, 0)?));
+        let fix = |&case: &Case| {
+            let fix = self.shelf.fix(case, None, self.adjusted(case))?;
+            Some((self.shelf.edition(case).id, fix))
+        };
         let fixes: Vec<_> = cases.iter().filter_map(fix).collect();
         let stale = fixes.len() < cases.len();
         let label = match topic {

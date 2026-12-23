@@ -27,7 +27,7 @@ use map::Entry;
 use panel::{Answer, Evidence, Panel, Step, alert};
 use reelign_app::{Backend, Catalog, Command, Error, Target};
 use settings::Settings;
-use shelf::{Key, Kind, Shelf, Topic};
+use shelf::{Key, Kind, Shelf, Subject, Topic};
 
 use crate::theme::{FONT, GROUND, INK, SOFT, primary, quiet, soft, title};
 
@@ -82,7 +82,8 @@ pub struct Library {
     rows: ListState,
     handles: HashMap<Key, FocusHandle>,
     step: Option<Step>,
-    last: Option<Answer>,
+    /// The last answer, and what was open when it was given.
+    last: Option<(Answer, Option<Subject>)>,
     pace: Option<Pace>,
     page: Page,
     screen: Screen,
@@ -460,9 +461,10 @@ impl Library {
 
     fn overview(&mut self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let width = window.viewport_size().width;
-        let side = self.side(cx);
         // The smallest windows have no room for both.
-        if narrow && side.is_some() && window.viewport_size().height < px(COMPACT) {
+        let alone = narrow && window.viewport_size().height < px(COMPACT);
+        let side = self.side(alone, cx);
+        if alone && side.is_some() {
             return div().flex_1().min_h_0().children(side);
         }
         let main = div()

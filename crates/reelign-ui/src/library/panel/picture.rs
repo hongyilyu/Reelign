@@ -25,6 +25,30 @@ fn focus(file: &Preview) -> usize {
     cut.map_or(file.cues.len() / 3, |i| i.saturating_sub(2))
 }
 
+fn wide(range: &Range<u32>) -> Range<i64> {
+    i64::from(range.start)..i64::from(range.end)
+}
+
+fn proposed(line: &Line, shift: i64) -> Option<Range<i64>> {
+    let range = wide(line.proposed.as_ref()?);
+    Some(range.start + shift..range.end + shift)
+}
+
+fn moves(file: &Preview, shift: i64) -> bool {
+    let moved = |line: &Line| proposed(line, shift).is_some_and(|p| p != wide(&line.original));
+    file.cues.iter().any(moved)
+}
+
+/// Says what the rows of the picture are.
+pub(super) fn legend(file: &Preview, shift: i64) -> Div {
+    let text = if moves(file, shift) {
+        "Speech, the subtitles now, and after the fix."
+    } else {
+        "Speech and subtitles."
+    };
+    div().mt_1().text_sm().text_color(rgb(SOFT)).child(text)
+}
+
 /// Bars for speech, then the original times if they change, then the proposed ones.
 pub(super) fn picture(file: &Preview, speech: &[u8], shift: i64) -> Stateful<Div> {
     let Some(first) = file.cues.get(focus(file)) else {
@@ -62,15 +86,7 @@ pub(super) fn picture(file: &Preview, speech: &[u8], shift: i64) -> Stateful<Div
             .overflow_hidden()
             .children(blocks)
     };
-    let wide = |r: &Range<u32>| i64::from(r.start)..i64::from(r.end);
-    let proposed = |line: &Line| {
-        let range = wide(line.proposed.as_ref()?);
-        Some(range.start + shift..range.end + shift)
-    };
-    let moved = file
-        .cues
-        .iter()
-        .any(|line| proposed(line).is_some_and(|p| p != wide(&line.original)));
+    let proposed = |line: &Line| proposed(line, shift);
     let bar = |i: i64| {
         let at = |i: i64| (((from + i * PICTURE_MS / BARS) / 100) as usize).min(speech.len());
         let frames = &speech[at(i)..at(i + 1)];
@@ -101,7 +117,7 @@ pub(super) fn picture(file: &Preview, speech: &[u8], shift: i64) -> Stateful<Div
                     .children((0..BARS).map(bar)),
             )
         })
-        .when(moved, |el| {
+        .when(moves(file, shift), |el| {
             el.child(lane(&|line| Some(wide(&line.original)), LINE, 6.))
         })
         .child(lane(

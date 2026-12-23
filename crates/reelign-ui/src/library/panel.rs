@@ -11,7 +11,7 @@ use reelign_app::{
 use super::{
     Library,
     map::Entry,
-    shelf::{Key, Subject},
+    shelf::{Case, Key, Subject},
 };
 pub(super) use view::alert;
 
@@ -48,6 +48,8 @@ enum Loaded {
 /// A decision that has been sent and waits for the next snapshot.
 pub(super) struct Step {
     sent: Sent,
+    /// The open title.
+    open: Option<Subject>,
     /// Where to continue, when the user is working through the panel.
     position: Option<usize>,
 }
@@ -207,6 +209,15 @@ impl Library {
         });
     }
 
+    /// Milliseconds the user added to this file's times in the open panel.
+    pub(super) fn adjusted(&self, case: Case) -> i64 {
+        let (id, target) = self.shelf.subject(case);
+        match &self.evidence {
+            Some(open) if self.chosen.contains(&id) && open.about.1 == target => open.shift,
+            _ => 0,
+        }
+    }
+
     pub(super) fn publish(&mut self, fixes: Vec<(i64, Fix)>, cx: &mut Context<Self>) {
         if self.busy() {
             return;
@@ -228,16 +239,25 @@ impl Library {
     }
 
     pub(super) fn begin(&mut self, sent: Sent) {
-        let position = match self.panel {
-            Some(Panel::Title(subject)) => self.shelf.decision_for(subject),
+        let open = match self.panel {
+            Some(Panel::Title(subject)) => Some(subject),
             _ => None,
         };
-        self.step = Some(Step { sent, position });
+        self.step = Some(Step {
+            sent,
+            open,
+            position: open.and_then(|subject| self.shelf.decision_for(subject)),
+        });
     }
 
     /// Continue once the snapshot shows what the last answer changed.
     pub(super) fn finish_step(&mut self, cx: &mut Context<Self>) {
-        let Some(Step { sent, position }) = self.step.take() else {
+        let Some(Step {
+            sent,
+            open,
+            position,
+        }) = self.step.take()
+        else {
             return;
         };
         let answer = match sent {
@@ -253,7 +273,7 @@ impl Library {
         if !self.stands(&answer) {
             return;
         }
-        self.last = Some(answer);
+        self.last = Some((answer, open));
         // An answer about other titles leaves the open one where it is.
         let settled = |panel: &Panel| match panel {
             Panel::Title(open) => self.shelf.position(|subject| subject == *open).is_none(),
@@ -306,29 +326,25 @@ impl Library {
     }
 
     fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (command, subject) = match &self.last {
-            None => return,
-            Some(Answer::Saved(saved)) => {
-                let copies = saved.iter().filter_map(|&(id, copy)| self.copy(id, copy));
-                let first = copies.clone().next().map(|copy| copy.target);
-                let ids = copies.map(|copy| copy.id).collect();
-                (Command::Undo(ids), Some((saved[0].0, first)))
-            }
-            Some(Answer::Left(questions)) => {
-                let first = questions.first().map(|q| (q.edition, q.target));
-                (Command::Reopen(questions.clone()), first)
-            }
-            Some(Answer::Needs { before, .. }) => {
-                let first = before.first().map(|(id, _)| (*id, None));
-                (Command::Need(before.clone()), first)
-            }
-            Some(Answer::Split(series)) => {
-                let (series, together) = (series.clone(), true);
-                (Command::GroupFilms { series, together }, None)
-            }
+        let Some((answer, open)) = &self.last else {
+            return;
         };
-        if self.panel.is_some() {
-            self.show(subject.map(Panel::Title), window, cx);
+        let command = match answer {
+            Answer::Saved(saved) => {
+                let copies = saved.iter().filter_map(|&(id, copy)| self.copy(id, copy));
+                Command::Undo(copies.map(|copy| copy.id).collect())
+            }
+            Answer::Left(questions) => Command::Reopen(questions.clone()),
+            Answer::Needs { before, .. } => Command::Need(before.clone()),
+            Answer::Split(series) => Command::GroupFilms {
+                series: series.clone(),
+                together: true,
+            },
+        };
+        // Go back to where the answer was given.
+        let open = open.map(Panel::Title);
+        if self.panel.is_some() && open.is_some() && self.panel != open {
+            self.show(open, window, cx);
         }
         self.send(command, cx);
     }

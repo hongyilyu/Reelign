@@ -11,7 +11,9 @@ use super::{
     panel::alert,
     shelf::{list, plural},
 };
-use crate::theme::{INK, LINE, OUTLINE, PAPER, SOFT, TODO, link, primary, quiet, secondary, title};
+use crate::theme::{
+    INK, LINE, OUTLINE, PAPER, SOFT, TODO, link, primary, quiet, secondary, soft, title,
+};
 
 const RESOURCES: &str = "More at once finishes sooner, but uses more of this computer and of the network for shared folders.";
 const TIMING: &str = "A change applies after you pause and resume the current check.";
@@ -306,8 +308,8 @@ impl Settings {
                     .child("at a time"),
             )
             .children(error.map(alert))
-            .child(note(RESOURCES))
-            .when(active, |el| el.child(note(TIMING)))
+            .child(soft(RESOURCES))
+            .when(active, |el| el.child(soft(TIMING)))
     }
 }
 
@@ -438,7 +440,7 @@ impl Library {
             .flex()
             .flex_col()
             .gap_1()
-            .when(roots.is_empty(), |el| el.child(note("None yet.")))
+            .when(roots.is_empty(), |el| el.child(soft("None yet.")))
             .children(roots.iter().map(|root| self.folder(root, settings, cx)))
             .child(
                 div()
@@ -465,15 +467,9 @@ impl Library {
     fn folder(&self, root: &LibraryRoot, settings: &Settings, cx: &Context<Self>) -> Div {
         let id = root.id;
         let path = root.path.display().to_string();
-        let missing: Vec<_> = self
-            .shelf
-            .catalog
-            .items
-            .iter()
-            .flat_map(|item| &item.editions)
-            .filter(|e| e.root_id == id && e.unavailable)
-            .map(|e| e.id)
-            .collect();
+        let files = self.shelf.editions().filter(|e| e.root_id == id);
+        let (missing, found): (Vec<_>, Vec<_>) = files.partition(|e| e.unavailable);
+        let missing: Vec<_> = missing.iter().map(|e| e.id).collect();
         let ask = |key: &'static str, label: &'static str, removal: Removal| {
             self.folder_action(link((key, id as usize), label), cx, move |view, _, _| {
                 if let Some(settings) = &mut view.settings {
@@ -486,7 +482,13 @@ impl Library {
             div()
                 .flex()
                 .gap_4()
-                .child(div().flex_1().min_w_0().child(path.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(path.clone())
+                        .child(soft(plural(found.len(), "video"))),
+                )
                 .child(ask("remove", "Remove", Removal::Folder(id))),
         );
         let row = if missing.is_empty() {
@@ -564,10 +566,6 @@ impl Library {
                 ),
         )
     }
-}
-
-fn note(text: &'static str) -> Div {
-    div().text_color(rgb(SOFT)).child(text)
 }
 
 #[cfg(test)]

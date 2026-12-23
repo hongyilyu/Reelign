@@ -10,7 +10,7 @@ use reelign_app::{
 
 use super::{
     Answer, Library, Loaded, PANEL_PADDING, Panel, Sent,
-    picture::{picture, sample},
+    picture::{legend, picture, sample},
 };
 use crate::{
     library::{
@@ -29,7 +29,8 @@ const ANSWER: &str = "answer";
 
 impl Library {
     /// What there is to read scrolls. Controls stay below it, in view at any height.
-    pub(in crate::library) fn side(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    /// `alone` means that the panel fills a small window.
+    pub(in crate::library) fn side(&self, alone: bool, cx: &Context<Self>) -> Option<AnyElement> {
         let (content, controls) = match self.panel.as_ref()? {
             Panel::Row(key) => (self.row_panel(key, cx)?, div()),
             Panel::Title(subject) => match self.shelf.decision_for(*subject) {
@@ -41,7 +42,8 @@ impl Library {
             },
         };
         // Room for the picture matters most while the subtitles are being moved.
-        let undo = (!self.adjusting()).then(|| self.taken_back(cx)).flatten();
+        let hidden = alone && self.adjusting();
+        let undo = (!hidden).then(|| self.taken_back(cx)).flatten();
         let close = quiet("close-panel", "Close")
             .cursor_pointer()
             .on_click(cx.listener(|view, _, window, cx| view.show(None, window, cx)));
@@ -76,7 +78,10 @@ impl Library {
 
     /// Says what the last answer did, with a way back.
     pub(in crate::library) fn taken_back(&self, cx: &Context<Self>) -> Option<Div> {
-        let answer = self.last.as_ref().filter(|answer| self.stands(answer))?;
+        let (answer, _) = self
+            .last
+            .as_ref()
+            .filter(|(answer, _)| self.stands(answer))?;
         let mut exported = None;
         let text = match answer {
             Answer::Saved(saved) => {
@@ -285,6 +290,7 @@ impl Library {
                             picture(file, &inspection.speech, shift)
                                 .when(!fixes.is_empty(), |lanes| lanes.child(self.handle(cx))),
                         )
+                        .when(!self.adjusting(), |el| el.child(legend(file, shift)))
                         .child(sample(file, shift));
                 }
             }
@@ -388,15 +394,8 @@ impl Library {
                         "Show a tenth of a second earlier",
                         -100,
                     ))
-                    .child(
-                        div()
-                            .id("shift")
-                            .role(Role::Status)
-                            .min_w(px(150.))
-                            .text_center()
-                            .child(text),
-                    )
-                    .child(nudge("later", "+", "Show a tenth of a second later", 100)),
+                    .child(nudge("later", "+", "Show a tenth of a second later", 100))
+                    .child(div().id("shift").role(Role::Status).ml_2().child(text)),
             )
             .child(soft("Or drag the dark bars.").text_sm())
     }
@@ -577,7 +576,9 @@ impl Library {
                 .find(|f| f.proposal == Proposal::InSync)
                 .or_else(|| inspection.files.first().filter(|f| !f.cues.is_empty()))
         {
-            content = content.child(picture(file, &inspection.speech, 0));
+            content = content
+                .child(picture(file, &inspection.speech, 0))
+                .child(legend(file, 0));
         }
         let wanted = item.editions.iter().filter(|e| e.wanted());
         let editions: Vec<_> = wanted.map(|e| e.id).collect();
