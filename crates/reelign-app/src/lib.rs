@@ -26,8 +26,9 @@ use tokio::{
 };
 
 pub use catalog::{
-    Approval, Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Proposal,
-    Publication, Save, SaveState, Target, Verdict,
+    Approval, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line,
+    Outcome, Preview, Problem, Proposal, Publication, Question, Save, SaveState, Series, Shared,
+    Target, Verdict,
 };
 pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
 pub use reelign_core::{Alignment, Cue, EditionState, Fit, ItemStatus, LibraryRoot, ReviewReason};
@@ -58,6 +59,16 @@ pub enum Error {
     /// One or more selected folders could not be scanned.
     #[error("{0}")]
     Scan(String),
+    /// Some operations in a batch failed. The others took effect.
+    #[error("{failed} of {total} failed. {first}")]
+    Partial {
+        /// Operations that failed.
+        failed: usize,
+        /// Operations requested together.
+        total: usize,
+        /// First failure, in request order.
+        first: Box<Error>,
+    },
     /// A database operation failed.
     #[error("Catalog operation failed: {0}")]
     Catalog(laravel::Error),
@@ -192,7 +203,7 @@ type Snapshot = Result<Catalog, Error>;
 
 enum Request {
     Execute(Command, oneshot::Sender<Snapshot>),
-    Inspect(i64, oneshot::Sender<Result<Vec<Preview>, Error>>),
+    Inspect(i64, oneshot::Sender<Result<Inspection, Error>>),
     CheckLimit(oneshot::Sender<Result<i64, Error>>),
     SetCheckLimit(NonZeroU16, oneshot::Sender<Result<(), Error>>),
 }
@@ -351,8 +362,13 @@ impl Backend {
     }
 
     /// Read at least one stored candidate without opening the media folder.
-    pub fn inspect(&self, id: i64) -> impl Future<Output = Result<Vec<Preview>, Error>> + use<> {
+    pub fn inspect(&self, id: i64) -> impl Future<Output = Result<Inspection, Error>> + use<> {
         self.request(move |reply| Request::Inspect(id, reply))
+    }
+
+    /// Videos seen so far by the folder scan in progress.
+    pub fn videos_found(&self) -> usize {
+        catalog::scan::FOUND.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Read the saved count unchanged, even if this queue version cannot run it.

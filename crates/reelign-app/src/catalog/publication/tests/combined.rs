@@ -16,18 +16,19 @@ async fn cleanup_keeps_interrupted_and_saved_versions_and_requires_a_new_check()
         let f = Fixture::new().await?;
         let first = f.approve(Proposal::Unchanged).await?;
         assert!(
-            execute(Command::Publish {
+            execute(Command::Publish(vec![crate::Fix {
                 approval: first,
                 target: Target::English,
-                save: Save::Replace(1)
-            })
+                save: Save::Replace(1),
+                shift_ms: 0
+            }]))
             .await
             .is_err()
         );
         assert!(!f.output.exists());
         let saved = execute(save(first)).await?;
         let id = saved.items[0].editions[0].publications[0].id;
-        let pending = Plan::load(first, Target::English, None)
+        let pending = Plan::load(reviewed(first), None)
             .await?
             .intent(Save::Export, None)
             .await?;
@@ -39,16 +40,16 @@ async fn cleanup_keeps_interrupted_and_saved_versions_and_requires_a_new_check()
         let offline = &after.items[0].editions[0];
         assert!(offline.unavailable && offline.has_preview);
         assert_eq!(offline.publications.len(), 2);
-        assert!(inspect(f.edition).await?[0].approval.is_none());
+        assert!(inspect(f.edition).await?.files[0].approval.is_none());
         assert!(execute(save(first)).await.is_err());
         execute(Command::Recover(pending.id)).await?;
         assert_eq!(execute(clean()).await?.items[0].editions[0].id, f.edition);
         fs::rename(&held, &f.video)?;
         let active = execute(Command::Rescan(f.folder)).await?;
         assert!(!active.items[0].editions[0].unavailable);
-        assert!(inspect(f.edition).await?[0].approval.is_none());
+        assert!(inspect(f.edition).await?.files[0].approval.is_none());
         assert!(execute(save(first)).await.is_err());
-        execute(Command::Undo(id)).await?;
+        execute(Command::Undo(vec![id])).await?;
         assert!(!f.output.exists());
         Ok(())
     })
@@ -65,7 +66,7 @@ async fn reconnect_after_failed_undo_recovers_replacement_and_backup() -> Result
         let id = saved.items[0].editions[0].publications[0].id;
         let offline = data.path().join("offline");
         fs::rename(f.root.path(), &offline)?;
-        assert!(execute(Command::Undo(id)).await.is_err());
+        assert!(execute(Command::Undo(vec![id])).await.is_err());
         assert_eq!(Record::get(id).await?.state, "unverified");
         fs::rename(&offline, f.root.path())?;
         execute(Command::Rescan(f.folder)).await?;
@@ -76,16 +77,17 @@ async fn reconnect_after_failed_undo_recovers_replacement_and_backup() -> Result
         assert!(copy.can_replace(&f.video, Target::English));
         assert!(!copy.can_replace(&f.video, Target::French));
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
-        let updated = execute(Command::Publish {
+        let updated = execute(Command::Publish(vec![crate::Fix {
             approval: next,
             target: Target::English,
             save: Save::Replace(id),
-        })
+            shift_ms: 0,
+        }]))
         .await?;
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
-        execute(Command::Undo(
+        execute(Command::Undo(vec![
             updated.items[0].editions[0].publications[0].id,
-        ))
+        ]))
         .await?;
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
         Ok(())
@@ -105,18 +107,19 @@ async fn target_and_identity_must_still_match() -> Result<(), Error> {
         assert!(execute(save(before)).await.is_err());
         let approval = f.approve(Proposal::Offset).await?;
         assert!(
-            execute(Command::Publish {
+            execute(Command::Publish(vec![crate::Fix {
                 approval,
                 target: Target::French,
-                save: Save::Export
-            })
+                save: Save::Export,
+                shift_ms: 0
+            }]))
             .await
             .is_err()
         );
         db::query!("UPDATE editions SET episode=2,season=NULL WHERE id={id}")
             .update()
             .await?;
-        assert!(inspect(id).await?[0].approval.is_none());
+        assert!(inspect(id).await?.files[0].approval.is_none());
         assert!(execute(save(approval)).await.is_err());
         db::query!("UPDATE editions SET episode=NULL,ambiguous=1 WHERE id={id}")
             .update()

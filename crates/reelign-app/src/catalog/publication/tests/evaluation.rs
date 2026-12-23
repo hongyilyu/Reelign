@@ -127,7 +127,7 @@ async fn rapid_dialogue_section_estimates_require_review_even_after_restart() ->
     drop(app);
     let app = boot(data.path().into()).await?;
     app.scope(async || {
-        let files = inspect(f.edition).await?;
+        let files = inspect(f.edition).await?.files;
         let evidence = EvidenceSet {
             guide: &spoken,
             ..verified(&spoken)
@@ -140,20 +140,21 @@ async fn rapid_dialogue_section_estimates_require_review_even_after_restart() ->
         );
         assert!(!f.output.exists());
         let approval = files[0].approval.ok_or(Error::Invalid("Missing review"))?;
-        let plan = Plan::load(approval, Target::English, None).await?;
+        let plan = Plan::load(reviewed(approval), None).await?;
         let abandoned = plan.intent(Save::Export, None).await?;
         execute(Command::Recover(abandoned.id)).await?;
         assert_eq!(
-            decide(&inspect(f.edition).await?, evidence),
+            decide(&inspect(f.edition).await?.files, evidence),
             Decision::Review
         );
         assert!(!f.output.exists());
         assert!(execute(save(approval)).await.is_err());
-        let exported = execute(Command::Publish {
+        let exported = execute(Command::Publish(vec![crate::Fix {
             approval,
             target: Target::English,
             save: Save::Export,
-        })
+            shift_ms: 0,
+        }]))
         .await?;
         let output = &exported.items[0].editions[0].publications[0];
         assert_eq!(output.state, SaveState::Exported);
@@ -355,7 +356,7 @@ async fn evaluate(
                 cue.timing.end.abs_diff(line.end),
             ]);
         }
-        execute(Command::Undo(output.id)).await?;
+        execute(Command::Undo(vec![output.id])).await?;
     }
     assert_eq!(fs::read_to_string(&origin)?, source);
     assert!(!f.output.exists());

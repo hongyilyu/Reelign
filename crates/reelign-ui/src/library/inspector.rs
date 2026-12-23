@@ -1,13 +1,12 @@
-use gpui::{Context, Div, Role, Task, Window, div, list, prelude::*, rgb};
-use reelign_app::{Approval, Command, Cue, Edition, Preview, Proposal, Save, Target};
+use gpui::{Context, Div, ListState, Role, Task, Window, div, list, prelude::*};
+use reelign_app::{Approval, Command, Cue, Edition, Fix, Preview, Proposal, Save, Target};
 
 use super::{
-    Library, WARNING,
-    browser::{Route, note, panel, path_title, row},
-    button,
+    Library,
     comparison::{cue_row, interval},
-    secondary_button,
+    details::{Page, note, panel, path_title, row},
 };
+use crate::theme::{primary, secondary};
 
 pub(super) enum Inspector {
     Loading {
@@ -18,7 +17,6 @@ pub(super) enum Inspector {
         name: String,
         files: Vec<Preview>,
         current: usize,
-        id: i64,
         target: Option<Target>,
         confirm: Option<Save>,
     },
@@ -36,18 +34,19 @@ impl Library {
         let task = cx.spawn(async move |this, cx| {
             let result = response.await;
             let _ = this.update(cx, |view, cx| {
-                let page = &mut view.browser.current;
-                let Route::Inspect(state) = &mut page.route else {
+                let Page::Inspect {
+                    rows, inspector, ..
+                } = &mut view.page
+                else {
                     return;
                 };
-                *state = match result {
+                *inspector = match result.map(|inspection| inspection.files) {
                     Ok(files) => {
-                        page.rows.reset(files[0].cues.len() + 1);
+                        rows.reset(files[0].cues.len() + 1);
                         Inspector::Ready {
                             name,
                             files,
                             current: 0,
-                            id,
                             target: None,
                             confirm: None,
                         }
@@ -57,57 +56,59 @@ impl Library {
                 cx.notify();
             });
         });
-        self.open(
-            Route::Inspect(Inspector::Loading { _task: task }),
-            window,
-            cx,
-        );
+        self.open_inspector(id, Inspector::Loading { _task: task }, window, cx);
     }
 
-    pub(super) fn inspect_content(&self, inspector: &Inspector, cx: &Context<Self>) -> Div {
+    pub(super) fn inspect_content(
+        &self,
+        id: i64,
+        rows: &ListState,
+        inspector: &Inspector,
+        cx: &Context<Self>,
+    ) -> Div {
         let body = div().flex().flex_col().flex_1().min_h_0();
         let Inspector::Ready {
             name,
             files,
             current,
-            id,
             target,
             confirm,
         } = inspector
         else {
-            let title = self.title_bar("Subtitle candidates".into(), cx);
-            let message = div().p_4();
-            let message = if let Inspector::Message(error) = inspector {
-                message.text_color(rgb(WARNING)).child(error.clone())
-            } else {
-                message.child("Loading cues…")
-            };
+            let title = self.title_bar("Subtitle files".into(), cx);
+            let message = div().px_8().py_4().child(match inspector {
+                Inspector::Message(error) => error.clone(),
+                _ => "Loading the lines…".into(),
+            });
             return body.child(panel().child(title)).child(message);
         };
         let mut title = self.title_bar(name.clone(), cx).child(note(format!(
-            "Candidate {} of {}",
+            "File {} of {}",
             current + 1,
             files.len()
         )));
         if files.len() > 1 {
             title = title.child(
-                secondary_button("next-candidate", "Next candidate")
-                    .py_1()
+                secondary("next-candidate", "Next file")
                     .cursor_pointer()
                     .on_click(cx.listener(|view, _, _, cx| {
-                        let page = &mut view.browser.current;
-                        if let Route::Inspect(Inspector::Ready {
-                            files,
-                            current,
-                            target,
-                            confirm,
+                        if let Page::Inspect {
+                            rows,
+                            inspector:
+                                Inspector::Ready {
+                                    files,
+                                    current,
+                                    target,
+                                    confirm,
+                                    ..
+                                },
                             ..
-                        }) = &mut page.route
+                        } = &mut view.page
                         {
                             *confirm = None;
                             *target = None;
                             *current = (*current + 1) % files.len();
-                            page.rows.reset(files[*current].cues.len() + 1);
+                            rows.reset(files[*current].cues.len() + 1);
                             cx.notify();
                         }
                     })),
@@ -115,14 +116,8 @@ impl Library {
         }
         let file = &files[*current];
         let mut header = panel().child(title).child(path_title(file.source.clone()));
-        let edition = self
-            .catalog
-            .items
-            .iter()
-            .flat_map(|item| &item.editions)
-            .find(|e| e.id == *id);
-        if let Some(edition) = edition {
-            let selected = match self.catalog.targets.as_slice() {
+        if let Some((_, edition)) = self.shelf.find(id) {
+            let selected = match self.shelf.catalog.targets.as_slice() {
                 [only] if file.tagged_for(&edition.path, *only) => Some(*only),
                 targets => target.filter(|target| {
                     targets.contains(target) && file.supports_target(&edition.path, *target)
@@ -139,16 +134,16 @@ impl Library {
                 _ if file.approval.is_none()
                     && !matches!(file.proposal, Proposal::Inspect | Proposal::InSync) =>
                 {
-                    "Inspection only. Verify the edition and recheck all sources before saving."
+                    "To save from here, check this file again."
                 }
-                Proposal::Inspect => {
-                    "Inspection only. Open the video to review other timing options."
+                Proposal::Inspect => "Open the video to work with this file.",
+                Proposal::InSync => "Already in sync. No copy needed.",
+                Proposal::Unchanged => "Fits as it is. Saving copies it next to the video.",
+                Proposal::Sections => {
+                    "Check the lines around each cut before saving these estimated shifts."
                 }
-                Proposal::InSync => "Already playable at the proposed times. No copy needed.",
-                Proposal::Unchanged => "Copy original timing and text",
-                Proposal::Sections => "Review each section before saving these estimated shifts",
-                Proposal::Offset => "Save with the displayed delay",
-                Proposal::Drift => "Save with the displayed speed correction",
+                Proposal::Offset => "Saving shifts every line by the same amount.",
+                Proposal::Drift => "Saving corrects the speed of every line.",
             };
             header = header.child(note(description));
             if file.approval.is_some() && selected.is_none() {
@@ -162,20 +157,21 @@ impl Library {
                     .gap_2()
                     .items_center()
                     .child("Choose the subtitle language");
-                for &choice in &self.catalog.targets {
+                for &choice in &self.shelf.catalog.targets {
                     if !file.supports_target(&edition.path, choice) {
                         continue;
                     }
                     choices = choices.child(
                         self.action(
-                            secondary_button(("save-target", choice as usize), choice.label())
-                                .py_1()
+                            secondary(("save-target", choice as usize), choice.label())
                                 .aria_label(format!("Save as {}", choice.label())),
                             cx,
                             move |view, window, cx| {
                                 window.focus(&view.review_focus, cx);
-                                if let Route::Inspect(Inspector::Ready { target, .. }) =
-                                    &mut view.browser.current.route
+                                if let Page::Inspect {
+                                    inspector: Inspector::Ready { target, .. },
+                                    ..
+                                } = &mut view.page
                                 {
                                     *target = Some(choice);
                                 }
@@ -192,10 +188,12 @@ impl Library {
         }
         body.child(header).child(
             list(
-                self.browser.current.rows.clone(),
+                rows.clone(),
                 cx.processor(|view, index: usize, _, _| {
-                    let Route::Inspect(Inspector::Ready { files, current, .. }) =
-                        &view.browser.current.route
+                    let Page::Inspect {
+                        inspector: Inspector::Ready { files, current, .. },
+                        ..
+                    } = &view.page
                     else {
                         return div().into_any_element();
                     };
@@ -203,7 +201,7 @@ impl Library {
                     if index == 0 {
                         return row()
                             .child(file.detail.clone())
-                            .child(note(format!("{} cues", file.cues.len())))
+                            .child(note(format!("{} lines", file.cues.len())))
                             .into_any_element();
                     }
                     let line = &file.cues[index - 1];
@@ -247,35 +245,35 @@ impl Library {
             .role(Role::Group);
         if let Some(save) = confirm {
             let (label, destination) = match save {
-                Save::Export => (
-                    "Confirm local export",
-                    "Reelign’s local exports folder".to_string(),
-                ),
+                Save::Export => ("Save the copy", "Reelign’s exports folder".to_string()),
                 Save::Replace(_) => (
                     "Back up and replace",
                     target.sidecar_path(&edition.path).display().to_string(),
                 ),
                 Save::BesideVideo => (
-                    "Save reviewed copy",
+                    "Save the copy",
                     target.sidecar_path(&edition.path).display().to_string(),
                 ),
             };
             let publish = self.folder_action(
-                button("confirm-save", label).py_1(),
+                primary("confirm-save", label),
                 cx,
                 move |view, window, cx| {
                     window.focus(&view.focus, cx);
-                    if let Route::Inspect(Inspector::Ready { confirm, .. }) =
-                        &mut view.browser.current.route
+                    if let Page::Inspect {
+                        inspector: Inspector::Ready { confirm, .. },
+                        ..
+                    } = &mut view.page
                     {
                         *confirm = None;
                     }
                     view.send(
-                        Command::Publish {
+                        Command::Publish(vec![Fix {
                             approval,
                             target,
                             save,
-                        },
+                            shift_ms: 0,
+                        }]),
                         cx,
                     );
                 },
@@ -285,19 +283,21 @@ impl Library {
                 .child(path_title(destination))
                 .child(
                     controls
-                        .child(note("Confirm edition, language and cue times"))
+                        .child(note("Check the video, language and times."))
                         .child(publish)
                         .child(self.review_button("Cancel", None, cx)),
                 );
         }
-        if self.catalog.targets.len() > 1 {
+        if self.shelf.catalog.targets.len() > 1 {
             controls = controls.child(self.action(
-                secondary_button("change-target", "Change target").py_1(),
+                secondary("change-target", "Change language"),
                 cx,
                 |view, window, cx| {
                     window.focus(&view.review_focus, cx);
-                    if let Route::Inspect(Inspector::Ready { target, .. }) =
-                        &mut view.browser.current.route
+                    if let Page::Inspect {
+                        inspector: Inspector::Ready { target, .. },
+                        ..
+                    } = &mut view.page
                     {
                         *target = None;
                     }
@@ -305,22 +305,24 @@ impl Library {
             ));
         }
         if file.proposal == Proposal::Sections {
-            controls = controls.child(note("Section estimates can only be exported locally."));
+            controls = controls.child(note("Estimated cuts can only go to the exports folder."));
         } else if file.occupies_destination(&edition.path, target) {
-            controls = controls.child(note("The original already uses this name."));
+            controls = controls.child(note("Your own file already uses this name."));
         } else {
             let previous = edition
                 .publications
                 .iter()
                 .find(|p| p.can_replace(&edition.path, target));
             controls = controls.child(match previous {
-                Some(p) => self.review_button("Review replacement", Some(Save::Replace(p.id)), cx),
-                None => self.review_button("Review save", Some(Save::BesideVideo), cx),
+                Some(p) => {
+                    self.review_button("Replace the saved copy", Some(Save::Replace(p.id)), cx)
+                }
+                None => self.review_button("Save next to the video", Some(Save::BesideVideo), cx),
             });
         }
         group
             .aria_label(format!("Review {} subtitle", target.label()))
-            .child(controls.child(self.review_button("Export locally", Some(Save::Export), cx)))
+            .child(controls.child(self.review_button("Save to exports", Some(Save::Export), cx)))
     }
 
     fn review_button(
@@ -329,17 +331,15 @@ impl Library {
         save: Option<Save>,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
-        self.action(
-            secondary_button(label, label).py_1(),
-            cx,
-            move |view, window, cx| {
-                window.focus(&view.review_focus, cx);
-                if let Route::Inspect(Inspector::Ready { confirm, .. }) =
-                    &mut view.browser.current.route
-                {
-                    *confirm = save;
-                }
-            },
-        )
+        self.action(secondary(label, label), cx, move |view, window, cx| {
+            window.focus(&view.review_focus, cx);
+            if let Page::Inspect {
+                inspector: Inspector::Ready { confirm, .. },
+                ..
+            } = &mut view.page
+            {
+                *confirm = save;
+            }
+        })
     }
 }

@@ -22,9 +22,10 @@ use process::WorkerGroup;
 pub(crate) use process::managed_worker_count;
 
 use super::{
-    Line, Preview, Target, Verdict, inputs, path,
+    Line, Outcome, Preview, Target, Verdict, inputs, path,
     publication::{Proposal, Revision},
     targets,
+    verdict::judge,
 };
 use crate::{
     Alignment, Comparison, Evidence, Origin,
@@ -316,6 +317,8 @@ impl CheckEdition {
                     audio,
                     results,
                     previews,
+                    speech,
+                    ..
                 }) = evidence
                 else {
                     // A decoder failure can leave usable downloads, but no new check.
@@ -332,6 +335,7 @@ impl CheckEdition {
                     && stamp == source.stamp
                     && error.is_some()
                     && self.lost_cues(&previews).await?;
+                let results = serde_json::to_string(&results).map_err(std::io::Error::other)?;
                 let previews = (!keep && !previews.is_empty())
                     .then(|| serde_json::to_vec(&previews))
                     .transpose()
@@ -341,7 +345,7 @@ impl CheckEdition {
                 }
                 let state = if error.is_some() { "blocked" } else { "done" };
                 db::query!(
-                    "UPDATE editions SET state = {state}, revision = {revision}, fingerprint = {stamp}, audio = {audio}, plex_edition = {plex_edition},
+                    "UPDATE editions SET state = {state}, revision = {revision}, fingerprint = {stamp}, audio = {audio}, speech = {speech}, plex_edition = {plex_edition},
                     results = CASE WHEN {keep} THEN results ELSE {results} END,
                     previews = CASE WHEN {keep} THEN previews ELSE {previews} END, error = {error},
                     source_summary = {source_summary}, source_retry = {source_retry}
@@ -477,8 +481,22 @@ struct Source {
 pub(super) struct Checked {
     plex_edition: Option<String>,
     audio: String,
-    results: String,
+    speech: Vec<u8>,
+    results: Vec<Outcome>,
     pub(super) previews: Vec<Preview>,
+    /// Language of each preview, in the same order.
+    tags: Vec<targets::Hint>,
+}
+
+impl Checked {
+    fn decide(&mut self, video: &Path, identified: bool) {
+        for result in &mut self.results {
+            if result.verdict != Verdict::Missing {
+                result.verdict =
+                    judge(video, result.target, &self.previews, &self.tags, identified);
+            }
+        }
+    }
 }
 
 pub(super) struct Report {
@@ -595,6 +613,9 @@ async fn compare(
         }
         report.revision = Some(serde_json::to_string(&revision).map_err(|e| e.to_string())?);
     }
+    if let Some(checked) = &mut report.evidence {
+        checked.decide(&source.video, source.lookup.is_some());
+    }
     Ok(report)
 }
 
@@ -615,13 +636,16 @@ pub(super) fn summarize(
     targets: &[Target],
     stamp: Vec<u8>,
 ) -> Result<Report, String> {
+    let speech = batch.speech_levels();
     let mut previews = vec![];
+    let mut tags = vec![];
     let mut hints = vec![];
     let source_summary = batch.searched().then(|| batch.source_summary());
     let incomplete = batch.report.attempts.iter().any(|a| a.result.is_err());
     let mut error = None;
     for file in batch.candidates {
         let tag = targets::hint(&batch.reference, &file.path);
+        tags.push(tag);
         let name = file
             .path
             .file_name()
@@ -797,8 +821,10 @@ pub(super) fn summarize(
                 .transpose()
                 .map_err(|e| e.to_string())?,
             audio,
-            results: serde_json::to_string(&results).map_err(|err| err.to_string())?,
+            speech,
+            results,
             previews,
+            tags,
         }),
     })
 }

@@ -14,6 +14,14 @@ A folder the user chooses, including a mounted network share. A server can descr
 
 One movie or one episode. A season or series groups episodes and counts each episode once.
 
+### Film series
+
+Films that belong together by folder or title. Each film keeps its own timing and its own decision.
+
+### Decision
+
+One answer the user gives. It covers one problem of one title, or the same problem across episodes of a season.
+
 ### Edition
 
 A specific video file for an item. Two files can represent the same cut and still need separate timing checks.

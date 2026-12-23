@@ -75,6 +75,30 @@ impl Preview {
         hint(video, source) == Hint::Tagged(target)
     }
 
+    /// Move every proposed time by the reviewer's adjustment.
+    pub(super) fn shift(&mut self, ms: i64) -> Result<(), Error> {
+        if ms == 0 {
+            return Ok(());
+        }
+        let shifted = |time: u32| {
+            i64::from(time)
+                .checked_add(ms)
+                .and_then(|time| u32::try_from(time).ok())
+                .ok_or(Error::Invalid("This shift moves a line outside the video."))
+        };
+        for range in self
+            .cues
+            .iter_mut()
+            .filter_map(|line| line.proposed.as_mut())
+        {
+            *range = shifted(range.start)?..shifted(range.end)?;
+        }
+        if self.proposal == Proposal::Unchanged {
+            self.proposal = Proposal::Offset;
+        }
+        Ok(())
+    }
+
     /// A candidate already at the destination can only be exported separately.
     pub fn occupies_destination(&self, video: &Path, target: Target) -> bool {
         let output = target.sidecar_path(video);

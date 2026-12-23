@@ -4,7 +4,7 @@ use super::{
     CheckEdition, LaunchFailure, Target, block_claims, block_launch, db, pending_requests,
     prepare_worker, summarize,
 };
-use crate::{Command, EditionState, Error, Outcome, Preview, Verdict, boot, catalog::execute};
+use crate::{Command, Doubt, EditionState, Error, Preview, Verdict, boot, catalog::execute};
 
 async fn queue_pair(media: &std::path::Path) -> Result<i64, Error> {
     fs::write(media.join("Harbor.S01E01.mp4"), [])?;
@@ -271,11 +271,11 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
     let saved: Report = serde_json::from_slice(&report.source_retry.ok_or("missing retry")?)?;
     assert!(matches!(saved.attempts[0].result, Ok(Remote::Listings(1))));
     let evidence = report.evidence.ok_or("missing evidence")?;
-    let results = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+    let results = &evidence.results;
     assert_eq!(results.len(), 1);
     assert_eq!(
         (results[0].target, results[0].verdict),
-        (Target::English, Verdict::Review)
+        (Target::English, Verdict::Review(Doubt::Timing))
     );
     let previews = evidence.previews;
     assert_eq!(previews.len(), 2);
@@ -355,8 +355,8 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     .ok_or("unexpected deferral")?;
     assert!(report.error.is_none());
     let evidence = report.evidence.ok_or("missing evidence")?;
-    let results = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
-    assert_eq!(results[0].verdict, Verdict::Review);
+    let results = &evidence.results;
+    assert_eq!(results[0].verdict, Verdict::Review(Doubt::Cut));
     let previews = evidence.previews;
     assert_eq!(previews.len(), 1);
     assert!(previews[0].detail.contains("Detected speech"));
@@ -509,7 +509,7 @@ async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Res
         let list = execute(Command::List).await?;
         assert_eq!(list.items[0].editions[0].state, EditionState::Idle);
         assert_eq!(list.items[1].editions[0].state, EditionState::Queued);
-        assert_eq!(crate::catalog::inspect(id).await?, [preview]);
+        assert_eq!(crate::catalog::inspect(id).await?.files, [preview]);
         Ok::<_, Error>(())
     })
     .await
@@ -531,7 +531,7 @@ fn listings_and_incomplete_sources_cannot_prove_a_missing_target()
         batch.report.record(Source::PlexSearch, "en", result);
         let report = summarize(batch, "audio".into(), &[Target::English], vec![])?;
         let evidence = report.evidence.ok_or("missing evidence")?;
-        let outcomes = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+        let outcomes = &evidence.results;
         assert_eq!(report.error.is_none(), empty);
         assert!(evidence.previews.is_empty());
         if empty {
@@ -561,7 +561,7 @@ fn listings_block_only_the_requested_languages_without_usable_text()
         assert_eq!(report.error.is_some(), blocked);
         assert_eq!(report.source_retry.is_some(), blocked);
         let evidence = report.evidence.ok_or("missing evidence")?;
-        let outcomes = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+        let outcomes = &evidence.results;
         if blocked {
             assert!(outcomes.is_empty());
         } else {

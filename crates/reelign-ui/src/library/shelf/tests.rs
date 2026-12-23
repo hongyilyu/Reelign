@@ -1,0 +1,199 @@
+use super::*;
+use reelign_app::{Episode, Outcome, Series, Shared, Target};
+
+fn edition(id: i64, verdict: Verdict) -> Edition {
+    Edition {
+        id,
+        root_id: 1,
+        path: format!("/media/{id}.mkv").into(),
+        unavailable: false,
+        state: EditionState::Checked,
+        results: vec![Outcome {
+            target: Target::English,
+            verdict,
+            detail: String::new(),
+        }],
+        error: None,
+        has_preview: true,
+        publications: vec![],
+        audio: None,
+        source_summary: None,
+        generation: 1,
+        current: true,
+        left: vec![],
+    }
+}
+
+fn film(id: i64, title: &str, verdict: Verdict) -> Item {
+    Item {
+        title: title.into(),
+        episode: None,
+        unnumbered_season: None,
+        ambiguous: false,
+        series: None,
+        editions: vec![edition(id, verdict)],
+    }
+}
+
+fn episode(id: i64, show: &str, season: u16, number: u16, verdict: Verdict) -> Item {
+    Item {
+        episode: Some(Episode {
+            season: Some(season),
+            number,
+        }),
+        ..film(id, show, verdict)
+    }
+}
+
+fn part(name: &str, position: usize, item: Item) -> Item {
+    Item {
+        series: Some(Series {
+            name: name.into(),
+            part: position.to_string(),
+            position,
+            evidence: Shared::Titles,
+        }),
+        ..item
+    }
+}
+
+fn late(ms: i64) -> Verdict {
+    Verdict::Fix {
+        candidate: 0,
+        change: Change::Shift(-ms),
+        name_taken: false,
+    }
+}
+
+fn shelf(items: Vec<Item>) -> Shelf {
+    Shelf::new(Catalog {
+        items,
+        ..Catalog::default()
+    })
+}
+
+fn titles(shelf: &Shelf) -> Vec<String> {
+    shelf.decisions.iter().map(|d| shelf.title(d)).collect()
+}
+
+#[test]
+fn a_season_with_nearly_the_same_delay_is_one_decision() {
+    let shelf = shelf(vec![
+        episode(1, "Harbor", 1, 1, Verdict::InSync),
+        episode(2, "Harbor", 2, 1, late(2_400)),
+        episode(3, "Harbor", 2, 2, late(2_430)),
+        episode(4, "Harbor", 2, 3, late(900)),
+        episode(5, "Harbor", 3, 1, late(2_400)),
+    ]);
+    assert_eq!(
+        titles(&shelf),
+        [
+            "Harbor, season 2",
+            "Harbor, season 2, episode 3",
+            "Harbor, season 3, episode 1",
+        ]
+    );
+    let first = &shelf.decisions[0];
+    assert_eq!(shelf.brief(first), "2 episodes, 2.4 s late");
+    assert_eq!(
+        shelf.sentence(first),
+        "Subtitles appear about 2.4 seconds late."
+    );
+    assert_eq!(shelf.count.needs_user(), 4);
+}
+
+#[test]
+fn films_in_a_series_are_decided_one_at_a_time() {
+    let shelf = shelf(vec![
+        part(
+            "Lantern Street",
+            2,
+            film(2, "Lantern Street 2 (1997)", late(1_800)),
+        ),
+        part(
+            "Lantern Street",
+            1,
+            film(1, "Lantern Street (1994)", late(1_800)),
+        ),
+        film(3, "The Salt Road (2008)", late(1_800)),
+    ]);
+    assert_eq!(
+        titles(&shelf),
+        [
+            "Lantern Street (1994)",
+            "Lantern Street 2 (1997)",
+            "The Salt Road (2008)",
+        ]
+    );
+    let keys: Vec<_> = shelf.rows.iter().map(|row| row.kind()).collect();
+    assert_eq!(keys, [Kind::Series, Kind::Film]);
+}
+
+#[test]
+fn a_summary_names_whole_seasons_and_series() {
+    let shelf = shelf(vec![
+        episode(1, "Harbor", 2, 1, late(2_400)),
+        episode(2, "Harbor", 2, 2, late(2_400)),
+        episode(3, "City Desk", 1, 1, late(500)),
+        episode(4, "City Desk", 1, 2, Verdict::InSync),
+        part("Lantern Street", 1, film(5, "Lantern Street", late(500))),
+        part("Lantern Street", 2, film(6, "Lantern Street 2", late(900))),
+        film(7, "Salt Flats (1998)", late(500)),
+    ]);
+    assert_eq!(
+        shelf.describe(shelf.decisions.iter()),
+        "An episode of City Desk, Harbor season 2, 2 Lantern Street films and Salt Flats"
+    );
+}
+
+#[test]
+fn rows_ignore_articles_and_tell_remakes_apart() {
+    let shelf = shelf(vec![
+        film(1, "Solaris (1972)", Verdict::InSync),
+        film(2, "Solaris (2002)", Verdict::InSync),
+        film(3, "The Amber Road (2001)", Verdict::InSync),
+    ]);
+    let names: Vec<_> = shelf.rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["The Amber Road", "Solaris (1972)", "Solaris (2002)"]
+    );
+}
+
+#[test]
+fn unnumbered_tv_files_stay_out_of_the_films() {
+    let mut extra = film(1, "TV/Harbor/Season 01/Bonus", Verdict::InSync);
+    extra.unnumbered_season = Some(1);
+    let shelf = shelf(vec![extra]);
+    assert_eq!(shelf.rows[0].key, Key::Loose);
+    assert_eq!(shelf.rows[0].kind(), Kind::Show);
+}
+
+#[test]
+fn a_mark_shows_the_first_open_problem_of_any_file() {
+    let mut item = film(1, "Film", Verdict::InSync);
+    assert_eq!(mark(&item), Mark::Fine);
+    item.editions.push(edition(2, Verdict::Missing));
+    assert_eq!(mark(&item), Mark::Stuck);
+    item.editions[1].left = vec![Some(Target::English)];
+    assert_eq!(
+        (mark(&item), status(&item)),
+        (Mark::Fine, "left as it was".into())
+    );
+    item.editions[1].state = EditionState::Checking;
+    assert_eq!(mark(&item), Mark::Checking);
+    for edition in &mut item.editions {
+        edition.unavailable = true;
+    }
+    assert_eq!(mark(&item), Mark::Gone);
+    assert_eq!(shelf(vec![item]).count.total, 0);
+}
+
+#[test]
+fn numbers_read_naturally() {
+    assert_eq!(number(1_234_567), "1,234,567");
+    assert_eq!(seconds(-1_000), "1 second");
+    assert_eq!(seconds(1_250), "1.25 seconds");
+    assert_eq!(plural(1, "title"), "1 title");
+    assert_eq!(list(&["a".into(), "b".into(), "c".into()]), "a, b and c");
+}

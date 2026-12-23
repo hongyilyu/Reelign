@@ -4,9 +4,13 @@ use std::{
     collections::{BTreeSet, HashSet},
     fs, io,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use super::Episode;
+
+/// Videos seen by the current scan. The folder lock allows one scan at a time.
+pub(crate) static FOUND: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) struct Found {
     pub(super) path: PathBuf,
@@ -71,6 +75,7 @@ pub(super) fn walk(
                     .is_some_and(|s| s.eq_ignore_ascii_case("sample"))
             {
                 files.push(entry.path());
+                FOUND.fetch_add(1, Ordering::Relaxed);
             }
         }
         if !files.is_empty() {

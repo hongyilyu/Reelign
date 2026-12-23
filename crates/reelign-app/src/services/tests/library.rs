@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Command, EditionState, Target, Verdict, boot,
+    Command, EditionState, Problem, Target, Verdict, boot,
     catalog::{execute, inspect},
 };
 use tokio::process::Command as Process;
@@ -101,10 +101,13 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         execute(queue(false)).await?;
         assert!(worker(root)?.status().await?.success());
         assert!(server.requests().is_empty());
-        let local = inspect(film).await?;
+        let local = inspect(film).await?.files;
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].cues[0].text, r"{\i1}Local");
-        assert!(execute(Command::List).await?.items[1].missing());
+        assert!(
+            execute(Command::List).await?.items[1].editions[0].results[0].verdict
+                == Verdict::Missing
+        );
 
         configure(root, &server.url, true)?;
         execute(queue(true)).await?;
@@ -112,18 +115,18 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         let catalog = execute(Command::List).await?;
         let edition = &catalog.items[1].editions[0];
         assert_eq!(edition.state, EditionState::Blocked, "{edition:?}");
-        assert_eq!(edition.results[0].verdict, Verdict::Review);
+        assert!(matches!(edition.results[0].verdict, Verdict::Review(_)));
         assert!(
             edition
                 .source_summary
                 .as_ref()
                 .is_some_and(|s| s.contains("Service unavailable") && s.contains("part 31"))
         );
-        let preview = inspect(tv).await?;
+        let preview = inspect(tv).await?.files;
         assert_eq!(preview[0].source, "Plex selection · eng #81");
         assert_eq!(preview[0].cues[0].original, 100..1200);
         assert_eq!(preview[0].cues[0].text, "<i>Here</i>");
-        assert_eq!(inspect(film).await?, local);
+        assert_eq!(inspect(film).await?.files, local);
         let retry = laravel::db::query!("SELECT source_retry FROM editions WHERE id = {tv}")
             .scalar::<Vec<u8>>()
             .await
@@ -133,13 +136,16 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         execute(queue(false)).await?;
         assert!(worker(root)?.status().await?.success());
         let catalog = execute(Command::List).await?;
-        assert!(catalog.items[1].review());
+        assert!(matches!(
+            catalog.items[1].editions[0].problems().next(),
+            Some(Problem::Result(_, Verdict::Review(_)))
+        ));
         let summary = catalog.items[1].editions[0]
             .source_summary
             .as_deref()
             .ok_or("no summary")?;
         assert!(summary.contains("1 listed") && !summary.contains("temporary-offer"));
-        assert_eq!(inspect(tv).await?, preview);
+        assert_eq!(inspect(tv).await?.files, preview);
         let requests = server.requests();
         assert_eq!(requests.len(), 5);
         assert!(
@@ -159,11 +165,16 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
                 .as_ref()
                 .is_some_and(|s| s.contains("expired"))
         );
-        assert_eq!(inspect(tv).await?, preview);
+        assert_eq!(inspect(tv).await?.files, preview);
         execute(queue(false)).await?;
         assert!(worker(root)?.status().await?.success());
-        assert!(execute(Command::List).await?.items[1].review());
-        assert_eq!(inspect(tv).await?, preview);
+        assert!(matches!(
+            execute(Command::List).await?.items[1].editions[0]
+                .problems()
+                .next(),
+            Some(Problem::Result(_, Verdict::Review(_)))
+        ));
+        assert_eq!(inspect(tv).await?.files, preview);
         assert_eq!(server.requests().len(), 12);
         assert!(server.requests().iter().all(|s| s.starts_with("GET ")));
         Ok::<_, Box<dyn Error>>(())
@@ -261,20 +272,23 @@ async fn a_partial_search_keeps_new_cues_and_all_tags_for_duplicate_text() -> Te
             };
             execute(queue()).await?;
             assert!(worker(root)?.status().await?.success());
-            assert!(execute(Command::List).await?.items[0].missing());
+            assert!(
+                execute(Command::List).await?.items[0].editions[0].results[0].verdict
+                    == Verdict::Missing
+            );
             configure(root, &server.url, true)?;
             execute(queue()).await?;
             assert!(worker(root)?.status().await?.success());
             let catalog = execute(Command::List).await?;
             let edition = &catalog.items[0].editions[0];
             assert_eq!(edition.state, EditionState::Blocked);
-            assert_eq!(edition.results[0].verdict, Verdict::Review);
+            assert!(matches!(edition.results[0].verdict, Verdict::Review(_)));
             assert!(
                 edition.results[0]
                     .detail
                     .contains("Plex selection · eng #81")
             );
-            let preview = inspect(id).await?;
+            let preview = inspect(id).await?.files;
             assert_eq!(preview.len(), if duplicate { 1 } else { 2 });
             assert!(preview.iter().any(|p| p.source.contains(".fr.srt")));
             assert!(
@@ -284,8 +298,13 @@ async fn a_partial_search_keeps_new_cues_and_all_tags_for_duplicate_text() -> Te
             );
             execute(queue()).await?;
             assert!(worker(root)?.status().await?.success());
-            assert!(execute(Command::List).await?.items[0].review());
-            assert_eq!(inspect(id).await?, preview);
+            assert!(matches!(
+                execute(Command::List).await?.items[0].editions[0]
+                    .problems()
+                    .next(),
+                Some(Problem::Result(_, Verdict::Review(_)))
+            ));
+            assert_eq!(inspect(id).await?.files, preview);
             assert_eq!(server.requests().len(), 5);
             Ok::<_, Box<dyn Error>>(())
         })
@@ -347,10 +366,15 @@ async fn a_failed_decode_can_reuse_downloaded_text_on_retry() -> Test {
         assert_eq!(unchecked, Some(1));
         execute(queue(false)).await?;
         assert!(worker(root)?.status().await?.success());
-        assert!(execute(Command::List).await?.items[0].review());
-        assert_eq!(inspect(id).await?[0].cues[0].text, "<i>Here</i>");
+        assert!(matches!(
+            execute(Command::List).await?.items[0].editions[0]
+                .problems()
+                .next(),
+            Some(Problem::Result(_, Verdict::Review(_)))
+        ));
+        assert_eq!(inspect(id).await?.files[0].cues[0].text, "<i>Here</i>");
         assert_eq!(server.requests().len(), 4);
-        let previous = inspect(id).await?;
+        let previous = inspect(id).await?.files;
         fs::write(
             root.join("TV/Show.S02E04.fr.srt"),
             SRT.replace("Here", "Ici"),
@@ -359,11 +383,11 @@ async fn a_failed_decode_can_reuse_downloaded_text_on_retry() -> Test {
         assert!(worker(root)?.env("PATH", &path).status().await?.success());
         let retry = execute(Command::List).await?;
         assert_eq!(retry.items[0].editions[0].state, EditionState::Blocked);
-        assert_eq!(inspect(id).await?, previous);
+        assert_eq!(inspect(id).await?.files, previous);
         assert_eq!(server.requests().len(), 8);
         execute(queue(false)).await?;
         assert!(worker(root)?.status().await?.success());
-        assert_eq!(inspect(id).await?.len(), 2);
+        assert_eq!(inspect(id).await?.files.len(), 2);
         assert_eq!(server.requests().len(), 8);
         Ok::<_, Box<dyn Error>>(())
     })
@@ -406,10 +430,13 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
     .await?;
     let dir = root.join("reelign");
     let app = boot(dir.clone()).await.map_err(crate::Error::from)?;
-    let export = |approval| Command::Publish {
-        approval,
-        target: Target::English,
-        save: Save::Export,
+    let export = |approval| {
+        Command::Publish(vec![crate::Fix {
+            approval,
+            target: Target::English,
+            save: Save::Export,
+            shift_ms: 0,
+        }])
     };
     let (id, old) = app
         .scope(async || {
@@ -421,7 +448,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             };
             execute(queue()).await?;
             assert!(worker(root)?.status().await?.success());
-            let before = inspect(id).await?.remove(0);
+            let before = inspect(id).await?.files.remove(0);
             assert_eq!(before.proposal, Proposal::Offset);
             let old = before.approval.ok_or("expected a reviewed offset")?;
             fs::copy(root.join("rapid.srt"), &source)?;
@@ -468,7 +495,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
                     assert_eq!(previous, now);
                 }
                 stamp = Some(now);
-                let held = inspect(id).await?;
+                let held = inspect(id).await?.files;
                 assert_eq!(held[0].cues, before.cues);
                 assert!(held.iter().all(|file| file.approval.is_none()));
                 assert!(execute(export(old)).await.is_err());
@@ -476,7 +503,12 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             }
             execute(queue()).await?;
             assert!(worker(root)?.status().await?.success());
-            assert!(execute(Command::List).await?.items[0].review());
+            assert!(matches!(
+                execute(Command::List).await?.items[0].editions[0]
+                    .problems()
+                    .next(),
+                Some(Problem::Result(_, Verdict::Review(_)))
+            ));
             assert!(execute(export(old)).await.is_err());
             Ok::<_, Box<dyn Error>>((id, old))
         })
@@ -489,7 +521,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             assert!(current.items[0].editions[0].publications.is_empty());
             assert!(!output.exists());
             assert!(execute(export(old)).await.is_err());
-            let files = inspect(id).await?;
+            let files = inspect(id).await?.files;
             let rapid = files
                 .iter()
                 .find(|p| p.proposal == Proposal::Sections)
@@ -502,11 +534,12 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             let reviewed = rapid.approval.ok_or("missing explicit review action")?;
             for save in [Save::BesideVideo, Save::Replace(1)] {
                 assert!(
-                    execute(Command::Publish {
+                    execute(Command::Publish(vec![crate::Fix {
                         approval: reviewed,
                         target: Target::English,
-                        save
-                    })
+                        save,
+                        shift_ms: 0
+                    }]))
                     .await
                     .is_err()
                 );
@@ -525,7 +558,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
                 assert_eq!(actual.text, expected.text);
             }
             assert_eq!(execute(export(reviewed)).await?, saved);
-            execute(Command::Undo(publication.id)).await?;
+            execute(Command::Undo(vec![publication.id])).await?;
             assert!(!output.exists() && !publication.path.exists());
             assert_eq!(fs::read(&source)?, fs::read(root.join("rapid.srt"))?);
             assert_eq!(server.requests().len(), 6);

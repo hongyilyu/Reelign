@@ -69,7 +69,7 @@ impl Fixture {
         let previews = serde_json::to_vec(candidates)?;
         db::query!("UPDATE editions SET state='done',generation=generation+1,revision={revision},previews={previews} WHERE id={id}")
             .update().await?;
-        inspect(id).await
+        Ok(inspect(id).await?.files)
     }
 
     async fn approve(&self, proposal: Proposal) -> Result<Approval, Error> {
@@ -79,12 +79,17 @@ impl Fixture {
     }
 }
 
-fn save(approval: Approval) -> Command {
-    Command::Publish {
+fn reviewed(approval: Approval) -> Fix {
+    Fix {
         approval,
         target: Target::English,
         save: Save::BesideVideo,
+        shift_ms: 0,
     }
+}
+
+fn save(approval: Approval) -> Command {
+    Command::Publish(vec![reviewed(approval)])
 }
 
 #[tokio::test]
@@ -107,20 +112,21 @@ async fn reviewed_replacement_restores_exact_backup_and_rescan_is_idempotent() -
         assert!(execute(save(first)).await.is_err());
         assert!(execute(save(next)).await.is_err());
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
-        let replaced = execute(Command::Publish {
+        let replaced = execute(Command::Publish(vec![Fix {
             approval: next,
             target: Target::English,
             save: Save::Replace(original.id),
-        })
+            shift_ms: 0,
+        }]))
         .await?;
         let new = &replaced.items[0].editions[0].publications[0];
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
         let backup = Record::get(new.id).await?.hidden("backup");
         assert_eq!(fs::read_to_string(f.root.path().join(backup))?, ORIGINAL);
-        execute(Command::Undo(new.id)).await?;
+        execute(Command::Undo(vec![new.id])).await?;
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
-        execute(Command::Undo(original.id)).await?;
-        execute(Command::Undo(original.id)).await?;
+        execute(Command::Undo(vec![original.id])).await?;
+        execute(Command::Undo(vec![original.id])).await?;
         assert!(!f.output.exists());
         assert_eq!(fs::read_to_string(&f.source)?, ORIGINAL);
         assert_eq!(fs::read(&f.video)?, b"video");
@@ -147,7 +153,7 @@ async fn read_only_media_retains_a_verified_local_export() -> Result<(), Error> 
         assert!(local.path.starts_with(data.path()));
         assert_eq!(fs::read_to_string(&local.path)?, RETIMED);
         assert!(!f.output.exists());
-        let undone = execute(Command::Undo(local.id)).await?;
+        let undone = execute(Command::Undo(vec![local.id])).await?;
         assert!(undone.items[0].editions[0].publications[0].detail.is_none());
         assert!(!local.path.exists());
         Ok(())
@@ -172,7 +178,7 @@ async fn stale_jobs_edits_and_disconnected_media_never_authorize_a_write() -> Re
         assert!(execute(save(approval)).await.is_err());
         fs::write(&f.source, ORIGINAL)?;
         let current = f.approve(Proposal::Offset).await?;
-        let plan = Plan::load(current, Target::English, None).await?;
+        let plan = Plan::load(reviewed(current), None).await?;
         let mut record = plan.intent(Save::BesideVideo, None).await?;
         execute(Command::Check {
             editions: vec![f.edition],
@@ -200,7 +206,7 @@ async fn edited_substituted_and_preexisting_outputs_stay_intact() -> Result<(), 
         let approval = f.approve(Proposal::Offset).await?;
         assert!(execute(save(approval)).await.is_err());
         let blocked = execute(Command::List).await?.items[0].editions[0].publications[0].id;
-        assert!(execute(Command::Undo(blocked)).await.is_err());
+        assert!(execute(Command::Undo(vec![blocked])).await.is_err());
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
         fs::remove_file(&f.output)?;
         let approval = f.approve(Proposal::Offset).await?;
@@ -211,7 +217,7 @@ async fn edited_substituted_and_preexisting_outputs_stay_intact() -> Result<(), 
         let id = saved.items[0].editions[0].publications[0].id;
         fs::write(&f.output, "user edit")?;
         assert!(execute(save(approval)).await.is_err());
-        let refused = execute(Command::Undo(id)).await;
+        let refused = execute(Command::Undo(vec![id])).await;
         assert!(matches!(refused, Err(Error::Invalid(files::CHANGED))));
         let refreshed = execute(Command::List).await?;
         assert_eq!(
@@ -222,7 +228,7 @@ async fn edited_substituted_and_preexisting_outputs_stay_intact() -> Result<(), 
         fs::remove_file(&f.output)?;
         fs::write(&f.output, RETIMED)?;
         assert!(matches!(
-            execute(Command::Undo(id)).await,
+            execute(Command::Undo(vec![id])).await,
             Err(Error::Invalid(files::CHANGED))
         ));
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
@@ -239,7 +245,7 @@ async fn interrupted_writes_survive_forget_and_do_not_prevent_local_export() -> 
     app.scope(async || {
         let f = Fixture::new().await?;
         let approval = f.approve(Proposal::Offset).await?;
-        let plan = Plan::load(approval, Target::English, None).await?;
+        let plan = Plan::load(reviewed(approval), None).await?;
         let export = plan.intent(Save::Export, None).await?;
         execute(Command::Recover(export.id)).await?;
         assert_eq!(Record::get(export.id).await?.state, "blocked");
@@ -256,11 +262,12 @@ async fn interrupted_writes_survive_forget_and_do_not_prevent_local_export() -> 
         assert_eq!(Record::get(id).await?.state, "writing");
         execute(Command::Recover(id)).await?;
         assert_eq!(Record::get(id).await?.state, "blocked");
-        let catalog = execute(Command::Publish {
+        let catalog = execute(Command::Publish(vec![Fix {
             approval,
             target: Target::English,
             save: Save::Export,
-        })
+            shift_ms: 0,
+        }]))
         .await?;
         let export = &catalog.items[0].editions[0].publications[0];
         assert_eq!(export.state, SaveState::Exported);
@@ -282,11 +289,11 @@ async fn restart_recognizes_its_rename_but_never_adopts_equal_user_bytes() -> Re
         .scope(async || {
             let f = Fixture::new().await?;
             let approval = f.approve(Proposal::Offset).await?;
-            let plan = Plan::load(approval, Target::English, None).await?;
+            let plan = Plan::load(reviewed(approval), None).await?;
             let orphan = plan.intent(Save::BesideVideo, None).await?;
             fs::write(&f.output, RETIMED)?;
             execute(Command::Recover(orphan.id)).await?;
-            assert!(execute(Command::Undo(orphan.id)).await.is_err());
+            assert!(execute(Command::Undo(vec![orphan.id])).await.is_err());
             assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
             fs::remove_file(&f.output)?;
             let record = plan.intent(Save::BesideVideo, None).await?;
@@ -309,7 +316,7 @@ async fn restart_recognizes_its_rename_but_never_adopts_equal_user_bytes() -> Re
             assert_eq!(pubs.len(), 1);
             assert_eq!((pubs[0].id, pubs[0].state), (id, SaveState::Saved));
             assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
-            execute(Command::Undo(id)).await?;
+            execute(Command::Undo(vec![id])).await?;
             assert!(!f.output.exists());
             Ok(())
         })
@@ -436,7 +443,7 @@ async fn interruption_after_backup_or_halfway_through_undo_restores_the_prior_ve
             let catalog = execute(save(f.approve(Proposal::Unchanged).await?)).await?;
             let old = Record::get(catalog.items[0].editions[0].publications[0].id).await?;
             let approval = f.approve(Proposal::Offset).await?;
-            let plan = Plan::load(approval, Target::English, None).await?;
+            let plan = Plan::load(reviewed(approval), None).await?;
             let save = Save::Replace(old.id);
             let record = plan.intent(save, None).await?;
             let dir = record.dir()?;
@@ -450,11 +457,12 @@ async fn interruption_after_backup_or_halfway_through_undo_restores_the_prior_ve
             Ok::<_, Error>((
                 f,
                 id,
-                Command::Publish {
+                Command::Publish(vec![Fix {
                     approval,
                     target: Target::English,
                     save,
-                },
+                    shift_ms: 0,
+                }]),
             ))
         })
         .await?;
@@ -466,7 +474,7 @@ async fn interruption_after_backup_or_halfway_through_undo_restores_the_prior_ve
             let previous = pending
                 .previous
                 .ok_or(Error::Invalid("Missing previous version"))?;
-            assert!(execute(Command::Undo(previous)).await.is_err());
+            assert!(execute(Command::Undo(vec![previous])).await.is_err());
             assert_eq!(Record::get(previous).await?.state, "saved");
             assert_eq!(Record::get(id).await?.state, "writing");
             execute(Command::Recover(id)).await?;
@@ -502,7 +510,7 @@ async fn racing_destination_and_tampered_stage_never_replace_another_file() -> R
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let f = Fixture::new().await?;
-        let plan = Plan::load(f.approve(Proposal::Offset).await?, Target::English, None).await?;
+        let plan = Plan::load(reviewed(f.approve(Proposal::Offset).await?), None).await?;
         let mut record = plan.intent(Save::BesideVideo, None).await?;
         let dir = record.dir()?;
         record.identity = Some(dir.stage(&record, &plan.bytes)?);
@@ -542,10 +550,13 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
         ]))
         .await?;
         let approval = f.approve(Proposal::Offset).await?;
-        let choose = |target, save| Command::Publish {
-            approval,
-            target,
-            save,
+        let choose = |target, save| {
+            Command::Publish(vec![Fix {
+                approval,
+                target,
+                save,
+                shift_ms: 0,
+            }])
         };
         execute(choose(Target::Simplified, Save::BesideVideo)).await?;
         let dest = f.video.with_extension("zh.srt");
@@ -558,6 +569,8 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
         let local = &exports.items[0].editions[0].publications[0];
         assert_eq!(local.state, SaveState::Exported);
         assert_ne!(local.path, dest);
+        let name = local.path.file_name().and_then(OsStr::to_str);
+        assert!(name.is_some_and(|n| n.starts_with("Film (2025) ") && n.ends_with(".zh.srt")));
         assert_eq!(fs::read_to_string(&local.path)?, RETIMED);
         assert_eq!(fs::read_to_string(dest)?, RETIMED);
         Ok(())
@@ -575,32 +588,112 @@ async fn deleted_copies_can_be_recreated_or_undone_without_losing_a_backup() -> 
         let saved = execute(save(first)).await?;
         let id = saved.items[0].editions[0].publications[0].id;
         fs::remove_file(&f.output)?;
-        let recreated = execute(Command::Publish {
+        let recreated = execute(Command::Publish(vec![Fix {
             approval: first,
             target: Target::English,
             save: Save::Replace(id),
-        })
+            shift_ms: 0,
+        }]))
         .await?;
         let recreated = recreated.items[0].editions[0].publications[0].id;
         assert_ne!(id, recreated);
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
         let next = f.approve(Proposal::Offset).await?;
-        let replacement = execute(Command::Publish {
+        let replacement = execute(Command::Publish(vec![Fix {
             approval: next,
             target: Target::English,
             save: Save::Replace(recreated),
-        })
+            shift_ms: 0,
+        }]))
         .await?;
         let replacement = replacement.items[0].editions[0].publications[0].id;
         fs::remove_file(&f.output)?;
         assert!(execute(save(next)).await.is_err());
-        execute(Command::Undo(replacement)).await?;
+        execute(Command::Undo(vec![replacement])).await?;
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
         fs::remove_file(&f.output)?;
-        execute(Command::Undo(recreated)).await?;
+        execute(Command::Undo(vec![recreated])).await?;
         assert!(!f.output.exists());
         execute(save(next)).await?;
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_adjusted_save_moves_every_line_and_rejects_times_before_the_start() -> Result<(), Error>
+{
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let approval = f.approve(Proposal::Unchanged).await?;
+        let adjust = |shift_ms| {
+            Command::Publish(vec![Fix {
+                shift_ms,
+                ..reviewed(approval)
+            }])
+        };
+        assert!(execute(adjust(-2_001)).await.is_err());
+        assert!(!f.output.exists());
+        execute(adjust(-1_000)).await?;
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_failed_save_leaves_the_rest_of_the_batch_in_place() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let good = f.approve(Proposal::Offset).await?;
+        let stale = Approval {
+            generation: good.generation - 1,
+            ..good
+        };
+        let batch = Command::Publish(vec![reviewed(stale), reviewed(good)]);
+        let error = execute(batch).await.err().map(|e| e.to_string());
+        assert!(error.is_some_and(|e| e.starts_with("1 of 2 failed.")));
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let id = f.edition;
+        let missing = serde_json::to_string(&[crate::Outcome {
+            target: Target::English,
+            verdict: crate::Verdict::Missing,
+            detail: String::new(),
+        }])?;
+        f.approve(Proposal::Offset).await?;
+        db::query!("UPDATE editions SET results = {missing} WHERE id = {id}")
+            .update()
+            .await?;
+        let open = async |command| {
+            let catalog = execute(command).await?;
+            Ok::<_, Error>(catalog.items[0].editions[0].problems().count())
+        };
+        let catalog = execute(Command::List).await?;
+        let question = catalog.items[0].editions[0].question(Some(Target::English));
+        assert_eq!(open(Command::List).await?, 1);
+        assert_eq!(open(Command::Leave(vec![question])).await?, 0);
+        assert_eq!(open(Command::Reopen(vec![question])).await?, 1);
+        execute(Command::Leave(vec![question])).await?;
+        f.approve(Proposal::Offset).await?;
+        assert_eq!(open(Command::List).await?, 1);
+        // The old answer cannot settle the new check.
+        assert_eq!(open(Command::Leave(vec![question])).await?, 1);
         Ok(())
     })
     .await
@@ -614,7 +707,7 @@ async fn mount_ids_fence_new_writes_but_do_not_prevent_owned_file_recovery() -> 
     app.scope(async || {
         let f = Fixture::new().await?;
         let approval = f.approve(Proposal::Offset).await?;
-        let plan = Plan::load(approval, Target::English, None).await?;
+        let plan = Plan::load(reviewed(approval), None).await?;
         let saved = execute(save(approval)).await?;
         let id = saved.items[0].editions[0].publications[0].id;
         let edition = f.edition;
@@ -627,19 +720,19 @@ async fn mount_ids_fence_new_writes_but_do_not_prevent_owned_file_recovery() -> 
         db::query!("UPDATE editions SET revision={revision} WHERE id={edition}")
             .update()
             .await?;
-        assert!(Plan::load(approval, Target::English, None).await.is_err());
+        assert!(Plan::load(reviewed(approval), None).await.is_err());
         execute(Command::Recover(id)).await?;
         stale["folder"] = serde_json::json!([0, 0]);
         let other = stale.to_string();
         db::query!("UPDATE publications SET revision={other} WHERE id={id}")
             .update()
             .await?;
-        assert!(execute(Command::Undo(id)).await.is_err());
+        assert!(execute(Command::Undo(vec![id])).await.is_err());
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
         db::query!("UPDATE publications SET revision={revision} WHERE id={id}")
             .update()
             .await?;
-        execute(Command::Undo(id)).await?;
+        execute(Command::Undo(vec![id])).await?;
         assert!(!f.output.exists());
         Ok(())
     })
@@ -657,10 +750,13 @@ async fn deleted_exports_can_be_recreated_under_a_symlinked_profile() -> Result<
     app.scope(async || {
         let f = Fixture::new().await?;
         let approval = f.approve(Proposal::Offset).await?;
-        let export = || Command::Publish {
-            approval,
-            target: Target::English,
-            save: Save::Export,
+        let export = || {
+            Command::Publish(vec![Fix {
+                approval,
+                target: Target::English,
+                save: Save::Export,
+                shift_ms: 0,
+            }])
         };
         let catalog = execute(export()).await?;
         let first = &catalog.items[0].editions[0].publications[0];

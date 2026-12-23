@@ -198,6 +198,15 @@ pub(super) fn from_speech(
     batch
 }
 
+impl Comparison {
+    /// Speech activity for display. Empty without decoded audio.
+    pub(crate) fn speech_levels(&self) -> Vec<u8> {
+        self.speech
+            .as_ref()
+            .map_or_else(Vec::new, |analysis| analysis.track.levels())
+    }
+}
+
 struct Analysis {
     track: SpeechTrack,
     guides: Vec<Guide>,

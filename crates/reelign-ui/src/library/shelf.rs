@@ -1,0 +1,718 @@
+//! What the library looks like to the user: rows of titles and the decisions they need.
+
+use std::collections::{BTreeMap, HashMap};
+
+use reelign_app::{
+    Catalog, Change, Doubt, Edition, EditionState, Fix, Item, ItemStatus, Problem, Save, SaveState,
+    Verdict,
+};
+
+/// A film series keeps its films apart. A show treats a season as one release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Kind {
+    Show,
+    Series,
+    Film,
+}
+
+/// Identifies a row across snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Key {
+    Show(String),
+    /// TV files without an episode number.
+    Loose,
+    Series(String),
+    Film(i64),
+}
+
+pub(super) struct Row {
+    pub key: Key,
+    pub name: String,
+    /// Item positions by season. Films use one group.
+    pub groups: Vec<(Option<u16>, Vec<usize>)>,
+}
+
+impl Row {
+    pub fn kind(&self) -> Kind {
+        match self.key {
+            Key::Show(_) | Key::Loose => Kind::Show,
+            Key::Series(_) => Kind::Series,
+            Key::Film(_) => Kind::Film,
+        }
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = usize> {
+        self.groups.iter().flat_map(|(_, items)| items).copied()
+    }
+}
+
+/// How an item appears on the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    Waiting,
+    Checking,
+    /// Waits for a decision.
+    Decide,
+    /// Nothing to work with: no subtitles, or the check failed.
+    Stuck,
+    Fine,
+    /// The last scan could not find the file.
+    Gone,
+}
+
+impl Mark {
+    pub fn needs_user(self) -> bool {
+        matches!(self, Self::Decide | Self::Stuck)
+    }
+}
+
+pub(super) fn mark(item: &Item) -> Mark {
+    if item.editions.iter().all(|e| e.unavailable) {
+        return Mark::Gone;
+    }
+    let status = item.status();
+    if status == ItemStatus::Checking {
+        return Mark::Checking;
+    }
+    let mut problems = item.editions.iter().flat_map(Edition::problems);
+    match problems.next() {
+        Some(Problem::Blocked | Problem::Result(_, Verdict::Missing)) => Mark::Stuck,
+        Some(_) => Mark::Decide,
+        None if status == ItemStatus::Waiting => Mark::Waiting,
+        None => Mark::Fine,
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Count {
+    pub total: usize,
+    pub waiting: usize,
+    pub checking: usize,
+    pub decide: usize,
+    pub stuck: usize,
+    pub fine: usize,
+}
+
+impl Count {
+    fn add(&mut self, mark: Mark) {
+        let slot = match mark {
+            Mark::Waiting => &mut self.waiting,
+            Mark::Checking => &mut self.checking,
+            Mark::Decide => &mut self.decide,
+            Mark::Stuck => &mut self.stuck,
+            Mark::Fine => &mut self.fine,
+            Mark::Gone => return,
+        };
+        *slot += 1;
+        self.total += 1;
+    }
+
+    pub fn done(&self) -> usize {
+        self.total - self.waiting - self.checking
+    }
+
+    pub fn needs_user(&self) -> usize {
+        self.decide + self.stuck
+    }
+}
+
+/// One problem of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Case {
+    pub item: usize,
+    pub edition: usize,
+    pub problem: Problem,
+}
+
+/// Cases one answer settles. Episodes of a season with the same problem share a decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Decision {
+    pub kind: Kind,
+    pub cases: Vec<Case>,
+}
+
+/// Decisions of the same nature, in the order the summary lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Topic {
+    Unconfirmed,
+    Shift,
+    Speed,
+    Copy,
+    Look,
+    Missing,
+    Blocked,
+}
+
+impl Topic {
+    pub fn of(problem: Problem) -> Self {
+        match problem {
+            Problem::Unconfirmed(_) => Self::Unconfirmed,
+            Problem::Blocked => Self::Blocked,
+            Problem::Result(_, Verdict::Missing) => Self::Missing,
+            Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Self::Look,
+            Problem::Result(_, Verdict::Fix { change, .. }) => match change {
+                Change::Shift(_) => Self::Shift,
+                Change::Speed { .. } => Self::Speed,
+                Change::Copy => Self::Copy,
+            },
+        }
+    }
+
+    pub fn headline(self, n: usize) -> String {
+        let one = n == 1;
+        let n = number(n);
+        match self {
+            Self::Unconfirmed => format!(
+                "{n} {} unconfirmed",
+                if one { "save is" } else { "saves are" }
+            ),
+            Self::Shift => format!("{n} {} early or late", if one { "is" } else { "are" }),
+            Self::Speed if one => format!("{n} drifts as it plays"),
+            Self::Speed => format!("{n} drift as they play"),
+            Self::Copy => format!(
+                "{n} {}, but in another folder",
+                if one { "fits" } else { "fit" }
+            ),
+            Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
+            Self::Missing => format!("{n} {} no subtitles", if one { "has" } else { "have" }),
+            Self::Blocked => format!("{n} couldn’t be checked"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Shelf {
+    pub catalog: Catalog,
+    pub rows: Vec<Row>,
+    /// In the order of the rows, so working through them moves down the map.
+    pub decisions: Vec<Decision>,
+    pub count: Count,
+}
+
+impl Shelf {
+    pub fn new(catalog: Catalog) -> Self {
+        let rows = rows(&catalog.items);
+        let mut shelf = Self {
+            catalog,
+            rows,
+            ..Self::default()
+        };
+        shelf.count = shelf.tally(0..shelf.catalog.items.len());
+        shelf.decisions = shelf
+            .rows
+            .iter()
+            .flat_map(|row| shelf.decide(row))
+            .collect();
+        shelf
+    }
+
+    pub fn tally(&self, items: impl IntoIterator<Item = usize>) -> Count {
+        let mut count = Count::default();
+        for item in items {
+            count.add(mark(&self.catalog.items[item]));
+        }
+        count
+    }
+
+    fn decide(&self, row: &Row) -> Vec<Decision> {
+        let mut found: Vec<Decision> = vec![];
+        for (_, items) in &row.groups {
+            let start = found.len();
+            for &item in items {
+                for (edition, file) in self.catalog.items[item].editions.iter().enumerate() {
+                    for problem in file.problems() {
+                        let case = Case {
+                            item,
+                            edition,
+                            problem,
+                        };
+                        let shared = found[start..].iter_mut().find(|decision| {
+                            row.kind() == Kind::Show && self.alike(decision.cases[0], case)
+                        });
+                        match shared {
+                            Some(decision) => decision.cases.push(case),
+                            None => found.push(Decision {
+                                kind: row.kind(),
+                                cases: vec![case],
+                            }),
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Episodes from one release are off by nearly the same amount. Each keeps its own measurement.
+    fn alike(&self, a: Case, b: Case) -> bool {
+        match (a.problem, b.problem) {
+            (Problem::Blocked, Problem::Blocked) => self.edition(a).error == self.edition(b).error,
+            (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => x == y,
+            (
+                Problem::Result(
+                    x,
+                    Verdict::Fix {
+                        change: one,
+                        name_taken: taken,
+                        ..
+                    },
+                ),
+                Problem::Result(
+                    y,
+                    Verdict::Fix {
+                        change: two,
+                        name_taken,
+                        ..
+                    },
+                ),
+            ) => {
+                x == y
+                    && taken == name_taken
+                    && match (one, two) {
+                        (Change::Copy, Change::Copy) => true,
+                        (Change::Shift(a), Change::Shift(b)) => {
+                            a.signum() == b.signum() && (a - b).abs() <= 300
+                        }
+                        (
+                            Change::Speed { scale_ppm: a, .. },
+                            Change::Speed { scale_ppm: b, .. },
+                        ) => a.abs_diff(b) <= 1_000,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    pub fn item(&self, case: Case) -> &Item {
+        &self.catalog.items[case.item]
+    }
+
+    pub fn edition(&self, case: Case) -> &Edition {
+        &self.item(case).editions[case.edition]
+    }
+
+    /// The first decision that involves this file.
+    pub fn decision_for(&self, edition: i64) -> Option<usize> {
+        self.decisions
+            .iter()
+            .position(|d| d.cases.iter().any(|&case| self.edition(case).id == edition))
+    }
+
+    pub fn find(&self, edition: i64) -> Option<(&Item, &Edition)> {
+        self.catalog.items.iter().find_map(|item| {
+            let edition = item.editions.iter().find(|e| e.id == edition)?;
+            Some((item, edition))
+        })
+    }
+
+    pub fn row(&self, key: &Key) -> Option<&Row> {
+        self.rows.iter().find(|row| row.key == *key)
+    }
+
+    pub fn titles(&self, decision: &Decision) -> usize {
+        let mut items: Vec<_> = decision.cases.iter().map(|case| case.item).collect();
+        items.dedup();
+        items.len()
+    }
+
+    pub fn title(&self, decision: &Decision) -> String {
+        let item = self.item(decision.cases[0]);
+        match item.episode {
+            Some(episode) if self.titles(decision) > 1 => {
+                format!(
+                    "{}, {}",
+                    item.title,
+                    season_name(episode.season).to_lowercase()
+                )
+            }
+            _ => item_name(item),
+        }
+    }
+
+    /// Two or three words for lists.
+    pub fn brief(&self, decision: &Decision) -> String {
+        let what = brief(decision.cases[0].problem);
+        match self.titles(decision) {
+            1 => what,
+            n => format!("{}, {what}", plural(n, "episode")),
+        }
+    }
+
+    pub fn sentence(&self, decision: &Decision) -> String {
+        let case = decision.cases[0];
+        let shifts = decision.cases.iter().filter_map(|case| match case.problem {
+            Problem::Result(
+                _,
+                Verdict::Fix {
+                    change: Change::Shift(ms),
+                    ..
+                },
+            ) => Some(ms),
+            _ => None,
+        });
+        let varied = shifts.clone().min() != shifts.max();
+        match case.problem {
+            Problem::Result(
+                _,
+                Verdict::Fix {
+                    change: Change::Shift(ms),
+                    ..
+                },
+            ) => format!(
+                "Subtitles appear {}{} {}.",
+                if varied { "about " } else { "" },
+                seconds(rounded(ms)),
+                if ms < 0 { "late" } else { "early" }
+            ),
+            Problem::Result(_, verdict) => match verdict {
+                Verdict::Fix {
+                    change: Change::Speed { scale_ppm, .. },
+                    ..
+                } => format!(
+                    "Subtitles run {} and drift further off.",
+                    if scale_ppm > 1_000_000 { "fast" } else { "slow" }
+                ),
+                Verdict::Fix { .. } => {
+                    "A subtitle file in another folder already fits. Your player may not look there."
+                        .into()
+                }
+                Verdict::Missing => {
+                    "No subtitle file matches this video. Put one next to it, then check again."
+                        .into()
+                }
+                Verdict::Review(doubt) => match doubt {
+                    Doubt::Choice => "More than one subtitle file fits. Pick the one you want.",
+                    Doubt::Cut => "The subtitles were made for a different cut. Parts of the video need different shifts.",
+                    Doubt::Timing => "The speech doesn’t confirm any timing for this file. Open the video to adjust it yourself.",
+                    Doubt::ReadOnly => "The subtitles that fit are inside the video, were found online or have fixed styling. Open the video to work with them.",
+                    Doubt::Identity => "The file name doesn’t say clearly which title this is. Open the video to check it yourself.",
+                }
+                .into(),
+                Verdict::InSync => String::new(),
+            },
+            Problem::Blocked => self
+                .edition(case)
+                .error
+                .clone()
+                .unwrap_or_else(|| "The check could not finish.".into()),
+            Problem::Unconfirmed(id) => match self
+                .edition(case)
+                .publications
+                .iter()
+                .find(|p| p.id == id)
+            {
+                Some(copy) if copy.state == SaveState::Interrupted => {
+                    "Reelign stopped while saving this file. Check what is on disk before trying again."
+                        .into()
+                }
+                Some(copy) => copy
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| "The saved copy could not be verified.".into()),
+                None => String::new(),
+            },
+        }
+    }
+
+    /// Everything needed to save a case's fix.
+    pub fn fix(&self, case: Case, shift_ms: i64) -> Option<Fix> {
+        let Problem::Result(
+            target,
+            Verdict::Fix {
+                candidate,
+                name_taken,
+                ..
+            },
+        ) = case.problem
+        else {
+            return None;
+        };
+        Some(Fix {
+            approval: self.edition(case).approval(candidate)?,
+            target,
+            save: destination(name_taken),
+            shift_ms,
+        })
+    }
+
+    /// "Harbor season 2, an episode of Meridian Line and 2 Lantern Street films"
+    pub fn describe<'a>(&self, decisions: impl Iterator<Item = &'a Decision>) -> String {
+        let mut names: Vec<(Option<&str>, String, usize)> = vec![];
+        for decision in decisions {
+            let item = self.item(decision.cases[0]);
+            let titles = self.titles(decision);
+            let series = item.series.as_ref().map(|s| s.name.as_str());
+            if let Some(entry) = names.iter_mut().find(|(s, ..)| s.is_some() && *s == series) {
+                entry.2 += 1;
+                entry.1 = format!("{} {} films", entry.2, series.unwrap_or_default());
+                continue;
+            }
+            let name = match item.episode {
+                Some(episode) if titles > 1 => {
+                    let season = |other: &Item| {
+                        other.title == item.title
+                            && other.episode.is_some_and(|e| e.season == episode.season)
+                    };
+                    if self.catalog.items.iter().filter(|i| season(i)).count() == titles {
+                        format!(
+                            "{} {}",
+                            item.title,
+                            season_name(episode.season).to_lowercase()
+                        )
+                    } else {
+                        format!("{} of {}", plural(titles, "episode"), item.title)
+                    }
+                }
+                Some(_) => format!("an episode of {}", item.title),
+                None => item.name().to_owned(),
+            };
+            names.push((series, name, 1));
+        }
+        let mut names: Vec<_> = names.into_iter().map(|(_, name, _)| name).collect();
+        if names.len() > 4 {
+            let more = names.len() - 3;
+            names.truncate(3);
+            names.push(format!("{} more", number(more)));
+        }
+        let mut text = list(&names);
+        if let Some(first) = text.get(..1) {
+            text.replace_range(..1, &first.to_uppercase());
+        }
+        text
+    }
+
+    /// Files whose check has not been requested.
+    pub fn unchecked(&self) -> Vec<i64> {
+        self.catalog
+            .items
+            .iter()
+            .flat_map(|item| &item.editions)
+            .filter(|e| !e.unavailable && e.state == EditionState::Idle)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    pub fn has_results(&self) -> bool {
+        self.catalog
+            .items
+            .iter()
+            .flat_map(|item| &item.editions)
+            .any(|e| !e.results.is_empty())
+    }
+}
+
+pub(super) fn destination(name_taken: bool) -> Save {
+    if name_taken {
+        Save::Export
+    } else {
+        Save::BesideVideo
+    }
+}
+
+fn rows(items: &[Item]) -> Vec<Row> {
+    let mut shows = BTreeMap::<&str, BTreeMap<Option<u16>, Vec<usize>>>::new();
+    let mut series = BTreeMap::<&str, Vec<usize>>::new();
+    let mut loose = BTreeMap::<Option<u16>, Vec<usize>>::new();
+    let mut films = vec![];
+    let mut names = HashMap::<&str, usize>::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Some(episode) = item.episode {
+            shows
+                .entry(&item.title)
+                .or_default()
+                .entry(episode.season)
+                .or_default()
+                .push(i);
+        } else if item.is_tv() {
+            loose.entry(item.unnumbered_season).or_default().push(i);
+        } else if let Some(place) = &item.series {
+            series.entry(&place.name).or_default().push(i);
+        } else {
+            *names.entry(item.name()).or_default() += 1;
+            films.push(i);
+        }
+    }
+    let mut rows: Vec<Row> = shows
+        .into_iter()
+        .map(|(name, seasons)| Row {
+            key: Key::Show(name.into()),
+            name: name.into(),
+            groups: seasons.into_iter().collect(),
+        })
+        .collect();
+    rows.sort_by_cached_key(|row| sort_name(&row.name));
+    if !loose.is_empty() {
+        rows.push(Row {
+            key: Key::Loose,
+            name: "No episode number".into(),
+            groups: loose.into_iter().collect(),
+        });
+    }
+    let position = |&i: &usize| items[i].series.as_ref().map(|place| place.position);
+    let mut grouped: Vec<Row> = series
+        .into_iter()
+        .map(|(name, mut films)| {
+            films.sort_by_key(position);
+            Row {
+                key: Key::Series(name.into()),
+                name: name.into(),
+                groups: vec![(None, films)],
+            }
+        })
+        .collect();
+    grouped.sort_by_cached_key(|row| sort_name(&row.name));
+    rows.extend(grouped);
+    let mut single: Vec<Row> = films
+        .into_iter()
+        .filter_map(|i| {
+            let item = &items[i];
+            let shared = names.get(item.name()).is_some_and(|&n| n > 1);
+            Some(Row {
+                key: Key::Film(item.editions.first()?.id),
+                name: if shared { &item.title } else { item.name() }.to_owned(),
+                groups: vec![(None, vec![i])],
+            })
+        })
+        .collect();
+    single.sort_by_cached_key(|row| sort_name(&row.name));
+    rows.extend(single);
+    rows
+}
+
+fn sort_name(name: &str) -> String {
+    let name = name.to_lowercase();
+    ["the ", "a ", "an "]
+        .iter()
+        .find_map(|article| name.strip_prefix(article))
+        .unwrap_or(&name)
+        .to_owned()
+}
+
+pub(super) fn season_name(season: Option<u16>) -> String {
+    match season {
+        Some(0) => "Specials".into(),
+        Some(n) => format!("Season {n}"),
+        None => "No season number".into(),
+    }
+}
+
+pub(super) fn item_name(item: &Item) -> String {
+    match item.episode {
+        Some(e) => match e.season {
+            Some(0) => format!("{}, special {}", item.title, e.number),
+            Some(season) => format!("{}, season {season}, episode {}", item.title, e.number),
+            None => format!("{}, episode {}", item.title, e.number),
+        },
+        None => item.title.clone(),
+    }
+}
+
+pub(super) fn brief(problem: Problem) -> String {
+    match problem {
+        Problem::Blocked => "couldn’t check".into(),
+        Problem::Unconfirmed(_) => "save unconfirmed".into(),
+        Problem::Result(_, verdict) => match verdict {
+            Verdict::InSync => "in sync".into(),
+            Verdict::Missing => "no subtitles".into(),
+            Verdict::Fix { change, .. } => match change {
+                Change::Shift(ms) => {
+                    format!(
+                        "{} s {}",
+                        decimal(rounded(ms)),
+                        if ms < 0 { "late" } else { "early" }
+                    )
+                }
+                Change::Speed { .. } => "drifting".into(),
+                Change::Copy => "in another folder".into(),
+            },
+            Verdict::Review(doubt) => match doubt {
+                Doubt::Choice => "several files fit",
+                Doubt::Cut => "different cut",
+                Doubt::Timing => "timing unclear",
+                Doubt::ReadOnly => "can’t save here",
+                Doubt::Identity => "unclear name",
+            }
+            .into(),
+        },
+    }
+}
+
+/// What the map says about an item when the pointer reaches it.
+pub(super) fn status(item: &Item) -> String {
+    match mark(item) {
+        Mark::Waiting => "to check".into(),
+        Mark::Checking => "checking".into(),
+        Mark::Gone => "not found".into(),
+        Mark::Fine => settled(item).into(),
+        Mark::Decide | Mark::Stuck => item
+            .editions
+            .iter()
+            .flat_map(Edition::problems)
+            .next()
+            .map_or_else(String::new, brief),
+    }
+}
+
+/// Why nothing is left to decide.
+fn settled(item: &Item) -> &'static str {
+    let editions = || item.editions.iter().filter(|e| !e.unavailable);
+    let saved = |state| {
+        editions()
+            .flat_map(|e| &e.publications)
+            .any(|p| p.state == state)
+    };
+    if saved(SaveState::Saved) {
+        "fixed"
+    } else if saved(SaveState::Exported) {
+        "fixed copy exported"
+    } else if editions().any(|e| !e.left.is_empty()) {
+        "left as it was"
+    } else {
+        "in sync"
+    }
+}
+
+/// Nobody notices a hundredth of a second in a delay of several.
+fn rounded(ms: i64) -> i64 {
+    let step = if ms.abs() >= 1_000 { 100 } else { 10 };
+    (ms + ms.signum() * step / 2) / step * step
+}
+
+fn decimal(ms: i64) -> String {
+    let text = format!("{:.2}", ms.unsigned_abs() as f64 / 1_000.);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+pub(super) fn seconds(ms: i64) -> String {
+    let value = decimal(ms);
+    let unit = if value == "1" { "second" } else { "seconds" };
+    format!("{value} {unit}")
+}
+
+pub(super) fn number(n: usize) -> String {
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+pub(super) fn plural(n: usize, one: &str) -> String {
+    format!("{} {one}{}", number(n), if n == 1 { "" } else { "s" })
+}
+
+pub(super) fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests;

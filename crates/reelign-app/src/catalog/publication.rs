@@ -11,7 +11,7 @@ mod tests;
 
 use std::{
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -23,7 +23,7 @@ pub(crate) use files::marked;
 use laravel::db;
 use serde::{Deserialize, Serialize};
 
-use super::{Preview, Target, inputs, path};
+use super::{Fix, Preview, Target, inputs, path};
 use crate::Error;
 
 /// A proposal describes what would be written. No variant authorizes a write.
@@ -278,11 +278,13 @@ struct Plan {
 }
 
 impl Plan {
-    async fn load(
-        approval: Approval,
-        target: Target,
-        plex: Option<&dyn Plex>,
-    ) -> Result<Self, Error> {
+    async fn load(fix: Fix, plex: Option<&dyn Plex>) -> Result<Self, Error> {
+        let Fix {
+            approval,
+            target,
+            shift_ms,
+            ..
+        } = fix;
         let Approval {
             id,
             generation,
@@ -301,10 +303,12 @@ impl Plan {
             .await?
             .ok_or(Error::Invalid("Missing targets."))?;
         let previews: Vec<Preview> = serde_json::from_slice(&row.try_get::<Vec<u8>>("previews")?)?;
-        let file = previews
-            .get(index)
+        let mut file = previews
+            .into_iter()
+            .nth(index)
             .filter(|file| file.proposal.can_save())
             .ok_or(Error::Invalid("This candidate cannot be saved."))?;
+        file.shift(shift_ms)?;
         if !serde_json::from_str::<Vec<Target>>(&targets)?.contains(&target) {
             return Err(Error::Invalid("Select a configured target."));
         }
@@ -333,9 +337,9 @@ impl Plan {
             video,
             root,
             revision,
-            source: file.origin.clone(),
             proposal: file.proposal,
-            bytes: render(file)?,
+            bytes: render(&file)?,
+            source: file.origin,
             plex_item,
         })
     }
@@ -391,7 +395,8 @@ impl Plan {
         let output = if local {
             let folder = fs::canonicalize(&laravel::config().app.base_path)?.join("exports");
             fs::create_dir_all(&folder)?;
-            self.target.sidecar_path(&folder.join(&token))
+            self.target
+                .sidecar_path(&folder.join(export_name(&self.video, &token)))
         } else {
             self.target.sidecar_path(&self.video)
         };
@@ -425,15 +430,22 @@ impl Plan {
     }
 }
 
-pub(super) async fn publish(
-    approval: Approval,
-    target: Target,
-    save: Save,
-    plex: Option<&dyn Plex>,
-) -> Result<(), Error> {
+// Copies of different videos share this folder. Part of the token keeps equal names apart.
+fn export_name(video: &Path, token: &str) -> OsString {
+    let mut name = video.file_stem().unwrap_or_default().to_owned();
+    // Leave room for the token and extension within the usual 255 bytes.
+    if name.len() > 200 {
+        name = "Subtitles".into();
+    }
+    name.push(format!(" {}.srt", &token[..8]));
+    name
+}
+
+pub(super) async fn publish(fix: Fix, plex: Option<&dyn Plex>) -> Result<(), Error> {
+    let Fix { approval, save, .. } = fix;
     recover_pending(approval.id, save == Save::Export).await?;
     let plex = if save == Save::Export { None } else { plex };
-    let plan = Plan::load(approval, target, plex).await?;
+    let plan = Plan::load(fix, plex).await?;
     if plan.proposal == Proposal::Sections && save != Save::Export {
         return Err(Error::Invalid(
             "Review section estimates and export a separate local copy.",

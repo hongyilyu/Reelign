@@ -18,6 +18,7 @@
 | Align multiple candidates before choosing a winner. | Release labels, picture resolution and filenames cannot prove that dialogue follows the same timeline. |
 | Use deterministic timing analysis and keep the alignment engine independent. | Constant delays, progressive drift and edits across releases need reproducible tests. Cache evidence once per edition and selected audio track. |
 | Use assisted saving. | Save high-confidence results automatically, preserve originals and support undo. Show ambiguous cases and their evidence for human review. |
+| Open to the library as a map of titles, with a summary of the same decisions. | Users need to see where the problems are and settle them without browsing folders. A season usually shares one release and one fix. Films do not, even within a series. |
 | Organize movies and shows as a library with series, seasons, episodes and individual inspection. | Users need progress counts, exceptions and cue-level evidence without playing media inside the app. |
 | Produce persistent, Plex-compatible subtitle files next to the video when safe. | Playback stays in the user's player. Corrections remain usable independently of Plex Auto-Sync. |
 | Prove alignment first, then add the library, integrations and automatic saving. | A benchmark can expose false matches before they affect a whole library. |

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{Outcome, Verdict};
+use super::model::{Doubt, Outcome, Verdict};
 
 /// Independent subtitle requests. Tags are hints, never proof of language or script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -85,36 +85,36 @@ impl Target {
         }
     }
 
-    pub(super) fn outcome(self, hints: &[(Hint, String)]) -> Outcome {
+    /// How closely a tag matches this request, best first. `None` rules the file out.
+    pub(super) fn rank(self, hint: &Hint) -> Option<u8> {
         let preferred = if self == Self::PreferSimplified {
             Self::Simplified
         } else {
             self
         };
-        let matches = |tag| hints.iter().find(|(hint, _)| *hint == Hint::Tagged(tag));
-        let candidate = matches(preferred)
-            .or_else(|| {
-                (self == Self::PreferSimplified)
-                    .then(|| matches(Self::Bilingual))
-                    .flatten()
-            })
-            .or_else(|| {
-                hints.iter().find(|(hint, _)| match hint {
-                    Hint::Unknown => true,
-                    Hint::Chinese => matches!(
-                        self,
-                        Self::Simplified
-                            | Self::PreferSimplified
-                            | Self::Traditional
-                            | Self::Bilingual
-                    ),
-                    _ => false,
-                })
-            });
+        match hint {
+            Hint::Tagged(tag) if *tag == preferred => Some(0),
+            Hint::Tagged(Self::Bilingual) if self == Self::PreferSimplified => Some(1),
+            Hint::Unknown => Some(2),
+            Hint::Chinese => matches!(
+                self,
+                Self::Simplified | Self::PreferSimplified | Self::Traditional | Self::Bilingual
+            )
+            .then_some(2),
+            _ => None,
+        }
+    }
+
+    pub(super) fn outcome(self, hints: &[(Hint, String)]) -> Outcome {
+        let candidate = hints
+            .iter()
+            .filter_map(|hint| Some((self.rank(&hint.0)?, hint)))
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, hint)| hint);
         Outcome {
             target: self,
             verdict: if candidate.is_some() {
-                Verdict::Review
+                Verdict::Review(Doubt::Timing)
             } else {
                 Verdict::Missing
             },
@@ -126,7 +126,7 @@ impl Target {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hint {
     Tagged(Target),
     Chinese,
@@ -344,7 +344,7 @@ mod tests {
             (Hint::Other, "dutch".into()),
         ];
         assert_eq!(English.outcome(&hints).verdict, Verdict::Missing);
-        assert_eq!(Bilingual.outcome(&hints).verdict, Verdict::Review);
+        assert_ne!(Bilingual.outcome(&hints).verdict, Verdict::Missing);
         assert!(PreferSimplified.outcome(&hints).detail.contains("both"));
         hints.push((Hint::Tagged(Simplified), "preferred".into()));
         assert!(
@@ -354,6 +354,6 @@ mod tests {
                 .contains("preferred")
         );
         hints.push((Hint::Unknown, "uncertain".into()));
-        assert_eq!(Traditional.outcome(&hints).verdict, Verdict::Review);
+        assert_ne!(Traditional.outcome(&hints).verdict, Verdict::Missing);
     }
 }

@@ -2,28 +2,35 @@ mod inputs;
 mod model;
 mod publication;
 pub(super) mod scan;
+mod series;
 pub(super) mod targets;
+mod verdict;
 mod worker;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
+    sync::atomic::Ordering,
 };
 
 use laravel::db;
 use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
-pub use model::{Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Verdict};
+pub use model::{
+    Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line, Outcome,
+    Preview, Problem, Question, Verdict,
+};
 pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
+pub use series::{Series, Shared};
 pub use targets::Target;
 pub(crate) use worker::{managed_worker_count, prepare_worker, supervise};
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 3;
+const CHECK_VERSION: i64 = 4;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
@@ -51,7 +58,7 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
         .query("SELECT check_version FROM preferences")
         .scalar::<i64>()
         .await?
-        == Some(LOCAL_PREVIEW_VERSION);
+        .is_some_and(|version| version >= LOCAL_PREVIEW_VERSION);
     if db::query!(
         tx,
         "UPDATE preferences SET check_version = {CHECK_VERSION}
@@ -82,8 +89,12 @@ pub(super) async fn execute(command: Command) -> Snapshot {
 async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) -> Snapshot {
     match command {
         Command::List => {}
-        Command::Add(paths) => add_folders(paths).await?,
+        Command::Add(paths) => {
+            scan::FOUND.store(0, Ordering::Relaxed);
+            add_folders(paths).await?;
+        }
         Command::Rescan(id) => {
+            scan::FOUND.store(0, Ordering::Relaxed);
             let root = roots()
                 .await?
                 .into_iter()
@@ -150,12 +161,58 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             }
             tx.commit().await?;
         }
-        Command::Publish {
-            approval,
-            target,
-            save,
-        } => publication::publish(approval, target, save, plex).await?,
-        Command::Undo(id) => publication::undo(id).await?,
+        Command::Publish(fixes) => {
+            each(fixes.into_iter().map(|fix| publication::publish(fix, plex))).await?;
+        }
+        Command::Undo(ids) => each(ids.into_iter().map(publication::undo)).await?,
+        Command::Leave(questions) => {
+            let mut tx = db::begin().await?;
+            for Question {
+                edition,
+                generation,
+                target,
+            } in questions
+            {
+                let target = target.map(|t| serde_json::to_string(&t)).transpose()?;
+                db::query!(
+                    tx,
+                    "INSERT OR REPLACE INTO left_as_is (edition_id, generation, target)
+                    SELECT id, generation, {target} FROM editions
+                    WHERE id = {edition} AND generation = {generation}"
+                )
+                .insert()
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        Command::Reopen(questions) => {
+            let mut tx = db::begin().await?;
+            for Question {
+                edition, target, ..
+            } in questions
+            {
+                let target = target.map(|t| serde_json::to_string(&t)).transpose()?;
+                db::query!(
+                    tx,
+                    "DELETE FROM left_as_is WHERE edition_id = {edition} AND target IS {target}"
+                )
+                .delete()
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        Command::GroupFilms { series, together } => {
+            let key = scan::series_key(&series);
+            if together {
+                db::query!("DELETE FROM separate_films WHERE series = {key}")
+                    .delete()
+                    .await?;
+            } else {
+                db::query!("INSERT OR IGNORE INTO separate_films (series) VALUES ({key})")
+                    .insert()
+                    .await?;
+            }
+        }
         Command::RetryRefresh(id) => publication::retry_refresh(id, plex).await?,
         Command::Recover(id) => publication::recover(id).await?,
         Command::Cancel => {
@@ -173,6 +230,31 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
         }
     }
     snapshot().await
+}
+
+// Keep going after a failure. Every job is an independent file operation, and
+// the caller reads the outcome of each one from the next snapshot.
+async fn each<F: Future<Output = Result<(), Error>>>(
+    jobs: impl ExactSizeIterator<Item = F>,
+) -> Result<(), Error> {
+    let total = jobs.len();
+    let mut failed = 0;
+    let mut first = None;
+    for job in jobs {
+        if let Err(error) = job.await {
+            failed += 1;
+            first.get_or_insert(error);
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(only) if total == 1 => Err(only),
+        Some(first) => Err(Error::Partial {
+            failed,
+            total,
+            first: Box::new(first),
+        }),
+    }
 }
 
 fn path(bytes: Vec<u8>) -> PathBuf {
@@ -397,9 +479,35 @@ async fn snapshot() -> Snapshot {
         .await?
         .ok_or(Error::Invalid("No subtitle preferences found."))?;
     catalog.targets = serde_json::from_str(&targets)?;
-    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, previews IS NOT NULL AS has_preview
+    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, previews IS NOT NULL AS has_preview,
+        generation, id IN (SELECT id FROM current_checks) AS current_check
         FROM editions ORDER BY path").select().await?;
     let mut publications = publication::history(&mut tx).await?;
+    let mut left = HashMap::<i64, Vec<Option<Target>>>::new();
+    for row in tx
+        .query(
+            "SELECT l.edition_id, l.target FROM left_as_is l
+            JOIN editions e ON e.id = l.edition_id AND e.generation = l.generation",
+        )
+        .select()
+        .await?
+    {
+        let target = row
+            .try_get::<Option<String>>("target")?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?;
+        left.entry(row.try_get("edition_id")?)
+            .or_default()
+            .push(target);
+    }
+    let mut separate = HashSet::new();
+    for row in tx
+        .query("SELECT series FROM separate_films")
+        .select()
+        .await?
+    {
+        separate.insert(row.try_get::<String>("series")?);
+    }
     tx.commit().await?;
     let mut items = BTreeMap::new();
     let mut titles = HashMap::new();
@@ -426,6 +534,7 @@ async fn snapshot() -> Snapshot {
                 episode,
                 unnumbered_season: season.filter(|_| episode.is_none()),
                 ambiguous,
+                series: None,
                 editions: vec![],
             });
         let state = row.try_get::<String>("state")?;
@@ -460,15 +569,19 @@ async fn snapshot() -> Snapshot {
             error: row.try_get("error")?,
             audio: row.try_get("audio")?,
             source_summary: row.try_get("source_summary")?,
+            generation: row.try_get("generation")?,
+            current: row.try_get("current_check")?,
+            left: left.remove(&id).unwrap_or_default(),
         });
     }
     catalog.items = items.into_values().collect();
+    series::group(&mut catalog.items, &catalog.roots, &separate);
     Ok(catalog)
 }
 
-pub(super) async fn inspect(id: i64) -> Result<Vec<Preview>, Error> {
+pub(super) async fn inspect(id: i64) -> Result<Inspection, Error> {
     let row = db::query!(
-        "SELECT previews, generation, EXISTS(SELECT 1 FROM current_checks WHERE id={id}) AS current_check
+        "SELECT previews, speech, generation, EXISTS(SELECT 1 FROM current_checks WHERE id={id}) AS current_check
             FROM editions WHERE id = {id} AND previews IS NOT NULL"
     )
     .select_one()
@@ -490,5 +603,10 @@ pub(super) async fn inspect(id: i64) -> Result<Vec<Preview>, Error> {
             }
         }
     }
-    Ok(files)
+    Ok(Inspection {
+        speech: row
+            .try_get::<Option<Vec<u8>>>("speech")?
+            .unwrap_or_default(),
+        files,
+    })
 }
