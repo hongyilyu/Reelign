@@ -54,9 +54,12 @@ impl Library {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        // Check, Cancel and Resume can disappear while focused. Keep shortcuts reachable.
-        cx.on_focus_lost(window, |view, window, cx| window.focus(&view.focus, cx))
-            .detach();
+        // Check, Cancel and Resume can disappear while focused. Refocus after
+        // drawing so GPUI sees the restored focus before the next loss.
+        cx.on_focus_lost(window, |_, window, cx| {
+            cx.defer_in(window, |view, window, cx| window.focus(&view.focus, cx));
+        })
+        .detach();
         let mut view = Self {
             backend,
             focus,
@@ -219,6 +222,7 @@ impl Library {
         &self,
         compact: bool,
         narrow: bool,
+        settings: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let mark = div()
@@ -237,26 +241,23 @@ impl Library {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(mark)
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Reelign"),
-            )
-            .when(!narrow || self.settings.is_some(), |header| {
-                let title = if self.settings.is_some() {
-                    "Settings"
-                } else {
-                    self.screen.title()
-                };
+            .when(!narrow, |header| {
                 header
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Reelign"),
+                    )
                     .child(div().h_4().w_px().bg(rgb(LINE)))
-                    .child(div().text_color(rgb(MUTED)).child(title))
             })
+            .child(div().text_color(rgb(MUTED)).child(if settings {
+                "Settings"
+            } else {
+                self.screen.title()
+            }))
             .child(div().flex_1())
-            .when(self.settings.is_none(), |header| {
-                header.child(self.navigation(cx))
-            })
+            .when(!settings, |header| header.child(self.navigation(cx)))
             .child(self.settings_button(narrow, cx))
     }
 
@@ -338,6 +339,7 @@ impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = window.viewport_size().height < px(430.);
         let narrow = window.viewport_size().width < px(670.);
+        let settings = self.settings.is_some();
         let body = div()
             .track_focus(&self.focus)
             .on_action(cx.listener(|view, _: &crate::OpenSettings, window, cx| {
@@ -352,8 +354,9 @@ impl Render for Library {
             .text_color(rgb(0xf0f3ed))
             .text_sm()
             .child(self.header(
-                compact && (self.settings.is_some() || matches!(self.screen, Screen::Library)),
+                compact && (settings || matches!(self.screen, Screen::Library)),
                 narrow,
+                settings,
                 cx,
             ));
 

@@ -13,7 +13,7 @@ mod export;
 pub use export::CopyKind;
 mod video;
 
-use std::{fs::File, io, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{fs::File, io, num::NonZeroU16, path::PathBuf, process::ExitCode, sync::Arc};
 
 use laravel::{
     Application,
@@ -36,7 +36,7 @@ pub use video::Video;
 db::migrations!(fn migrations = "database/migrations");
 
 /// Parse a positive whole number in the format accepted by Laravel's queue:work.
-pub fn parse_check_limit(value: &str) -> Result<u16, Error> {
+pub fn parse_check_limit(value: &str) -> Result<NonZeroU16, Error> {
     let value = value.trim();
     if !value.bytes().all(|b| b.is_ascii_digit()) || value.trim_start_matches('0').is_empty() {
         return Err(Error::Invalid("Enter a positive whole number."));
@@ -84,9 +84,14 @@ fn data_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no local application data directory"))
 }
 
-fn application(dir: PathBuf, worker: bool) -> laravel::Result<Application> {
+enum Mode {
+    Desktop,
+    Worker { expected_count: Option<NonZeroU16> },
+}
+
+fn application(dir: PathBuf, mode: Mode) -> laravel::Result<Application> {
     std::fs::create_dir_all(&dir)?;
-    let library = worker.then(|| services::LibrarySources::load(&dir));
+    let library = matches!(mode, Mode::Worker { .. }).then(|| services::LibrarySources::load(&dir));
     Application::configure()
         .with_services(move |app| {
             if let Some(library) = library {
@@ -114,8 +119,8 @@ fn application(dir: PathBuf, worker: bool) -> laravel::Result<Application> {
         .booted(move |_| async move {
             db::migrate().await?;
             catalog::refresh_version().await?;
-            if worker {
-                catalog::prepare_worker().await?;
+            if let Mode::Worker { expected_count } = mode {
+                catalog::prepare_worker(expected_count).await?;
             }
             Ok::<(), laravel::Error>(())
         })
@@ -124,7 +129,7 @@ fn application(dir: PathBuf, worker: bool) -> laravel::Result<Application> {
 }
 
 async fn boot(dir: PathBuf) -> laravel::Result<Application> {
-    let app = application(dir, false)?;
+    let app = application(dir, Mode::Desktop)?;
     app.boot().await?;
     Ok(app)
 }
@@ -145,6 +150,12 @@ fn worker_file(path: &std::path::Path) -> io::Result<File> {
         .open(path)
 }
 
+// Take this before worker.lock. A desktop holds it across its worker's
+// lifetime and crash recovery. A manual launch has no supervisor to do so.
+fn try_launch_guard(worker_lock: &std::path::Path) -> io::Result<Option<File>> {
+    try_lock(worker_file(&worker_lock.with_file_name("launch.lock"))?)
+}
+
 /// Run Laravel only for `queue:work`. All other launches continue to GPUI.
 pub fn worker_mode() -> Result<Option<ExitCode>, Error> {
     if std::env::args_os().nth(1).as_deref() != Some("queue:work".as_ref()) {
@@ -152,10 +163,28 @@ pub fn worker_mode() -> Result<Option<ExitCode>, Error> {
     }
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir)?;
-    let Some(_lock) = try_lock(worker_file(&dir.join("worker.lock"))?)? else {
+    let worker_lock = dir.join("worker.lock");
+    let expected_count =
+        catalog::managed_worker_count().map_err(|err| Error::Startup(err.to_string()))?;
+    let _manual_guard = if expected_count.is_none() {
+        let Some(guard) = try_launch_guard(&worker_lock)
+            .map_err(|err| Error::Startup(format!("Cannot access launch lock: {err}")))?
+        else {
+            return Ok(Some(ExitCode::from(75)));
+        };
+        Some(guard)
+    } else {
+        None
+    };
+    // Even a managed child can briefly outlive its desktop.
+    let Some(_lock) = worker_file(&worker_lock)
+        .and_then(try_lock)
+        .map_err(|err| Error::Startup(format!("Cannot access worker lock: {err}")))?
+    else {
         return Ok(Some(ExitCode::from(75)));
     };
-    let app = application(dir, true).map_err(|err| Error::Startup(err.to_string()))?;
+    let app = application(dir, Mode::Worker { expected_count })
+        .map_err(|err| Error::Startup(err.to_string()))?;
     Ok(Some(app.run()))
 }
 
@@ -164,7 +193,27 @@ type Snapshot = Result<Catalog, Error>;
 enum Request {
     Execute(Command, oneshot::Sender<Snapshot>),
     Inspect(i64, oneshot::Sender<Result<Vec<Preview>, Error>>),
-    CheckLimit(Option<String>, oneshot::Sender<Result<i64, Error>>),
+    CheckLimit(oneshot::Sender<Result<i64, Error>>),
+    SetCheckLimit(NonZeroU16, oneshot::Sender<Result<(), Error>>),
+}
+
+impl Request {
+    fn fail(self, error: Error) {
+        match self {
+            Self::Execute(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Inspect(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::CheckLimit(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::SetCheckLimit(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
 }
 
 fn respond(reply: oneshot::Sender<Snapshot>, result: Snapshot, wake: &Notify) {
@@ -219,18 +268,7 @@ impl Backend {
                 Ok(app) => app,
                 Err(err) => {
                     while let Some(request) = inbox.recv().await {
-                        let error = Error::Startup(err.to_string());
-                        match request {
-                            Request::Execute(_, reply) => {
-                                let _ = reply.send(Err(error));
-                            }
-                            Request::Inspect(_, reply) => {
-                                let _ = reply.send(Err(error));
-                            }
-                            Request::CheckLimit(_, reply) => {
-                                let _ = reply.send(Err(error));
-                            }
-                        }
+                        request.fail(Error::Startup(err.to_string()));
                     }
                     return;
                 }
@@ -270,11 +308,14 @@ impl Backend {
                         let result = app.scope(async || catalog::inspect(id).await).await;
                         let _ = reply.send(result);
                     }
-                    Request::CheckLimit(change, reply) => {
-                        let result = app
-                            .scope(async || catalog::check_limit(change.as_deref()).await)
-                            .await;
-                        let _ = reply.send(result);
+                    Request::CheckLimit(reply) => {
+                        let _ = reply.send(app.scope(async || catalog::check_limit().await).await);
+                    }
+                    Request::SetCheckLimit(count, reply) => {
+                        let _ = reply.send(
+                            app.scope(async || catalog::set_check_limit(count).await)
+                                .await,
+                        );
                     }
                 }
             }
@@ -314,12 +355,17 @@ impl Backend {
         self.request(move |reply| Request::Inspect(id, reply))
     }
 
-    /// Read the local check limit, optionally saving a new value for the next worker.
-    pub fn check_limit(
+    /// Read the saved count unchanged, even if this queue version cannot run it.
+    pub fn check_limit(&self) -> impl Future<Output = Result<i64, Error>> + use<> {
+        self.request(Request::CheckLimit)
+    }
+
+    /// Save a validated count for the next worker without waking the current batch.
+    pub fn set_check_limit(
         &self,
-        change: Option<String>,
-    ) -> impl Future<Output = Result<i64, Error>> + use<> {
-        self.request(move |reply| Request::CheckLimit(change, reply))
+        count: NonZeroU16,
+    ) -> impl Future<Output = Result<(), Error>> + use<> {
+        self.request(move |reply| Request::SetCheckLimit(count, reply))
     }
 
     fn request<T: 'static, F: FnOnce(oneshot::Sender<Result<T, Error>>) -> Request>(

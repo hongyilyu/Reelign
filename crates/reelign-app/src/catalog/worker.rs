@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
+    num::NonZeroU16,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::Arc,
     time::Duration,
 };
@@ -12,11 +12,14 @@ use laravel::{
     db,
     queue::{self, Queueable, job},
 };
-use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::{
-    process::{Child, Command},
     sync::Notify,
+    time::{Instant, timeout},
 };
+
+mod process;
+use process::WorkerGroup;
+pub(crate) use process::managed_worker_count;
 
 use super::{
     Line, Preview, Target, Verdict, inputs, path,
@@ -33,7 +36,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-#[derive(Queueable, db::FromRow)]
+#[derive(Queueable, db::FromRow, PartialEq, Eq)]
 struct CheckEdition {
     id: i64,
     generation: i64,
@@ -41,15 +44,20 @@ struct CheckEdition {
 
 // The exclusive worker owns this queue. Rebuild it from committed requests so a crash
 // between committing a batch and dispatching it, or after reserving a job, loses no work.
-pub(crate) async fn prepare_worker() -> laravel::Result<()> {
+pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Result<()> {
     db::query!("DELETE FROM jobs WHERE queue = 'media'")
         .delete()
         .await?;
     db::query!("UPDATE editions SET state = 'queued' WHERE state = 'checking'")
         .update()
         .await?;
+    // If the desktop saved a new count before our snapshot, leave these
+    // generations for a fresh launch. A manual CLI worker owns its own count.
+    let expected = expected.map(NonZeroU16::get);
     let jobs = db::query!(
-        "SELECT id, generation FROM editions WHERE state = 'queued' AND unavailable = 0 ORDER BY id"
+        "SELECT id, generation FROM editions WHERE state = 'queued' AND unavailable = 0
+         AND ({expected} IS NULL OR {expected} = (SELECT check_limit FROM preferences WHERE id = 1))
+         ORDER BY id"
     )
     .select_as::<CheckEdition>()
     .await?;
@@ -59,49 +67,28 @@ pub(crate) async fn prepare_worker() -> laravel::Result<()> {
     Ok(())
 }
 
-#[derive(db::FromRow, PartialEq, Eq)]
-struct Pending {
-    id: i64,
-    generation: i64,
-    checking: bool,
-}
-
-async fn pending_requests() -> laravel::Result<Vec<Pending>> {
+async fn pending_requests() -> laravel::Result<Vec<CheckEdition>> {
     db::query!(
-        "SELECT id, generation, state = 'checking' AS checking FROM editions
+        "SELECT id, generation FROM editions
         WHERE unavailable = 0 AND state IN ('queued','checking') ORDER BY id"
     )
-    .select_as::<Pending>()
+    .select_as::<CheckEdition>()
     .await
 }
 
-// Quitting drops the supervisor. Killing just the worker would orphan its media
-// tools, which could still be reading files when the desktop resumes the queue.
-struct WorkerGroup(Child);
-
-impl Drop for WorkerGroup {
-    fn drop(&mut self) {
-        // After wait has reaped the child, its PID may be reused. Never signal it.
-        if let Some(id) = self.0.id()
-            && let Ok(raw) = i32::try_from(id)
-            && let Some(group) = Pid::from_raw(raw)
-        {
-            let _ = kill_process_group(group, Signal::KILL);
-        }
-    }
+fn worker_count(value: i64) -> Result<NonZeroU16, crate::Error> {
+    u16::try_from(value)
+        .ok()
+        .and_then(NonZeroU16::new)
+        .ok_or(crate::Error::Invalid(
+            "Laravel’s queue cannot use the saved count. Choose a smaller count in Settings",
+        ))
 }
 
-fn worker_command(exe: &Path, count: i64) -> Result<Command, crate::Error> {
-    let count = count.to_string();
-    crate::parse_check_limit(&count)?;
-    let mut command = Command::new(exe);
-    command
-        .args(["queue:work", "--stop-when-empty", "--concurrency", &count])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true);
-    Ok(command)
+enum Next {
+    Idle,
+    Ready,
+    Backoff,
 }
 
 pub(crate) async fn supervise(
@@ -110,105 +97,141 @@ pub(crate) async fn supervise(
     worker_lock: PathBuf,
     wake: Arc<Notify>,
 ) {
-    let mut stalled = Vec::new();
     loop {
-        let pending = match app.scope(async || pending_requests().await).await {
-            Ok(requests) if !requests.is_empty() => requests,
-            Ok(_) => {
-                stalled.clear();
+        match app
+            .scope(async || run_batch(&exe, &worker_lock).await)
+            .await
+        {
+            Ok(Next::Idle) => {
                 wake.notified().await;
                 continue;
             }
-            Err(err) => {
-                eprintln!("Cannot load queued checks: {err}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        // Snapshot the setting only at launch. An active worker drains its own batch.
-        let command = app
-            .scope(async || super::check_limit(None).await)
-            .await
-            .and_then(|count| worker_command(&exe, count));
-        let mut command = match command {
-            Ok(command) => command,
-            Err(err) => {
-                eprintln!("Cannot start library checks: {err}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        // Avoid starting more processes until the worker can open its lock again.
-        let child = crate::worker_file(&worker_lock)
-            .and_then(|_| command.spawn())
-            .map(WorkerGroup);
-        let result = match child {
-            Ok(mut child) => {
-                let pid = child.0.id().map(i64::from);
-                let reason = match child.0.wait().await {
-                    Ok(status) if status.success() => {
-                        stalled.clear();
-                        continue;
-                    }
-                    Ok(status) if status.code() == Some(75) => {
-                        stalled.clear();
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
-                    }
-                    Ok(status) => format!("Worker stopped ({status}). Retry the check."),
-                    Err(err) => format!("Cannot monitor worker ({err}). Retry the check."),
-                };
-                app.scope(async || {
-                    // Retry a claimless exit once. Never charge a stale failure to a new batch.
-                    if block_claims(pid, &reason).await? > 0 {
-                        stalled.clear();
-                    } else if stalled == pending {
-                        block_launch(&worker_lock, &pending, &reason).await?;
-                        stalled.clear();
-                    } else {
-                        stalled = pending;
-                    }
-                    Ok::<_, laravel::Error>(())
-                })
-                .await
-            }
-            Err(err) => {
-                let reason = format!("Cannot start worker ({err}). Retry the check.");
-                app.scope(async || block_launch(&worker_lock, &pending, &reason).await)
-                    .await
-            }
-        };
-        if let Err(err) = result {
-            eprintln!("Cannot report a worker failure: {err}");
+            Ok(Next::Ready) => continue,
+            Ok(Next::Backoff) => {}
+            Err(err) => eprintln!("Cannot supervise library checks: {err}"),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-async fn block_claims(pid: Option<i64>, error: &str) -> laravel::Result<u64> {
-    db::query!(
-        "UPDATE editions SET state = 'blocked', error = {error}
-         WHERE state = 'checking' AND worker_pid = {pid}"
-    )
-    .update()
+async fn start_worker(exe: &Path, worker_lock: &Path) -> std::io::Result<WorkerGroup> {
+    let count = super::check_limit()
+        .await
+        .and_then(worker_count)
+        .map_err(std::io::Error::other)?;
+    // Check lock file access before spawning another process.
+    crate::worker_file(worker_lock)?;
+    WorkerGroup::spawn(exe, count)
+}
+
+async fn run_batch(exe: &Path, worker_lock: &Path) -> laravel::Result<Next> {
+    // Take the snapshot under the guard. A busy guard belongs to another
+    // launcher. An inaccessible guard needs a report if there is work.
+    let Some(guard) = crate::try_launch_guard(worker_lock).transpose() else {
+        return Ok(Next::Backoff);
+    };
+    let pending = pending_requests().await?;
+    if pending.is_empty() {
+        return Ok(Next::Idle);
+    }
+    match guard {
+        Ok(_guard) => Ok(run_owned_batch(exe, worker_lock, &pending).await),
+        Err(err) => {
+            block_launch(worker_lock, &pending, LaunchFailure::Guard(err)).await?;
+            Ok(Next::Backoff)
+        }
+    }
+}
+
+// Once an attempt starts, keep ownership until its outcome is committed.
+// A catalog error must not give the same requests a fresh pair of attempts.
+async fn run_owned_batch(exe: &Path, worker_lock: &Path, pending: &[CheckEdition]) -> Next {
+    let mut retried = false;
+    let reason = loop {
+        let mut child = match start_worker(exe, worker_lock).await {
+            Ok(child) => child,
+            Err(err) => break format!("Cannot start worker. {err}. Retry the check."),
+        };
+        let pid = child.pid();
+        let reason = match child.wait().await {
+            Ok(status) if status.success() => return Next::Ready,
+            Ok(status) if status.code() == Some(75) => return Next::Backoff,
+            Ok(status) => format!("Worker stopped ({status}). Retry the check."),
+            Err(err) => format!("Cannot monitor worker ({err}). Retry the check."),
+        };
+        if block_claims(pid, &reason).await > 0 {
+            return Next::Backoff;
+        }
+        if retried {
+            break reason;
+        }
+        // Give the same requests one retry with the latest saved count.
+        // Changed generations start fresh, including Cancel all followed by Resume.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if retry_recovery(pending_requests).await != pending {
+            return Next::Ready;
+        }
+        retried = true;
+    };
+    retry_recovery(|| block_launch(worker_lock, pending, LaunchFailure::Worker(&reason))).await;
+    Next::Backoff
+}
+
+async fn retry_recovery<T, F: Future<Output = laravel::Result<T>>>(
+    mut operation: impl FnMut() -> F,
+) -> T {
+    loop {
+        match operation().await {
+            Ok(result) => return result,
+            Err(err) => {
+                eprintln!("Cannot complete worker recovery: {err}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+async fn block_claims(pid: i64, error: &str) -> u64 {
+    retry_recovery(|| async {
+        db::query!(
+            "UPDATE editions SET state = 'blocked', error = {error}
+             WHERE state = 'checking' AND worker_pid = {pid}"
+        )
+        .update()
+        .await
+    })
     .await
 }
 
-async fn block_launch(lock_path: &Path, pending: &[Pending], error: &str) -> laravel::Result<()> {
-    // A different window may still be running its worker. Only the lock owner can
-    // recover a claim left behind by a process which died before this launch.
+enum LaunchFailure<'a> {
+    Guard(std::io::Error),
+    Worker(&'a str),
+}
+
+async fn block_launch(
+    lock_path: &Path,
+    pending: &[CheckEdition],
+    failure: LaunchFailure<'_>,
+) -> laravel::Result<()> {
+    // Even if the launch guard is inaccessible, never block a live worker's
+    // queue. Recover checking rows only when we hold both locks.
     let lock = std::fs::File::open(lock_path).or_else(|_| crate::worker_file(lock_path));
-    let (guard, reason) = match lock.and_then(crate::try_lock) {
-        Ok(Some(guard)) => (Some(guard), error.to_owned()),
-        Ok(None) => return Ok(()),
-        Err(err) => (
+    let (guard, reason, owns_queue) = match (lock.and_then(crate::try_lock), failure) {
+        (Ok(None), _) => return Ok(()),
+        (Ok(guard), LaunchFailure::Worker(reason)) => (guard, reason.to_owned(), true),
+        (Ok(guard), LaunchFailure::Guard(err)) => (
+            guard,
+            format!("Cannot access launch lock ({err}). Restore access and retry."),
+            false,
+        ),
+        (Err(err), _) => (
             None,
             format!("Cannot access worker lock ({err}). Restore access and retry."),
+            false,
         ),
     };
-    let owns_queue = guard.is_some();
     let mut tx = db::begin().await?;
-    for &Pending { id, generation, .. } in pending {
+    for &CheckEdition { id, generation } in pending {
         db::query!(
             tx,
             "UPDATE editions SET state = 'blocked', error = {reason}
@@ -225,7 +248,10 @@ async fn block_launch(lock_path: &Path, pending: &[Pending], error: &str) -> lar
     Ok(())
 }
 
-#[job(timeout = 40.minutes())]
+// Give admission its own budget. The queue watchdog covers both phases,
+// plus time for claiming the row and committing the result.
+const CHECK_TIME: Duration = Duration::from_secs(40 * 60);
+#[job(timeout = CHECK_TIME * 2 + Duration::from_secs(60))]
 impl CheckEdition {
     async fn handle(self, sources: Inject<LibrarySources>) -> laravel::Result<()> {
         let Self { id, generation } = self;
@@ -261,28 +287,30 @@ impl CheckEdition {
         let targets = row.try_get::<String>("targets")?;
         let targets =
             serde_json::from_str::<Vec<Target>>(&targets).map_err(std::io::Error::other)?;
-        let check = analyze(&source, &targets, &sources);
-        tokio::pin!(check);
-        let outcome = loop {
-            tokio::select! {
-                done = &mut check => break done,
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                    if db::query!("SELECT 1 FROM editions WHERE id = {id} AND generation = {generation}
-                        AND state = 'checking'").scalar::<i64>().await?.is_none() {
-                        return Ok(());
+        let outcome = {
+            let check = analyze(&self, &source, &targets, &sources, CHECK_TIME);
+            tokio::pin!(check);
+            loop {
+                tokio::select! {
+                    done = &mut check => break done,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        if !self.active().await? {
+                            return Ok(());
+                        }
                     }
                 }
             }
         };
         match outcome {
-            Ok(Report {
+            Ok(None) => self.defer().await?,
+            Ok(Some(Report {
                 revision,
                 stamp,
                 evidence,
                 source_summary,
                 source_retry,
                 mut error,
-            }) => {
+            })) => {
                 let Some(Checked {
                     plex_edition,
                     audio,
@@ -335,6 +363,48 @@ impl CheckEdition {
 }
 
 impl CheckEdition {
+    async fn active(&self) -> laravel::Result<bool> {
+        let Self { id, generation } = *self;
+        let pid = i64::from(std::process::id());
+        Ok(db::query!(
+            "SELECT 1 FROM editions WHERE id = {id} AND generation = {generation}
+            AND state = 'checking' AND worker_pid = {pid}"
+        )
+        .scalar::<i64>()
+        .await?
+        .is_some())
+    }
+
+    async fn admit<'a>(
+        &self,
+        sources: &'a LibrarySources,
+        path: &'a Path,
+        lookup: Option<&'a Lookup>,
+        wait: Duration,
+    ) -> laravel::Result<Option<services::Search<'a>>> {
+        let Ok(search) = timeout(wait, sources.admit(path, lookup)).await else {
+            return Ok(None);
+        };
+        // The earlier search can finish between two cancellation polls.
+        if matches!(search, services::Search::Online { .. }) && !self.active().await? {
+            return Ok(None);
+        }
+        Ok(Some(search))
+    }
+
+    // Waiting for an earlier provider search must not fail a valid check.
+    // Only redispatch a still-current claim. No request has been sent yet.
+    async fn defer(self) -> laravel::Result<()> {
+        let Self { id, generation } = self;
+        let pid = i64::from(std::process::id());
+        if db::query!("UPDATE editions SET state = 'queued', worker_pid = NULL
+            WHERE id = {id} AND generation = {generation} AND state = 'checking' AND worker_pid = {pid}")
+            .update().await? > 0 {
+            queue::bulk(vec![self]).await?;
+        }
+        Ok(())
+    }
+
     async fn lost_cues(&self, current: &[Preview]) -> laravel::Result<bool> {
         let Self { id, generation } = *self;
         let Some(data) = db::query!(
@@ -436,17 +506,46 @@ async fn read_inputs(source: &Source) -> Result<(inputs::Inputs, Revision), Stri
 }
 
 async fn analyze(
+    claim: &CheckEdition,
     source: &Source,
     targets: &[Target],
     sources: &LibrarySources,
+    active_budget: Duration,
+) -> Result<Option<Report>, String> {
+    let timed_out = |_| "Library check timed out. Retry the check.".to_owned();
+    let started = Instant::now();
+    let (stamp, revision, video) = timeout(active_budget, async {
+        let (inputs, revision) = read_inputs(source).await?;
+        let video = video::probe(source.video.clone(), inputs.candidates).await?;
+        Ok::<_, String>((inputs.stamp, revision, video))
+    })
+    .await
+    .map_err(timed_out)??;
+    let remaining = active_budget.saturating_sub(started.elapsed());
+    let Some(search) = claim
+        .admit(sources, &source.video, source.lookup.as_ref(), CHECK_TIME)
+        .await
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(None);
+    };
+    timeout(
+        remaining,
+        compare(source, targets, stamp, revision, video, search),
+    )
+    .await
+    .map_err(timed_out)?
+    .map(Some)
+}
+
+async fn compare(
+    source: &Source,
+    targets: &[Target],
+    stamp: Vec<u8>,
+    revision: Revision,
+    video: crate::Video,
+    search: services::Search<'_>,
 ) -> Result<Report, String> {
-    let (
-        inputs::Inputs {
-            stamp, candidates, ..
-        },
-        revision,
-    ) = read_inputs(source).await?;
-    let video = video::probe(source.video.clone(), candidates).await?;
     let audio = video.audio_label();
     let languages = targets
         .iter()
@@ -455,9 +554,7 @@ async fn analyze(
         .collect();
     let unchanged = stamp == source.stamp;
     let retry = source.retry.as_deref().filter(|_| unchanged);
-    let search = sources
-        .search(&source.video, source.lookup.as_ref(), &languages, retry)
-        .await;
+    let search = search.run(&languages, retry).await;
     let analysis = video::analyze_if_needed(video, &search).await;
     let selected = targets.to_vec();
     let mut report = tokio::task::spawn_blocking(move || match analysis {

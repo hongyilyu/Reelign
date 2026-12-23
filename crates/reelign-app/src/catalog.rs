@@ -20,26 +20,25 @@ pub use model::{Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview
 pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
 pub use targets::Target;
-pub(crate) use worker::{prepare_worker, supervise};
+pub(crate) use worker::{managed_worker_count, prepare_worker, supervise};
 
 // Increment when the interpretation of stored results or cue timing changes.
 const CHECK_VERSION: i64 = 3;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
-// Read the unmodified preference even if a different queue version wrote it.
-// Settings need neither a full catalog snapshot nor a change to running checks.
-pub(super) async fn check_limit(change: Option<&str>) -> Result<i64, Error> {
-    if let Some(value) = change {
-        let count = crate::parse_check_limit(value)?;
-        return db::query!(
-            "UPDATE preferences SET check_limit = {count} WHERE id = 1 RETURNING check_limit"
-        )
-        .update_returning()
+pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
+    let count = count.get();
+    if db::query!("UPDATE preferences SET check_limit = {count} WHERE id = 1")
+        .update()
         .await?
-        .ok_or(Error::Invalid("No library preferences found."))?
-        .try_get("check_limit")
-        .map_err(Into::into);
+        == 0
+    {
+        return Err(Error::Invalid("No library preferences found."));
     }
+    Ok(())
+}
+
+pub(super) async fn check_limit() -> Result<i64, Error> {
     db::query!("SELECT check_limit FROM preferences WHERE id = 1")
         .scalar::<i64>()
         .await?

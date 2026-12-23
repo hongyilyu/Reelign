@@ -52,17 +52,16 @@ fn check_limit_persists_without_changing_targets_or_requests() -> Result<(), Err
     fs::write(media.path().join("Film.mp4"), [])?;
     let start = || Backend::start_in(data.path().into());
     let backend = start()?;
-    let limit = |value: Option<&str>| {
-        backend
-            .runtime
-            .block_on(backend.check_limit(value.map(str::to_owned)))
-    };
-    let initial = limit(None)?;
+    let read = || backend.runtime.block_on(backend.check_limit());
+    let initial = read()?;
     assert_eq!(initial, 1);
     let added = backend.send(Command::Add(vec![media.path().into()]))?;
     backend.send(Command::Targets(vec![Target::French]))?;
     let queued = backend.send(queue(&added))?;
-    assert_eq!(limit(Some("24"))?, 24);
+    backend
+        .runtime
+        .block_on(backend.set_check_limit(parse_check_limit("24")?))?;
+    assert_eq!(read()?, 24);
     for value in [
         "",
         "0",
@@ -72,21 +71,19 @@ fn check_limit_persists_without_changing_targets_or_requests() -> Result<(), Err
         "65536",
         "999999999999999999999",
     ] {
-        assert!(matches!(limit(Some(value)), Err(Error::Invalid(_))));
-        assert_eq!(limit(None)?, 24);
+        assert!(matches!(parse_check_limit(value), Err(Error::Invalid(_))));
+        assert_eq!(read()?, 24);
     }
     assert_eq!(backend.send(Command::List)?, queued);
     let paused = backend.send(Command::Cancel)?;
     drop(backend);
 
     let backend = start()?;
-    assert_eq!(backend.runtime.block_on(backend.check_limit(None))?, 24);
-    assert_eq!(
-        backend
-            .runtime
-            .block_on(backend.check_limit(Some("1".into())))?,
-        initial
-    );
+    assert_eq!(backend.runtime.block_on(backend.check_limit())?, 24);
+    backend
+        .runtime
+        .block_on(backend.set_check_limit(NonZeroU16::MIN))?;
+    assert_eq!(backend.runtime.block_on(backend.check_limit())?, initial);
     assert_eq!(backend.send(Command::List)?, paused);
     Ok(())
 }
@@ -192,113 +189,7 @@ fn rescanning_movies_keeps_unchanged_ids_and_separates_years() -> Result<(), Err
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires REELIGN_BIN pointing at a Linux desktop build"]
-fn supervised_worker_uses_saved_limit_and_releases_probes_on_quit()
--> Result<(), Box<dyn std::error::Error>> {
-    use std::{
-        os::unix::fs::{PermissionsExt, symlink},
-        thread,
-        time::{Duration, Instant},
-    };
-
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
-    let media = root.join("media");
-    let probes = root.join("probes");
-    fs::create_dir(&media)?;
-    fs::create_dir(&probes)?;
-    for n in 1..=24 {
-        fs::write(media.join(format!("Harbor.S01E{n:02}.mp4")), [])?;
-    }
-
-    // Change XDG_DATA_HOME and PATH only in our child, never in the test process.
-    let script = |name: &str, body: &str| -> io::Result<PathBuf> {
-        let path = root.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
-        Ok(path)
-    };
-    symlink(
-        fs::canonicalize(std::env::var("REELIGN_BIN")?)?,
-        root.join("desktop"),
-    )?;
-    let launcher = script(
-        "launch",
-        r#"
-export XDG_DATA_HOME="${0%/*}"
-export PATH="$XDG_DATA_HOME:$PATH"
-exec "$XDG_DATA_HOME/desktop" "$@""#,
-    )?;
-    script(
-        "ffprobe",
-        r#"
-: > "$XDG_DATA_HOME/probes/$$"
-exec sleep 15"#,
-    )?;
-
-    let start = || Backend::launch(root.join("reelign"), Some(launcher.clone()));
-    let wait = |condition: &dyn Fn() -> bool| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !condition() {
-            assert!(
-                Instant::now() < deadline,
-                "worker did not reach expected state"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let expect_probes_stopped = || -> io::Result<()> {
-        for entry in fs::read_dir(&probes)? {
-            let entry = entry?;
-            let proc = Path::new("/proc").join(entry.file_name()).join("cmdline");
-            wait(&|| fs::read(&proc).ok().is_none_or(|data| data.is_empty()));
-            fs::remove_file(entry.path())?;
-        }
-        Ok(())
-    };
-    let backend = start()?;
-    let library = backend.send(Command::Add(vec![media]))?;
-    let parallel = 20;
-    backend
-        .runtime
-        .block_on(backend.check_limit(Some(parallel.to_string())))?;
-    backend.send(queue(&library))?;
-    wait(&|| fs::read_dir(&probes).is_ok_and(|list| list.count() >= parallel));
-    let running = backend.send(Command::List)?;
-    assert_eq!(counts(&running)[1], parallel);
-    assert_eq!(
-        std::process::Command::new(&launcher)
-            .args(["queue:work", "--stop-when-empty"])
-            .status()?
-            .code(),
-        Some(75)
-    );
-    backend
-        .runtime
-        .block_on(backend.check_limit(Some("1".into())))?;
-    assert_eq!(backend.send(Command::List)?, running);
-    drop(backend);
-    expect_probes_stopped()?;
-
-    let backend = start()?;
-    wait(&|| fs::read_dir(&probes).is_ok_and(|list| list.count() > 0));
-    assert_eq!(counts(&backend.send(Command::List)?), [23, 1, 0, 0]);
-    backend
-        .runtime
-        .block_on(backend.check_limit(Some(parallel.to_string())))?;
-    assert_eq!(counts(&backend.send(Command::List)?), [23, 1, 0, 0]);
-    backend.send(Command::Cancel)?;
-    backend.send(Command::Resume)?;
-    wait(&|| fs::read_dir(&probes).is_ok_and(|list| list.count() > parallel));
-    assert_eq!(counts(&backend.send(Command::List)?)[1], parallel);
-    let paused = backend.send(Command::Cancel)?;
-    assert!(paused.paused && !paused.active);
-    expect_probes_stopped()?;
-    drop(backend);
-    assert_eq!(start()?.send(Command::List)?, paused);
-    Ok(())
-}
+mod supervised;
 
 #[cfg(target_os = "linux")]
 #[test]

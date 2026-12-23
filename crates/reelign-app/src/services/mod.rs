@@ -294,39 +294,61 @@ impl LibrarySources {
         }
     }
 
-    pub async fn search(
-        &self,
-        path: &Path,
-        lookup: Option<&Lookup>,
-        languages: &BTreeSet<String>,
-        retry: Option<&[u8]>,
-    ) -> Report {
+    // Acquire only for opted-in remote work. The job checks its claim again
+    // after admission, before consuming this permit to start any requests.
+    pub async fn admit<'a>(&'a self, path: &'a Path, lookup: Option<&'a Lookup>) -> Search<'a> {
         let mut report = Report::default();
-        let sources = match &self.sources {
-            Ok(None) => return report,
-            Err(err) => {
-                report.record(Source::Settings, "", Err(*err));
-                return report;
+        match &self.sources {
+            Ok(Some(sources)) if sources.plex_covers(path) || sources.has_providers() => {
+                if let Some(lookup) = lookup {
+                    return Search::Online {
+                        _permit: self.discovery.lock().await,
+                        sources,
+                        path,
+                        lookup,
+                        revision: self.revision,
+                    };
+                }
+                report.record(Source::Settings, "", Err(Failure::Ambiguous));
             }
-            Ok(Some(sources)) => sources,
-        };
-        if !sources.plex_covers(path) && !sources.has_providers() {
-            return report;
+            Err(err) => report.record(Source::Settings, "", Err(*err)),
+            _ => {}
         }
-        let Some(lookup) = lookup else {
-            report.record(Source::Settings, "", Err(Failure::Ambiguous));
-            return report;
+        Search::Offline(report)
+    }
+}
+
+pub(crate) enum Search<'a> {
+    Offline(Report),
+    Online {
+        _permit: tokio::sync::MutexGuard<'a, ()>,
+        sources: &'a Sources,
+        path: &'a Path,
+        lookup: &'a Lookup,
+        revision: config::Revision,
+    },
+}
+
+impl Search<'_> {
+    pub async fn run(self, languages: &BTreeSet<String>, retry: Option<&[u8]>) -> Report {
+        let (sources, path, lookup, revision, _permit) = match self {
+            Self::Offline(report) => return report,
+            Self::Online {
+                sources,
+                path,
+                lookup,
+                revision,
+                _permit,
+            } => (sources, path, lookup, revision, _permit),
         };
+        let mut report = Report::default();
         if let Some(saved) = retry.and_then(|data| serde_json::from_slice::<Report>(data).ok())
-            && saved.revision == self.revision
+            && saved.revision == revision
         {
             report = saved;
             report.resume_library();
         }
-        report.revision = self.revision;
-        // A worker shares one session. Let each search record any provider cooldown
-        // before the next video checks it, while local probing and decoding overlap.
-        let _guard = self.discovery.lock().await;
+        report.revision = revision;
         sources
             .discover(path, Some(lookup), languages, report)
             .await

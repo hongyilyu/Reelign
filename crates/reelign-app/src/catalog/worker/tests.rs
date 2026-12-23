@@ -1,8 +1,8 @@
 use std::fs;
 
 use super::{
-    CheckEdition, Target, block_claims, block_launch, db, pending_requests, prepare_worker,
-    summarize,
+    CheckEdition, LaunchFailure, Target, block_claims, block_launch, db, pending_requests,
+    prepare_worker, summarize,
 };
 use crate::{Command, EditionState, Error, Outcome, Preview, Verdict, boot, catalog::execute};
 
@@ -40,16 +40,85 @@ async fn stale_workers_cannot_block_newer_claims() -> Result<(), Error> {
         }
         .block("stale".into())
         .await?;
-        block_launch(&lock, &original, "failed launch").await?;
-        block_claims(Some(111), "old worker").await?;
+        block_launch(&lock, &original, LaunchFailure::Worker("failed launch")).await?;
+        assert_eq!(block_claims(111, "old worker").await, 0);
         db::query!("UPDATE editions SET state = 'checking', worker_pid = 222 WHERE id = {first}")
             .update()
             .await?;
-        block_claims(Some(111), "old worker").await?;
+        assert_eq!(block_claims(111, "old worker").await, 0);
         let active = execute(Command::List).await?;
         assert_eq!(active.items[0].editions[0].state, EditionState::Checking);
         assert_eq!(active.items[1].editions[0].state, EditionState::Queued);
         Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_retry_holds_ownership_through_catalog_errors() -> Result<(), Error> {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use tokio::time::{sleep, timeout};
+
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let lock = data.path().join("worker.lock");
+    let exe = data.path().join("launch");
+    let started = data.path().join("started");
+    fs::write(&exe, "#!/bin/sh\ntouch \"${0%/*}/started\"\nexit 1\n")?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        queue_pair(media.path()).await?;
+        let mut batch = std::pin::pin!(super::run_batch(&exe, &lock));
+        tokio::select! {
+            _ = &mut batch => panic!("batch ended before the first launch"),
+            _ = async { while !started.exists() { sleep(Duration::from_millis(10)).await; } } => {}
+            _ = sleep(Duration::from_secs(5)) => panic!("worker did not launch"),
+        }
+
+        // Break only the request refresh, after the initial snapshot. A
+        // competing launcher must still be excluded after the retry delay.
+        db::query!("ALTER TABLE editions RENAME COLUMN unavailable TO hidden_unavailable")
+            .statement()
+            .await?;
+        let delay = Duration::from_millis(1500);
+        assert!(timeout(delay, &mut batch).await.is_err());
+        assert!(crate::try_launch_guard(&lock)?.is_none());
+
+        // Now let the refresh succeed, but remove the retry executable and
+        // reject the failure report until the guard has been checked again.
+        db::query!("ALTER TABLE editions RENAME COLUMN hidden_unavailable TO unavailable")
+            .statement()
+            .await?;
+        fs::remove_file(&exe)?;
+        db::query!(
+            "CREATE TRIGGER reject_report BEFORE UPDATE OF state ON editions
+            WHEN NEW.state = 'blocked' BEGIN SELECT RAISE(ABORT, 'busy'); END"
+        )
+        .statement()
+        .await?;
+        assert!(timeout(delay, &mut batch).await.is_err());
+        assert!(crate::try_launch_guard(&lock)?.is_none());
+        assert_eq!(pending_requests().await?.len(), 2);
+
+        db::query!("DROP TRIGGER reject_report").statement().await?;
+        let result = timeout(Duration::from_secs(5), batch)
+            .await
+            .map_err(std::io::Error::other)??;
+        assert!(matches!(result, super::Next::Backoff));
+        assert!(crate::try_launch_guard(&lock)?.is_some());
+        for item in execute(Command::List).await?.items {
+            let edition = &item.editions[0];
+            assert_eq!(edition.state, EditionState::Blocked);
+            assert!(
+                edition
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Cannot start worker"))
+            );
+        }
+        Ok(())
     })
     .await
 }
@@ -67,15 +136,27 @@ async fn launch_failure_only_recovers_unowned_checks() -> Result<(), Error> {
             .await?;
         let active = fs::File::create(&lock)?;
         active.try_lock().map_err(std::io::Error::from)?;
-        block_launch(&lock, &pending_requests().await?, "second launch").await?;
+        block_launch(
+            &lock,
+            &pending_requests().await?,
+            LaunchFailure::Worker("second launch"),
+        )
+        .await?;
         let current = execute(Command::List).await?;
         assert_eq!(current.items[0].editions[0].state, EditionState::Checking);
         assert_eq!(current.items[1].editions[0].state, EditionState::Queued);
+        block_launch(
+            &lock,
+            &pending_requests().await?,
+            LaunchFailure::Guard(std::io::ErrorKind::PermissionDenied.into()),
+        )
+        .await?;
+        assert_eq!(execute(Command::List).await?, current);
         active.unlock()?;
         block_launch(
             &lock,
             &pending_requests().await?,
-            "interrupted with no owner",
+            LaunchFailure::Worker("interrupted with no owner"),
         )
         .await?;
         assert!(
@@ -98,8 +179,8 @@ async fn rebuilding_the_queue_is_idempotent_and_crashes_are_scoped() -> Result<(
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let first = queue_pair(media.path()).await?;
-        prepare_worker().await?;
-        prepare_worker().await?;
+        prepare_worker(None).await?;
+        prepare_worker(None).await?;
         assert_eq!(
             db::query!("SELECT COUNT(*) FROM jobs")
                 .scalar::<i64>()
@@ -116,12 +197,12 @@ async fn rebuilding_the_queue_is_idempotent_and_crashes_are_scoped() -> Result<(
         db::query!("UPDATE editions SET state = 'checking', worker_pid = 333 WHERE id = {first}")
             .update()
             .await?;
-        block_claims(Some(333), "interrupted").await?;
+        assert_eq!(block_claims(333, "interrupted").await, 1);
         let failed = execute(Command::List).await?;
         assert_eq!(failed.items[0].editions[0].state, EditionState::Blocked);
         assert_eq!(failed.items[1].editions[0].state, EditionState::Queued);
         let current = pending_requests().await?;
-        block_launch(&lock, &current, "could not start").await?;
+        block_launch(&lock, &current, LaunchFailure::Worker("could not start")).await?;
         let failed = execute(Command::List).await?;
         assert_eq!(
             failed.items[0].editions[0].error.as_deref(),
@@ -261,11 +342,17 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
         video,
     };
     let report = super::analyze(
+        &CheckEdition {
+            id: 1,
+            generation: 1,
+        },
         &source,
         &[Target::English],
         &super::LibrarySources::load(root),
+        super::CHECK_TIME,
     )
-    .await?;
+    .await?
+    .ok_or("unexpected deferral")?;
     assert!(report.error.is_none());
     let evidence = report.evidence.ok_or("missing evidence")?;
     let results = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
@@ -296,7 +383,12 @@ async fn lock_access_failure_reports_queued_work_without_taking_claims() -> Resu
         db::query!("UPDATE editions SET state = 'checking', worker_pid = 222 WHERE id = {first}")
             .update()
             .await?;
-        block_launch(&lock, &pending_requests().await?, "failed launch").await?;
+        block_launch(
+            &lock,
+            &pending_requests().await?,
+            LaunchFailure::Worker("failed launch"),
+        )
+        .await?;
         let current = execute(Command::List).await?;
         assert_eq!(current.items[0].editions[0].state, EditionState::Checking);
         assert_eq!(current.items[1].editions[0].state, EditionState::Blocked);
@@ -309,6 +401,50 @@ async fn lock_access_failure_reports_queued_work_without_taking_claims() -> Resu
         Ok::<_, Error>(())
     })
     .await
+}
+
+#[tokio::test]
+async fn launch_guard_failure_blocks_queued_work_and_preserves_claims() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    fs::create_dir(data.path().join("launch.lock"))?;
+    app.scope(async || {
+        let first = queue_pair(media.path()).await?;
+        db::query!("UPDATE editions SET state = 'checking', worker_pid = 222 WHERE id = {first}")
+            .update()
+            .await?;
+        Ok::<_, Error>(())
+    })
+    .await?;
+    let supervisor = super::supervise(
+        app.clone(),
+        data.path().join("unused"),
+        data.path().join("worker.lock"),
+        Default::default(),
+    );
+    let observe = app.scope(async || {
+        loop {
+            let current = execute(Command::List).await?;
+            assert_eq!(current.items[0].editions[0].state, EditionState::Checking);
+            let waiting = &current.items[1].editions[0];
+            if waiting.state == EditionState::Blocked {
+                assert!(
+                    waiting
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("launch lock"))
+                );
+                return Ok::<_, Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::select! {
+        result = observe => result,
+        _ = supervisor => panic!("supervisor exited"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no guard error"),
+    }
 }
 
 #[test]
@@ -452,7 +588,7 @@ async fn check_limit_storage_requires_a_positive_integer_independent_of_worker_t
         db::query!("UPDATE preferences SET check_limit = 100000")
             .update()
             .await?;
-        assert_eq!(crate::catalog::check_limit(None).await?, 100000);
+        assert_eq!(crate::catalog::check_limit().await?, 100000);
         Ok::<_, Error>(())
     })
     .await
@@ -462,7 +598,17 @@ async fn check_limit_storage_requires_a_positive_integer_independent_of_worker_t
 fn worker_arguments_match_laravels_positive_u16_without_starting_jobs() -> Result<(), Error> {
     let exe = std::path::Path::new("reelign");
     for count in [1, 20, 65535] {
-        let command = super::worker_command(exe, count)?;
+        let value = crate::parse_check_limit(&count.to_string())?;
+        assert_eq!(value, super::worker_count(count)?);
+        let command = super::process::worker_command(exe, value);
+        let marker = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "REELIGN_DESKTOP_CHECKS");
+        assert_eq!(
+            marker.and_then(|(_, value)| value),
+            Some(std::ffi::OsStr::new(&count.to_string()))
+        );
         assert_eq!(
             command.as_std().get_args().collect::<Vec<_>>(),
             [
@@ -473,10 +619,238 @@ fn worker_arguments_match_laravels_positive_u16_without_starting_jobs() -> Resul
             ]
         );
     }
-    assert!(super::worker_command(exe, 0).is_err());
-    let Err(error) = super::worker_command(exe, 65536) else {
+    assert!(super::worker_count(0).is_err());
+    let Err(error) = super::worker_count(65536) else {
         panic!("queue count overflow")
     };
     assert!(error.to_string().contains("Laravel"));
     Ok(())
+}
+
+#[tokio::test]
+async fn unsupported_saved_count_blocks_pending_checks_with_settings_guidance() -> Result<(), Error>
+{
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        queue_pair(media.path()).await?;
+        db::query!("UPDATE preferences SET check_limit = 100000")
+            .update()
+            .await?;
+        Ok::<_, Error>(())
+    })
+    .await?;
+    let supervisor = super::supervise(
+        app.clone(),
+        data.path().join("unused"),
+        data.path().join("worker.lock"),
+        Default::default(),
+    );
+    let observe = app.scope(async || {
+        loop {
+            let catalog = execute(Command::List).await?;
+            if !catalog.active {
+                assert!(catalog.items.iter().all(|item| {
+                    let edition = &item.editions[0];
+                    edition.state == EditionState::Blocked
+                        && edition
+                            .error
+                            .as_deref()
+                            .is_some_and(|msg| msg.contains("Settings"))
+                }));
+                assert_eq!(crate::catalog::check_limit().await?, 100000);
+                return Ok::<_, Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    tokio::select! {
+        result = observe => result,
+        _ = supervisor => panic!("supervisor exited"),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no launch error"),
+    }
+}
+
+fn loopback_sources(
+    dir: &std::path::Path,
+    media: &std::path::Path,
+    listener: &tokio::net::TcpListener,
+) -> Result<super::LibrarySources, Error> {
+    use std::os::unix::fs::PermissionsExt;
+    let config = serde_json::json!({"library":true,"plex":{
+        "url":format!("http://{}/", listener.local_addr()?),
+        "mappings":[{"section":7, "kind":"episode","local":media,"server":"/media/TV"}]
+    }});
+    for (name, value) in [
+        ("sources.json", config.to_string()),
+        ("plex.token", "fixture".to_owned()),
+    ] {
+        let file = dir.join(name);
+        fs::write(&file, value)?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(super::LibrarySources::load(dir))
+}
+
+#[tokio::test]
+async fn provider_wait_defers_current_work_and_rechecks_cancellation_before_requests()
+-> Result<(), Error> {
+    use std::time::Duration;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let sources = loopback_sources(data.path(), media.path(), &listener)?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        queue_pair(media.path()).await?;
+        let pid = i64::from(std::process::id());
+        db::query!("UPDATE editions SET state = 'checking', worker_pid = {pid}")
+            .update()
+            .await?;
+        let mut claims = db::query!("SELECT id, generation FROM editions ORDER BY id")
+            .select_as::<CheckEdition>()
+            .await?
+            .into_iter();
+        let first = claims.next().ok_or(Error::Invalid("no first edition"))?;
+        let second = claims.next().ok_or(Error::Invalid("no second edition"))?;
+        let path = media.path().join("Harbor.S01E01.mp4");
+        let other = media.path().join("Harbor.S01E02.mp4");
+        let lookup = super::Lookup::from_title("Harbor", Some((1, 1)));
+        let query = super::Lookup::from_title("Harbor", Some((1, 2)));
+        let short = Duration::from_millis(10);
+        let permit = first
+            .admit(&sources, &path, lookup.as_ref(), short)
+            .await?
+            .ok_or(Error::Invalid("missing permit"))?;
+        let languages = std::collections::BTreeSet::from(["en".to_owned()]);
+        let holder = permit.run(&languages, None);
+        let control = async {
+            let (mut socket, _) = listener.accept().await?;
+            // Simulate the full wait budget while a different edition holds the permit.
+            assert!(
+                second
+                    .admit(&sources, &other, query.as_ref(), short)
+                    .await?
+                    .is_none()
+            );
+            let id = second.id;
+            let generation = second.generation;
+            second.defer().await?;
+            assert_eq!(
+                db::query!("SELECT COUNT(*) FROM jobs")
+                    .scalar::<i64>()
+                    .await?,
+                Some(1)
+            );
+            assert_eq!(
+                db::query!(
+                    "UPDATE editions SET state = 'checking', worker_pid = {pid}
+                WHERE id = {id} AND generation = {generation} AND state = 'queued'"
+                )
+                .update()
+                .await?,
+                1
+            );
+            let retry = CheckEdition { id, generation };
+            let waiting = retry.admit(&sources, &other, query.as_ref(), Duration::from_secs(2));
+            tokio::pin!(waiting);
+            assert!(timeout(short, &mut waiting).await.is_err());
+            execute(Command::Cancel).await?;
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await?;
+            drop(socket);
+            assert!(waiting.await?.is_none());
+            assert!(timeout(short, listener.accept()).await.is_err());
+            assert!(execute(Command::List).await?.paused);
+            Ok::<_, Error>(())
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(holder, control).1
+        })
+        .await
+        .map_err(|_| Error::Invalid("provider fixture stalled"))?
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn waiting_longer_than_the_active_budget_still_allows_comparison()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let sources = loopback_sources(data.path(), media.path(), &listener)?;
+    let app = boot(data.path().into()).await.map_err(Error::from)?;
+    app.scope(async || {
+        let id = queue_pair(media.path()).await?;
+        let video = media.path().join("Harbor.S01E01.mp4");
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-y"])
+                .args(["-f", "lavfi", "-i", "color=s=16x16:r=1:d=2"])
+                .args(["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=2"])
+                .args(["-c:v", "mpeg4", "-c:a", "aac"])
+                .arg(&video)
+                .status()?
+                .success()
+        );
+        let source = super::Source {
+            root: media.path().into(),
+            lookup: super::Lookup::from_title("Harbor", Some((1, 1))),
+            retry: None,
+            previous: false,
+            stamp: super::inputs::current(&video)?.stamp,
+            video,
+        };
+        let pid = i64::from(std::process::id());
+        let generation = db::query!(
+            "UPDATE editions SET state = 'checking', worker_pid = {pid}
+            WHERE id = {id} RETURNING generation"
+        )
+        .update_returning()
+        .await
+        .map_err(Error::from)?
+        .ok_or("missing edition")?
+        .try_get("generation")
+        .map_err(Error::from)?;
+        let claim = CheckEdition { id, generation };
+        let permit = sources.admit(&source.video, source.lookup.as_ref()).await;
+        let budget = Duration::from_secs(1);
+        let check = super::analyze(&claim, &source, &[Target::English], &sources, budget);
+        tokio::pin!(check);
+        // Waiting longer than the entire active budget must not time out the
+        // claim or spend any of the time reserved for the comparison.
+        assert!(
+            timeout(budget + Duration::from_millis(100), &mut check)
+                .await
+                .is_err()
+        );
+        drop(permit);
+        let respond = async {
+            let (mut socket, _) = listener.accept().await?;
+            socket
+                .write_all(
+                    b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+        };
+        let (report, sent) = timeout(Duration::from_secs(3), async {
+            tokio::join!(check, respond)
+        })
+        .await?;
+        sent?;
+        assert!(report?.is_some());
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await
 }
