@@ -439,20 +439,20 @@ impl Library {
                 } else {
                     "Undo the save"
                 };
-                return row.child(self.folder_action(
-                    primary(ANSWER, label),
-                    cx,
-                    move |view, _, cx| {
-                        view.send(
-                            if interrupted {
-                                Command::Recover(id)
-                            } else {
-                                Command::Undo(vec![id])
-                            },
-                            cx,
-                        )
-                    },
-                ));
+                let action = self.folder_action(primary(ANSWER, label), cx, move |view, _, cx| {
+                    view.send(
+                        if interrupted {
+                            Command::Recover(id)
+                        } else {
+                            Command::Undo(vec![id])
+                        },
+                        cx,
+                    )
+                });
+                // A copy the user has edited since cannot be undone, but it can stay.
+                return row
+                    .child(action)
+                    .when(!interrupted, |row| row.child(leave("Leave as is")));
             }
             Problem::Blocked => return row.child(again()).child(leave("Ignore")),
             Problem::Result(_, Verdict::Missing) => {

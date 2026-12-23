@@ -95,7 +95,7 @@ pub struct Question {
     pub edition: i64,
     /// Check that produced the result. A newer check asks again.
     pub generation: i64,
-    /// Affected target, or `None` when the whole check failed.
+    /// Affected target, or `None` for a problem of the whole file.
     pub target: Option<Target>,
 }
 
@@ -210,7 +210,7 @@ pub struct Edition {
     pub generation: i64,
     /// Whether the current results can authorize a save.
     pub current: bool,
-    /// Results the user chose to leave as they are. `None` stands for a failed check.
+    /// Results the user chose to leave as they are. `None` stands for a problem of the whole file.
     pub left: Vec<Option<Target>>,
     /// What the user said about needing subtitles for this file.
     pub needs: Needs,
@@ -248,15 +248,15 @@ impl Edition {
     /// Problems in the order they should be handled, excluding settled ones.
     pub fn problems(&self) -> impl Iterator<Item = Problem> {
         let checked = self.wanted() && self.state == EditionState::Checked;
-        let blocked =
-            self.wanted() && self.state == EditionState::Blocked && !self.left.contains(&None);
+        let blocked = self.wanted() && self.state == EditionState::Blocked;
         // One question about the whole file at a time.
         let whole = self
             .publications
             .iter()
             .find(|p| matches!(p.state, SaveState::Interrupted | SaveState::Unverified))
             .map(|p| Problem::Unconfirmed(p.id))
-            .or(blocked.then_some(Problem::Blocked));
+            .or(blocked.then_some(Problem::Blocked))
+            .filter(|_| !self.left.contains(&None));
         let results = self
             .results
             .iter()

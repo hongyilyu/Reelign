@@ -54,7 +54,7 @@ pub enum Error {
     #[error("Could not start Reelign: {0}")]
     Startup(String),
     /// A requested directory could not be opened.
-    #[error("Cannot access folder: {0}")]
+    #[error("{}", file_problem(.0))]
     Folder(#[from] io::Error),
     /// One or more selected folders could not be scanned.
     #[error("{0}")]
@@ -81,6 +81,14 @@ pub enum Error {
     /// The command channel closed before a reply arrived.
     #[error("The background service stopped")]
     Disconnected,
+}
+
+/// Checks of our own already say what is wrong. The system's errors need to be told apart.
+fn file_problem(error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(_) => format!("Cannot access folder: {error}"),
+        None => error.to_string(),
+    }
 }
 
 impl From<laravel::Error> for Error {

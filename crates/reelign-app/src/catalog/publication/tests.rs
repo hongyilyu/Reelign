@@ -760,6 +760,31 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
 }
 
 #[tokio::test]
+async fn a_saved_copy_the_user_edited_can_be_left_as_it_is() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        let saved = execute(save(approval)).await?;
+        let id = saved.items[0].editions[0].publications[0].id;
+        fs::write(&f.output, "my own words")?;
+        let error = execute(Command::Undo(vec![id])).await.err();
+        assert!(error.is_some_and(|e| !e.to_string().starts_with("Cannot access")));
+        let edition = execute(Command::List).await?.items[0].editions[0].clone();
+        assert_eq!(
+            edition.problems().next(),
+            Some(crate::Problem::Unconfirmed(id))
+        );
+        let left = execute(Command::Leave(vec![edition.question(None)])).await?;
+        assert_eq!(left.items[0].editions[0].problems().count(), 0);
+        assert_eq!(fs::read_to_string(&f.output)?, "my own words");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn an_answer_about_needing_subtitles_outlives_the_check() -> Result<(), Error> {
     use Target::{English, French, Japanese};
     let data = tempfile::tempdir()?;
