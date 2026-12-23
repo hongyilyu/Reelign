@@ -31,19 +31,24 @@ impl Library {
     /// What there is to read scrolls. Controls stay below it, in view at any height.
     /// `alone` means that the panel fills a small window.
     pub(in crate::library) fn side(&self, alone: bool, cx: &Context<Self>) -> Option<AnyElement> {
+        // Room for the picture matters most while the subtitles are being moved.
+        let tight = alone && self.adjusting();
+        let mut error = self.error.as_ref();
         let (content, controls) = match self.panel.as_ref()? {
             Panel::Row(key) => (self.row_panel(key, cx)?, div()),
             Panel::Title(subject) => match self.shelf.decision_for(*subject) {
-                Some(index) => self.decision(&self.shelf.decisions[index], subject.0, cx),
+                Some(index) => {
+                    let decision = &self.shelf.decisions[index];
+                    error = error.filter(|error| **error != self.shelf.sentence(decision));
+                    self.decision(decision, subject.0, tight, cx)
+                }
                 None => {
                     let (item, edition) = self.shelf.find(subject.0)?;
                     self.settled(item, edition, cx)
                 }
             },
         };
-        // Room for the picture matters most while the subtitles are being moved.
-        let hidden = alone && self.adjusting();
-        let undo = (!hidden).then(|| self.taken_back(cx)).flatten();
+        let undo = (!tight).then(|| self.taken_back(cx)).flatten();
         // Its own ground, since the picture can scroll below it.
         let close = quiet("close-panel", "Close")
             .bg(rgb(PAPER))
@@ -71,7 +76,7 @@ impl Library {
                         .flex_shrink_0()
                         .px(px(PANEL_PADDING))
                         .child(controls)
-                        .children(self.error.as_ref().map(|error| alert(error).mt_4()))
+                        .children(error.map(|error| alert(error).mt_4()))
                         .children(undo.map(|undo| undo.mt_5())),
                 )
                 .child(close.absolute().top(px(11.)).right(px(PANEL_PADDING - 11.)))
@@ -250,7 +255,13 @@ impl Library {
         )
     }
 
-    fn decision(&self, decision: &Decision, open: i64, cx: &Context<Self>) -> (Div, Div) {
+    fn decision(
+        &self,
+        decision: &Decision,
+        open: i64,
+        tight: bool,
+        cx: &Context<Self>,
+    ) -> (Div, Div) {
         // The picture belongs to the open file, so the rest of the panel does too.
         let shown = |&&case: &&Case| self.shelf.edition(case).id == open;
         let case = decision.cases.iter().find(shown).copied();
@@ -291,7 +302,7 @@ impl Library {
                             picture(file, &inspection.speech, shift)
                                 .when(!fixes.is_empty(), |lanes| lanes.child(self.handle(cx))),
                         )
-                        .when(!self.adjusting(), |el| el.child(legend(file, shift)))
+                        .when(!tight, |el| el.child(legend(file, shift)))
                         .child(sample(file, shift));
                 }
             }
@@ -300,14 +311,13 @@ impl Library {
             }
             _ => {}
         }
-        let adjusting = self.adjusting();
         let asks = matches!(self.shelf.topic(case), Topic::Ask(_) | Topic::Missing(_));
         let destination = self.destination(case, &fixes);
         let controls = div()
-            .when(adjusting, |el| el.child(self.adjustment(cx)))
+            .when(self.adjusting(), |el| el.child(self.adjustment(cx)))
             .child(self.buttons(decision, case, fixes, cx))
             .children(destination.map(|text| soft(text).mt_3().text_sm()))
-            .when(!adjusting, |el| {
+            .when(!tight, |el| {
                 let mut items: Vec<_> = decision.cases.iter().map(|case| case.item).collect();
                 items.dedup();
                 let items = items.iter().map(|&i| &self.shelf.catalog.items[i]);

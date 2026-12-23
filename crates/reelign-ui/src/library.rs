@@ -288,9 +288,8 @@ impl Library {
                         view.refresh_pending |= publication;
                     }
                 }
-                // Nothing came of the last answer, so there is nothing to take back.
                 if failed && !matches!(request, Request::Queued(_)) {
-                    view.step = None;
+                    view.fail_step();
                 }
                 if let Request::Queued(command) = request {
                     view.send(command, cx);

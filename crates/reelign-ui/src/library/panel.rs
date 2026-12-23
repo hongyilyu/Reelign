@@ -256,6 +256,12 @@ impl Library {
         });
     }
 
+    /// Nothing came of the last answer, so there is nothing to take back.
+    /// A failed undo still returns to its title, where the reason is.
+    pub(super) fn fail_step(&mut self) {
+        self.step.take_if(|step| !matches!(step.sent, Sent::Undo));
+    }
+
     /// Continue once the snapshot shows what the last answer changed.
     pub(super) fn finish_step(&mut self, cx: &mut Context<Self>) {
         let Some(Step {
