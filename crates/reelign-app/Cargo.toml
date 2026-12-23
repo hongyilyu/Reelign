@@ -1,0 +1,18 @@
+[package]
+name = "reelign-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+dirs = "6"
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
+reelign-core.workspace = true
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs"] }
+
+[dev-dependencies]
+tempfile = "3"
