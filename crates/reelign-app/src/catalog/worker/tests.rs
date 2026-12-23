@@ -333,7 +333,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     assert_eq!(inputs.candidates, std::slice::from_ref(&srt));
     let source = super::Source {
         root: video.parent().ok_or("missing parent")?.to_owned(),
-        lookup: None,
+        lookup: super::identity(&video, "Show".into(), Some(1), Some(2), false),
         retry: None,
         previous: false,
         stamp: inputs.stamp,
