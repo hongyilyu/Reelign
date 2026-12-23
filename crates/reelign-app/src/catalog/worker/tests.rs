@@ -247,6 +247,15 @@ async fn a_video_that_needs_no_subtitles_keeps_its_request_without_being_checked
         assert_eq!(skipped.state, EditionState::Queued);
         assert!(skipped.generation > claimed);
         assert_eq!(jobs().await?, (Some(1), 1));
+        // A failure meant for the whole batch passes it by.
+        let lock = data.path().join("worker.lock");
+        let request = |generation| CheckEdition {
+            id: first,
+            generation,
+        };
+        let batch = [request(skipped.generation)];
+        block_launch(&lock, &batch, LaunchFailure::Worker("no start")).await?;
+        request(skipped.generation).block("no claim".into()).await?;
         // Taking the answer back also brings back the check asked for before it.
         assert!(execute(need(false)).await?.active);
         assert_eq!(jobs().await?, (Some(2), 2));

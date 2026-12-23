@@ -239,6 +239,7 @@ async fn block_launch(
             tx,
             "UPDATE editions SET state = 'blocked', error = {reason}
             WHERE id = {id} AND generation = {generation} AND unavailable = 0
+            AND id NOT IN (SELECT id FROM skipped_editions)
             AND (state = 'queued' OR ({owns_queue} AND state = 'checking'))"
         )
         .update()
@@ -442,7 +443,8 @@ impl CheckEdition {
         let Self { id, generation } = *self;
         db::query!(
             "UPDATE editions SET state = 'blocked', error = {reason}
-            WHERE id = {id} AND generation = {generation} AND state IN ('checking', 'queued')"
+            WHERE id = {id} AND generation = {generation} AND state IN ('checking', 'queued')
+            AND id NOT IN (SELECT id FROM skipped_editions)"
         )
         .update()
         .await?;
