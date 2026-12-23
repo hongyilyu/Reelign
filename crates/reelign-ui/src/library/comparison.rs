@@ -212,7 +212,7 @@ impl Library {
                     let error = match selection {
                         Ok(Ok(Some(mut paths))) if !paths.is_empty() => {
                             match role {
-                                FileRole::Video => view.read_video(paths.remove(0), cx),
+                                FileRole::Video => view.read_video(paths.remove(0), false, cx),
                                 FileRole::Candidates => {
                                     view.screen = previous;
                                     match &view.screen {
@@ -264,7 +264,8 @@ impl Library {
         cx.notify();
     }
 
-    pub(super) fn read_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// `search` goes straight to the configured online sources.
+    pub(super) fn read_video(&mut self, path: PathBuf, search: bool, cx: &mut Context<Self>) {
         let response = self.backend.open_video(path);
         let previous = match self.screen {
             Screen::Library => Screen::Library,
@@ -277,6 +278,11 @@ impl Library {
                 let result = response.await;
                 let _ = this.update(cx, |view, cx| {
                     view.screen = match result {
+                        Ok(video) if search => {
+                            view.screen = Screen::setup(Some(video));
+                            view.search_sources(cx);
+                            return;
+                        }
                         Ok(video) if video.found_count() > 0 && !video.multiple_tracks() => {
                             let paths = video.nearby().to_vec();
                             view.compare_files(video, paths, cx);

@@ -5,7 +5,7 @@ mod view;
 
 use gpui::{Context, Pixels, Task, Window};
 use reelign_app::{
-    Command, EditionState, Fix, Inspection, Publication, Question, SaveState, Target,
+    Command, EditionState, Fix, Inspection, Needs, Publication, Question, SaveState, Target,
 };
 
 use super::{
@@ -52,7 +52,7 @@ pub(super) struct Step {
     position: Option<usize>,
 }
 
-enum Sent {
+pub(super) enum Sent {
     /// Files and languages. The snapshot tells which copies came out of it.
     Saves(Vec<(i64, Target)>),
     Answer(Answer),
@@ -63,6 +63,12 @@ pub(super) enum Answer {
     /// Files and the copies saved for them.
     Saved(Vec<(i64, i64)>),
     Left(Vec<Question>),
+    /// What was stored for these files before and after.
+    Needs {
+        text: String,
+        before: Vec<(i64, Needs)>,
+        after: Vec<(i64, Needs)>,
+    },
     Split(String),
 }
 
@@ -218,7 +224,7 @@ impl Library {
         self.send(Command::Leave(questions), cx);
     }
 
-    fn begin(&mut self, sent: Sent) {
+    pub(super) fn begin(&mut self, sent: Sent) {
         let position = match self.panel {
             Some(Panel::Title(subject)) => self.shelf.decision_for(subject),
             _ => None,
@@ -273,6 +279,10 @@ impl Library {
                     edition.generation == q.generation && edition.left.contains(&q.target)
                 })
             }),
+            Answer::Needs { after, .. } => after.iter().any(|(id, needs)| {
+                let found = self.shelf.find(*id);
+                found.is_some_and(|(_, edition)| edition.needs == *needs)
+            }),
             Answer::Split(series) => self.shelf.row(&Key::Series(series.clone())).is_none(),
         }
     }
@@ -304,6 +314,10 @@ impl Library {
             Some(Answer::Left(questions)) => {
                 let first = questions.first().map(|q| (q.edition, q.target));
                 (Command::Reopen(questions.clone()), first)
+            }
+            Some(Answer::Needs { before, .. }) => {
+                let first = before.first().map(|(id, _)| (*id, None));
+                (Command::Need(before.clone()), first)
             }
             Some(Answer::Split(series)) => {
                 let (series, together) = (series.clone(), true);

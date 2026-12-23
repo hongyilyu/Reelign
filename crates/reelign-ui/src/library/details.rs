@@ -159,7 +159,7 @@ impl Library {
                         .cursor_pointer()
                         .on_click(cx.listener(move |view, _, window, cx| {
                             window.focus(&view.focus, cx);
-                            view.read_video(path.clone(), cx);
+                            view.read_video(path.clone(), false, cx);
                             cx.notify();
                         })),
                 )

@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
 };
 use reelign_app::{
-    Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SaveState,
+    Change, Command, Doubt, Edition, Fix, Item, Needs, Preview, Problem, Proposal, Save, SaveState,
     Shared, Verdict,
 };
 
@@ -18,8 +18,8 @@ use crate::{
     library::{
         map::group_name,
         shelf::{
-            Case, Decision, Key, Kind, Mark, brief_change, item_name, mark, number, plural,
-            seconds, status, subject,
+            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, list, mark, number,
+            plural, seconds, status, subject,
         },
         summary::choice,
     },
@@ -79,15 +79,6 @@ impl Library {
     /// Says what the last answer did, with a way back.
     pub(in crate::library) fn taken_back(&self, cx: &Context<Self>) -> Option<Div> {
         let answer = self.last.as_ref().filter(|answer| self.stands(answer))?;
-        let titles = |ids: &mut dyn Iterator<Item = i64>| {
-            let names: BTreeSet<_> = ids
-                .filter_map(|id| Some(item_name(self.shelf.find(id)?.0)))
-                .collect();
-            match names.first() {
-                Some(only) if names.len() == 1 => only.clone(),
-                _ => plural(names.len(), "title"),
-            }
-        };
         let mut exported = None;
         let text = match answer {
             Answer::Saved(saved) => {
@@ -98,7 +89,8 @@ impl Library {
                 let mut exports = copies().filter(|(_, c)| c.state == SaveState::Exported);
                 exported = exports.next().map(|(_, copy)| copy.path.clone());
                 let away = usize::from(exported.is_some()) + exports.count();
-                let mut text = format!("Fixed {}.", titles(&mut copies().map(|(id, _)| id)));
+                let files = copies().map(|(id, _)| id).collect();
+                let mut text = format!("Fixed {}.", self.shelf.names(&files));
                 match away {
                     0 => {}
                     n if n == copies().count() => {
@@ -111,11 +103,10 @@ impl Library {
                 text
             }
             Answer::Left(left) => {
-                format!(
-                    "Left {} as is.",
-                    titles(&mut left.iter().map(|q| q.edition))
-                )
+                let files = left.iter().map(|q| q.edition).collect();
+                format!("Left {} as is.", self.shelf.names(&files))
             }
+            Answer::Needs { text, .. } => text.clone(),
             Answer::Split(name) => format!("{name} is now listed as separate films."),
         };
         Some(
@@ -170,9 +161,10 @@ impl Library {
                 .filter(|d| d.cases.iter().any(|case| group.contains(&case.item)));
             let state = match decision.clone().count() {
                 0 => match self.shelf.tally(group.iter().copied()) {
-                    count if count.total == 0 => "not found".into(),
+                    count if count.total + count.skipped == 0 => "not found".into(),
                     count if count.waiting + count.checking > 0 => "to check".into(),
                     _ if group.len() == 1 => status(&items[group[0]]),
+                    count if count.total == 0 => "no subtitles needed".into(),
                     _ => "settled".into(),
                 },
                 1 => decision
@@ -208,7 +200,7 @@ impl Library {
         let editions: Vec<_> = row
             .items()
             .flat_map(|i| &items[i].editions)
-            .filter(|e| !e.unavailable)
+            .filter(|e| e.wanted())
             .map(|e| e.id)
             .collect();
         let series = row
@@ -463,7 +455,22 @@ impl Library {
             }
             Problem::Blocked => return row.child(again()).child(leave("Ignore")),
             Problem::Result(_, Verdict::Missing) => {
-                return row.child(again()).child(leave("Leave without"));
+                let answer = |button, needed| self.answer(button, &decision.cases, needed, cx);
+                if self.shelf.topic(case) == Topic::Ask {
+                    return row
+                        .child(answer(primary(ANSWER, "Yes"), true))
+                        .child(answer(quiet("no", "No"), false));
+                }
+                let path = edition.path.clone();
+                return row
+                    .child(again())
+                    .when(self.backend.has_sources(), |row| {
+                        let search = quiet("search", "Search online");
+                        row.child(self.action(search, cx, move |view, _, cx| {
+                            view.read_video(path.clone(), true, cx);
+                        }))
+                    })
+                    .child(answer(quiet("no", "Not needed"), false));
             }
             Problem::Result(_, verdict) => verdict,
         };
@@ -477,7 +484,7 @@ impl Library {
                 .cursor_pointer()
                 .on_click(cx.listener(move |view, _, window, cx| {
                     window.focus(&view.focus, cx);
-                    view.read_video(path.clone(), cx);
+                    view.read_video(path.clone(), false, cx);
                     cx.notify();
                 }));
             return row.child(open).child(leave("Leave as is"));
@@ -551,7 +558,7 @@ impl Library {
     /// A title with nothing left to decide.
     fn settled(&self, item: &Item, edition: &Edition, cx: &Context<Self>) -> (Div, Div) {
         let state = mark(item);
-        let text = match state {
+        let mut text = match state {
             Mark::Waiting => "Not checked yet.".into(),
             Mark::Checking => "Being checked now.".into(),
             Mark::Gone => {
@@ -559,6 +566,17 @@ impl Library {
             }
             _ => sentence_case(&status(item)),
         };
+        let answers = item.editions.iter().flat_map(|e| &e.needs.languages);
+        let unneeded: BTreeSet<_> = answers
+            .filter(|(_, needed)| !**needed)
+            .map(|(target, _)| target.label().to_owned())
+            .collect();
+        let declined = state == Mark::Skipped || !unneeded.is_empty();
+        // One of several languages. The others are in sync or settled.
+        if state == Mark::Fine && declined && self.shelf.catalog.targets.len() > 1 {
+            let names: Vec<_> = unneeded.into_iter().collect();
+            text.push_str(&format!(" {} not needed.", list(&names)));
+        }
         let mut content = heading(item_name(item), join(&self.place(item), &text));
         if let Some(evidence) = &self.evidence
             && let Loaded::Ready(inspection) = &evidence.state
@@ -571,12 +589,9 @@ impl Library {
         {
             content = content.child(picture(file, &inspection.speech, 0));
         }
-        let editions: Vec<_> = item
-            .editions
-            .iter()
-            .filter(|e| !e.unavailable)
-            .map(|e| e.id)
-            .collect();
+        let wanted = item.editions.iter().filter(|e| e.wanted());
+        let editions: Vec<_> = wanted.map(|e| e.id).collect();
+        let files: Vec<_> = item.editions.iter().map(|e| e.id).collect();
         let content = content.children(
             item.editions
                 .iter()
@@ -584,20 +599,30 @@ impl Library {
                 .filter(|p| p.state != SaveState::Undone)
                 .map(|p| self.publication_row(p, cx).mt_4()),
         );
-        let controls = div()
+        let buttons = div()
+            .mt_5()
+            .ml(px(-11.))
+            .flex()
             .when(!editions.is_empty() && state != Mark::Checking, |el| {
                 let label = if state == Mark::Waiting {
                     "Check now"
                 } else {
                     "Check again"
                 };
-                el.child(div().mt_5().flex().ml(px(-11.)).child(self.action(
-                    quiet("check-title", label),
-                    cx,
-                    move |view, _, cx| view.recheck(editions.clone(), cx),
-                )))
+                el.child(
+                    self.action(quiet("check-title", label), cx, move |view, _, cx| {
+                        view.recheck(editions.clone(), cx)
+                    }),
+                )
             })
-            .child(self.links(edition, cx));
+            .when(declined, |el| {
+                let button = quiet("needed", "I need subtitles");
+                el.child(self.action(button, cx, move |view, _, cx| {
+                    let answers = files.iter().map(|&id| (id, Needs::default()));
+                    view.need("Subtitles needed for", answers.collect(), cx);
+                }))
+            });
+        let controls = div().child(buttons).child(self.links(edition, cx));
         (content, controls)
     }
 

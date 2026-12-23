@@ -1,4 +1,4 @@
-use std::{ops::Range, path::PathBuf};
+use std::{collections::BTreeMap, ops::Range, path::PathBuf};
 
 use reelign_core::{EditionState, ItemStatus, LibraryRoot, item_status};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,8 @@ pub enum Command {
     Leave(Vec<Question>),
     /// Ask about these results again.
     Reopen(Vec<Question>),
+    /// Replace the user's answers for these files. A file that needs nothing leaves the queue.
+    Need(Vec<(i64, Needs)>),
     /// Show the films of this series separately, or together again.
     GroupFilms {
         /// Series name as shown in the catalog.
@@ -95,6 +97,15 @@ pub struct Question {
     pub generation: i64,
     /// Affected target, or `None` when the whole check failed.
     pub target: Option<Target>,
+}
+
+/// What the user said about needing subtitles. It outlives the check that raised the question.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Needs {
+    /// No subtitles at all, so there is nothing to check or ask.
+    pub nothing: bool,
+    /// Answers about single languages.
+    pub languages: BTreeMap<Target, bool>,
 }
 
 /// A catalog snapshot. Large cue lists are fetched only on inspection.
@@ -156,12 +167,7 @@ impl Item {
 
     /// Count this item once, prioritizing active, blocked and unfinished work in order.
     pub fn status(&self) -> ItemStatus {
-        item_status(
-            self.editions
-                .iter()
-                .filter(|e| !e.unavailable)
-                .map(|e| e.state),
-        )
+        item_status(self.editions.iter().filter(|e| e.wanted()).map(|e| e.state))
     }
 }
 
@@ -196,6 +202,8 @@ pub struct Edition {
     pub current: bool,
     /// Results the user chose to leave as they are. `None` stands for a failed check.
     pub left: Vec<Option<Target>>,
+    /// Whether the user needs subtitles for this file.
+    pub needs: Needs,
 }
 
 /// What an edition needs from the user.
@@ -220,11 +228,16 @@ impl Problem {
 }
 
 impl Edition {
+    /// Takes part in checks: the file is there and the user has not ruled out subtitles.
+    pub fn wanted(&self) -> bool {
+        !self.unavailable && !self.needs.nothing
+    }
+
     /// Problems in the order they should be handled, excluding settled ones.
     pub fn problems(&self) -> impl Iterator<Item = Problem> {
-        let checked = !self.unavailable && self.state == EditionState::Checked;
+        let checked = self.wanted() && self.state == EditionState::Checked;
         let blocked =
-            !self.unavailable && self.state == EditionState::Blocked && !self.left.contains(&None);
+            self.wanted() && self.state == EditionState::Blocked && !self.left.contains(&None);
         // One question about the whole file at a time.
         let whole = self
             .publications
@@ -239,6 +252,7 @@ impl Edition {
                 checked
                     && r.verdict != Verdict::InSync
                     && !self.left.contains(&Some(r.target))
+                    && self.needs.languages.get(&r.target) != Some(&false)
                     && !self.publications.iter().any(|p| {
                         p.target == r.target
                             && !matches!(p.state, SaveState::Blocked | SaveState::Undone)

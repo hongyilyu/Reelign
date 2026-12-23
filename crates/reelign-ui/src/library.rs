@@ -4,6 +4,7 @@ mod find;
 mod head;
 mod inspector;
 mod map;
+mod needs;
 mod panel;
 mod settings;
 mod shelf;
@@ -71,6 +72,8 @@ pub struct Library {
     evidence: Option<Evidence>,
     /// Files the panel is about.
     chosen: Vec<i64>,
+    /// Files ticked as needing no subtitles, while the map is a list to tick.
+    ticked: Option<HashSet<i64>>,
     /// Problem listed in full in the summary.
     open: Option<Topic>,
     unfolded: HashSet<Kind>,
@@ -114,6 +117,7 @@ impl Library {
             panel: None,
             evidence: None,
             chosen: vec![],
+            ticked: None,
             open: None,
             unfolded: HashSet::new(),
             entries: vec![],
@@ -152,7 +156,7 @@ impl Library {
                             view.screen = Screen::Library;
                             view.send(Command::Add(vec![path]), cx);
                         } else {
-                            view.read_video(path, cx);
+                            view.read_video(path, false, cx);
                         }
                     });
                 }),
@@ -241,9 +245,10 @@ impl Library {
             Command::Recover(_) => Request::Writing("Checking what was saved…"),
             Command::Cancel => Request::Writing("Pausing…"),
             Command::Resume => Request::Writing("Resuming…"),
-            Command::Leave(_) | Command::Reopen(_) | Command::GroupFilms { .. } => {
-                Request::Writing("Updating…")
-            }
+            Command::Leave(_)
+            | Command::Reopen(_)
+            | Command::Need(_)
+            | Command::GroupFilms { .. } => Request::Writing("Updating…"),
         };
         self.poll = None;
         if matches!(self.request, Request::Reading) {
@@ -468,12 +473,20 @@ impl Library {
                     .mx_auto()
                     .flex()
                     .flex_col()
-                    .child(self.head(narrow, side.is_some(), cx))
-                    .child(if self.view == View::Map || !self.find.query().is_empty() {
-                        self.map(narrow, narrow || (side.is_some() && width < px(1100.)), cx)
-                    } else {
-                        self.summary(narrow, cx)
-                    }),
+                    .child(match &self.ticked {
+                        Some(ticked) => self.pick_head(ticked, narrow, cx),
+                        None => self.head(narrow, side.is_some(), cx),
+                    })
+                    .child(
+                        if self.view == View::Map
+                            || self.ticked.is_some()
+                            || !self.find.query().is_empty()
+                        {
+                            self.map(narrow, narrow || (side.is_some() && width < px(1100.)), cx)
+                        } else {
+                            self.summary(narrow, cx)
+                        },
+                    ),
             );
         div()
             .flex_1()
@@ -515,6 +528,9 @@ impl Library {
             } else if self.panel.is_some() {
                 self.show(None, window, cx);
             } else {
+                if self.find.query().is_empty() {
+                    self.ticked = None;
+                }
                 self.find.clear();
                 window.focus(&self.focus, cx);
                 cx.notify();
@@ -522,7 +538,7 @@ impl Library {
             return;
         }
         // Up and down step through the decisions, left and right through every title.
-        if matches!(self.page, Page::Overview) {
+        if matches!(self.page, Page::Overview) && self.ticked.is_none() {
             let open = match &self.panel {
                 Some(Panel::Title(subject)) => Some(*subject),
                 _ => None,

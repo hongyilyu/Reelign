@@ -27,8 +27,8 @@ use tokio::{
 
 pub use catalog::{
     Approval, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line,
-    Outcome, Preview, Problem, Proposal, Publication, Question, Save, SaveState, Series, Shared,
-    Target, Verdict,
+    Needs, Outcome, Preview, Problem, Proposal, Publication, Question, Save, SaveState, Series,
+    Shared, Target, Verdict,
 };
 pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
 pub use reelign_core::{Alignment, Cue, EditionState, Fit, ItemStatus, LibraryRoot, ReviewReason};

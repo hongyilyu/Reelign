@@ -3,13 +3,14 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Role, SharedString, Stateful, Window, div, list,
+    AnyElement, Context, Div, FontWeight, Role, SharedString, Stateful, Toggled, Window, div, list,
     prelude::*, px, rgb,
 };
 use reelign_app::Item;
 
 use super::{
     Library, Panel,
+    needs::tick_box,
     shelf::{Key, Kind, Mark, Row, item_name, mark, number, plural, season_name, status, subject},
 };
 use crate::theme::{INK, LINE, OUTLINE, SOFT, TODO, Tip, link, soft};
@@ -63,6 +64,11 @@ impl Library {
 
     /// Rows that need the user always show. The rest folds once there are many.
     fn section(&self, kind: Kind, rows: &[&Row], entries: &mut Vec<Entry>) {
+        // Every title needs its name while they are being ticked.
+        if self.ticked.is_some() {
+            entries.extend(rows.iter().map(|row| Entry::Row(row.key.clone())));
+            return;
+        }
         let active = |row: &&&Row| {
             row.items().any(|i| {
                 let mark = mark(&self.shelf.catalog.items[i]);
@@ -202,7 +208,7 @@ impl Library {
             Entry::Films(films) => {
                 let count = self.shelf.tally(films.iter().copied());
                 let label = match count.waiting {
-                    0 => format!("{} settled", number(count.fine)),
+                    0 => format!("{} settled", number(count.fine + count.skipped)),
                     n => format!("{} to check", number(n)),
                 };
                 let folds = films.len() > FOLD_FILMS;
@@ -257,13 +263,15 @@ impl Library {
     }
 
     fn columns(&self, stacked: bool, name: impl IntoElement, marks: Div) -> Div {
+        // Names matter most while they are being ticked.
+        let width = if self.ticked.is_some() { 280. } else { 176. };
         div()
             .flex()
             .when(stacked, |el| el.flex_col().gap(px(3.)))
             .when(!stacked, |el| el.gap(px(14.)))
             .child(
                 div()
-                    .when(!stacked, |el| el.w(px(176.)).flex_shrink_0())
+                    .when(!stacked, |el| el.w(px(width)).flex_shrink_0())
                     .min_w_0()
                     .child(name),
             )
@@ -282,12 +290,12 @@ impl Library {
                 .map_or_else(String::new, |i| status(&items[i])),
             Kind::Show => format!(
                 "{}, {} need you",
-                plural(count.total, "episode"),
+                plural(count.total + count.skipped, "episode"),
                 count.needs_user()
             ),
             Kind::Series => format!(
                 "{}, {} need you",
-                plural(count.total, "film"),
+                plural(count.total + count.skipped, "film"),
                 count.needs_user()
             ),
         };
@@ -295,12 +303,21 @@ impl Library {
             Key::Film(_) => Panel::Title(subject(&items[row.groups[0].1[0]])),
             key => Panel::Row(key.clone()),
         };
+        let editions = row.items().flat_map(|i| &items[i].editions);
+        let files: Vec<_> = editions.map(|e| e.id).collect();
+        let tick = self.ticks(&files);
         let mut name = div()
             .id(("row", index))
             .role(Role::Button)
             .aria_label(format!("{}, {summary}", row.name))
-            .truncate()
-            .text_ellipsis_middle()
+            .when_some(tick, |el, tick| {
+                el.role(Role::CheckBox)
+                    .aria_toggled(tick)
+                    .child(tick_box(tick))
+            })
+            .flex()
+            .items_center()
+            .gap(px(8.))
             .ml(px(-1.))
             .rounded(px(4.))
             .border_1()
@@ -314,7 +331,13 @@ impl Library {
             .hover(|el| el.text_color(rgb(INK)))
             .focus_visible(|el| el.border_color(rgb(TODO)).text_color(rgb(INK)))
             .cursor_pointer()
-            .child(row.name.clone())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_ellipsis_middle()
+                    .child(row.name.clone()),
+            )
             .on_action(cx.listener(move |view, _: &crate::Tab, window, cx| {
                 view.focus_entry(index, true, window, cx);
             }))
@@ -322,6 +345,9 @@ impl Library {
                 view.focus_entry(index, false, window, cx);
             }))
             .on_click(cx.listener(move |view, _, window, cx| {
+                if view.ticked.is_some() {
+                    return view.tick(&files, cx);
+                }
                 let panel = (view.panel.as_ref() != Some(&opens)).then(|| opens.clone());
                 view.show(panel, window, cx);
             }));
@@ -372,8 +398,11 @@ impl Library {
             .w(px(if film { 32. } else { 14. }))
             .flex_shrink_0()
             .rounded(px(3.));
+        let files: Vec<_> = item.editions.iter().map(|e| e.id).collect();
+        let tick = self.ticks(&files);
         let square = match kind {
-            Mark::Fine => square.bg(rgb(LINE)),
+            _ if tick == Some(Toggled::True) => square.bg(rgb(INK)),
+            Mark::Fine | Mark::Skipped => square.bg(rgb(LINE)),
             Mark::Decide => square.bg(rgb(TODO)),
             Mark::Stuck => square.border_2().border_color(rgb(TODO)),
             Mark::Checking => square.border_2().border_color(rgb(INK)),
@@ -384,6 +413,7 @@ impl Library {
             .id(("mark", opens.0 as usize))
             .role(Role::Button)
             .aria_label(tip.clone())
+            .when_some(tick, |el, tick| el.role(Role::CheckBox).aria_toggled(tick))
             .flex()
             .items_center()
             .gap(px(6.))
@@ -418,6 +448,9 @@ impl Library {
             })
             .tooltip_show_delay(std::time::Duration::from_millis(80))
             .on_click(cx.listener(move |view, _, window, cx| {
+                if view.ticked.is_some() {
+                    return view.tick(&files, cx);
+                }
                 view.show(Some(Panel::Title(opens)), window, cx);
             }))
     }

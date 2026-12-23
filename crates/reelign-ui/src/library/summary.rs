@@ -6,7 +6,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, Role, Stateful, div, prelude::*
 
 use super::{
     Library, Panel,
-    shelf::{Decision, Kind, Topic, list, number, plural},
+    shelf::{Decision, Kind, Topic, list, number, plural, skipping},
 };
 use crate::theme::{HOVER, INK, LINE, SOFT, TODO, quiet, soft};
 
@@ -59,6 +59,7 @@ impl Library {
             Topic::Speed,
             Topic::Copy,
             Topic::Look,
+            Topic::Ask,
             Topic::Missing,
             Topic::Blocked,
         ] {
@@ -66,7 +67,7 @@ impl Library {
                 .shelf
                 .decisions
                 .iter()
-                .filter(|d| Topic::of(d.cases[0].problem) == topic)
+                .filter(|d| self.shelf.topic(d.cases[0]) == topic)
                 .collect();
             if !decisions.is_empty() {
                 lines = lines.child(self.topic(topic, &decisions, cx));
@@ -79,6 +80,9 @@ impl Library {
                     number(count.fine),
                     if count.fine == 1 { "is" } else { "are" }
                 ))))
+            })
+            .when(count.skipped > 0, |el| {
+                el.child(div().py(px(13.)).child(soft(skipping(count.skipped))))
             })
             .into_any_element()
     }
@@ -146,7 +150,7 @@ impl Library {
         titles: usize,
         decisions: &[&Decision],
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let all = titles > 1;
         let label = match topic {
             Topic::Unconfirmed | Topic::Look => "Look",
@@ -154,14 +158,17 @@ impl Library {
             Topic::Shift | Topic::Speed => "Fix",
             Topic::Copy if all => "Copy all",
             Topic::Copy => "Copy",
+            Topic::Ask => "Yes",
             Topic::Missing | Topic::Blocked => "Check again",
         };
-        let button = quiet(("topic-action", topic as usize), label)
-            .mr(px(-12.))
-            .text_color(rgb(INK))
-            .font_weight(FontWeight::SEMIBOLD);
+        let strong = |button: Stateful<Div>| {
+            let button = button.text_color(rgb(INK));
+            button.font_weight(FontWeight::SEMIBOLD)
+        };
+        let button = strong(quiet(("topic-action", topic as usize), label));
+        let row = div().flex().flex_shrink_0().mr(px(-12.));
         let cases = decisions.iter().flat_map(|d| d.cases.iter().copied());
-        match topic {
+        let button = match topic {
             Topic::Unconfirmed | Topic::Look => {
                 let first = self.shelf.subject(decisions[0].cases[0]);
                 button
@@ -180,13 +187,21 @@ impl Library {
                     view.publish(fixes.clone(), cx)
                 })
             }
+            Topic::Ask => {
+                let cases: Vec<_> = cases.collect();
+                let no = strong(quiet("topic-no", "No"));
+                return row
+                    .child(self.answer(button, &cases, true, cx))
+                    .child(self.answer(no, &cases, false, cx));
+            }
             Topic::Missing | Topic::Blocked => {
                 let editions: Vec<_> = cases.map(|case| self.shelf.edition(case).id).collect();
                 self.action(button, cx, move |view, _, cx| {
                     view.recheck(editions.clone(), cx)
                 })
             }
-        }
+        };
+        row.child(button)
     }
 
     fn decision_row(&self, decision: &Decision, chosen: bool, cx: &Context<Self>) -> Stateful<Div> {

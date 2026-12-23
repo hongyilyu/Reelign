@@ -1,10 +1,10 @@
 //! What the library looks like to the user: rows of titles and the decisions they need.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reelign_app::{
-    Catalog, Change, Doubt, Edition, EditionState, Fix, Item, ItemStatus, Problem, Save, SaveState,
-    Target, Verdict,
+    Catalog, Change, Doubt, Edition, EditionState, Fix, Item, ItemStatus, Needs, Problem, Save,
+    SaveState, Target, Verdict,
 };
 
 /// A film series keeps its films apart. A show treats a season as one release.
@@ -56,6 +56,8 @@ pub(super) enum Mark {
     /// Nothing to work with: no subtitles, or the check failed.
     Stuck,
     Fine,
+    /// The user needs no subtitles for it.
+    Skipped,
     /// The last scan could not find the file.
     Gone,
 }
@@ -89,6 +91,7 @@ pub(super) fn mark(item: &Item) -> Mark {
     match problems.next() {
         Some(Problem::Blocked | Problem::Result(_, Verdict::Missing)) => Mark::Stuck,
         Some(_) => Mark::Decide,
+        None if !item.editions.iter().any(Edition::wanted) => Mark::Skipped,
         None if item.status() == ItemStatus::Waiting => Mark::Waiting,
         None => Mark::Fine,
     }
@@ -96,7 +99,10 @@ pub(super) fn mark(item: &Item) -> Mark {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Count {
+    /// Titles that take part in checks.
     pub total: usize,
+    /// Titles that need no subtitles.
+    pub skipped: usize,
     pub waiting: usize,
     pub checking: usize,
     pub decide: usize,
@@ -112,6 +118,10 @@ impl Count {
             Mark::Decide => &mut self.decide,
             Mark::Stuck => &mut self.stuck,
             Mark::Fine => &mut self.fine,
+            Mark::Skipped => {
+                self.skipped += 1;
+                return;
+            }
             Mark::Gone => return,
         };
         *slot += 1;
@@ -153,25 +163,13 @@ pub(super) enum Topic {
     Speed,
     Copy,
     Look,
+    /// No subtitles, and the user has not said whether they need any.
+    Ask,
     Missing,
     Blocked,
 }
 
 impl Topic {
-    pub fn of(problem: Problem) -> Self {
-        match problem {
-            Problem::Unconfirmed(_) => Self::Unconfirmed,
-            Problem::Blocked => Self::Blocked,
-            Problem::Result(_, Verdict::Missing) => Self::Missing,
-            Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Self::Look,
-            Problem::Result(_, Verdict::Fix(change)) => match change {
-                Change::Shift(_) => Self::Shift,
-                Change::Speed { .. } => Self::Speed,
-                Change::Copy => Self::Copy,
-            },
-        }
-    }
-
     pub fn headline(self, n: usize) -> String {
         let one = n == 1;
         let n = number(n);
@@ -188,7 +186,12 @@ impl Topic {
                 if one { "fits" } else { "fit" }
             ),
             Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
-            Self::Missing => format!("{n} {} no subtitles", if one { "has" } else { "have" }),
+            Self::Ask => format!(
+                "{n} {} no subtitles. Do you need {}?",
+                if one { "has" } else { "have" },
+                if one { "any" } else { "them" }
+            ),
+            Self::Missing => format!("{n} still need{} subtitles", if one { "s" } else { "" }),
             Self::Blocked => format!("{n} couldn’t be checked"),
         }
     }
@@ -261,7 +264,9 @@ impl Shelf {
     fn alike(&self, a: Case, b: Case) -> bool {
         match (a.problem, b.problem) {
             (Problem::Blocked, Problem::Blocked) => self.edition(a).error == self.edition(b).error,
-            (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => x == y,
+            (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => {
+                x == y && self.topic(a) == self.topic(b)
+            }
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
                 let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
                 x == y
@@ -280,6 +285,42 @@ impl Shelf {
             }
             _ => false,
         }
+    }
+
+    pub fn topic(&self, case: Case) -> Topic {
+        match case.problem {
+            Problem::Unconfirmed(_) => Topic::Unconfirmed,
+            Problem::Blocked => Topic::Blocked,
+            Problem::Result(target, Verdict::Missing) => {
+                match self.edition(case).needs.languages.get(&target) {
+                    None => Topic::Ask,
+                    Some(_) => Topic::Missing,
+                }
+            }
+            Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Topic::Look,
+            Problem::Result(_, Verdict::Fix(change)) => match change {
+                Change::Shift(_) => Topic::Shift,
+                Change::Speed { .. } => Topic::Speed,
+                Change::Copy => Topic::Copy,
+            },
+        }
+    }
+
+    /// What to remember once the user has said whether they need the missing subtitles.
+    pub fn answered(&self, cases: &[Case], needed: bool) -> Vec<(i64, Needs)> {
+        let mut answers = BTreeMap::<i64, Needs>::new();
+        for &case in cases {
+            let edition = self.edition(case);
+            let needs = answers
+                .entry(edition.id)
+                .or_insert_with(|| edition.needs.clone());
+            needs
+                .languages
+                .extend(case.problem.target().map(|t| (t, needed)));
+            let unneeded = |target| needs.languages.get(target) == Some(&false);
+            needs.nothing = self.catalog.targets.iter().all(unneeded);
+        }
+        answers.into_iter().collect()
     }
 
     pub fn item(&self, case: Case) -> &Item {
@@ -391,8 +432,21 @@ impl Shelf {
                         .into()
                 }
                 Verdict::Missing => {
-                    "No subtitle file matches this video. Put one next to it, then check again."
-                        .into()
+                    match (self.topic(case) == Topic::Ask, self.titles(decision) > 1) {
+                        (true, false) => {
+                            "No subtitle file matches this video. Do you need subtitles for it?"
+                        }
+                        (true, true) => {
+                            "No subtitle files match these videos. Do you need subtitles for them?"
+                        }
+                        (false, false) => {
+                            "No subtitle file matches this video yet. Put one next to it, then check again."
+                        }
+                        (false, true) => {
+                            "No subtitle files match these videos yet. Put one next to each, then check again."
+                        }
+                    }
+                    .into()
                 }
                 Verdict::Review(doubt) => match doubt {
                     Doubt::Choice => "More than one subtitle file fits. Pick the one you want.",
@@ -453,7 +507,8 @@ impl Shelf {
 
     /// "10 episodes of Harbor, an episode of Meridian Line and 2 Lantern Street films"
     pub fn describe(&self, items: &[usize]) -> String {
-        let mut groups: Vec<(&str, bool, usize)> = vec![];
+        // The shared name, the first title's own name, whether it is a show, and how many titles.
+        let mut groups: Vec<(&str, &str, bool, usize)> = vec![];
         for &i in items {
             let item = &self.catalog.items[i];
             let (name, show) = match (&item.episode, &item.series) {
@@ -461,19 +516,19 @@ impl Shelf {
                 (None, Some(series)) => (series.name.as_str(), false),
                 (None, None) => (item.name(), false),
             };
-            match groups.iter_mut().find(|g| (g.0, g.1) == (name, show)) {
-                Some(group) => group.2 += 1,
-                None => groups.push((name, show, 1)),
+            match groups.iter_mut().find(|g| (g.0, g.2) == (name, show)) {
+                Some(group) => group.3 += 1,
+                None => groups.push((name, item.name(), show, 1)),
             }
         }
         let more = groups.len().saturating_sub(4);
         let shown = if more > 0 { 3 } else { groups.len() };
         let mut names: Vec<_> = groups[..shown]
             .iter()
-            .map(|&(name, show, n)| match (show, n) {
+            .map(|&(name, own, show, n)| match (show, n) {
                 (true, 1) => format!("an episode of {name}"),
                 (true, n) => format!("{} of {name}", plural(n, "episode")),
-                (false, 1) => name.to_owned(),
+                (false, 1) => own.to_owned(),
                 (false, n) => format!("{} {name} films", number(n)),
             })
             .collect();
@@ -490,7 +545,7 @@ impl Shelf {
     /// Titles with an available file in one of these states. A title can have copies in several.
     pub fn titles_in(&self, states: &[EditionState]) -> usize {
         let any = |item: &&Item| {
-            let mut files = item.editions.iter().filter(|e| !e.unavailable);
+            let mut files = item.editions.iter().filter(|e| e.wanted());
             files.any(|e| states.contains(&e.state))
         };
         self.catalog.items.iter().filter(any).count()
@@ -498,21 +553,28 @@ impl Shelf {
 
     /// Files whose check has not been requested.
     pub fn unchecked(&self) -> Vec<i64> {
-        self.catalog
-            .items
-            .iter()
-            .flat_map(|item| &item.editions)
-            .filter(|e| !e.unavailable && e.state == EditionState::Idle)
+        self.editions()
+            .filter(|e| e.wanted() && e.state == EditionState::Idle)
             .map(|e| e.id)
             .collect()
     }
 
     pub fn has_results(&self) -> bool {
-        self.catalog
-            .items
-            .iter()
-            .flat_map(|item| &item.editions)
-            .any(|e| !e.results.is_empty())
+        self.editions().any(|e| !e.results.is_empty())
+    }
+
+    pub fn editions(&self) -> impl Iterator<Item = &Edition> {
+        self.catalog.items.iter().flat_map(|item| &item.editions)
+    }
+
+    /// The title these files belong to, or how many titles.
+    pub fn names(&self, files: &HashSet<i64>) -> String {
+        let holds = |item: &&Item| item.editions.iter().any(|e| files.contains(&e.id));
+        let mut items = self.catalog.items.iter().filter(holds);
+        match (items.next(), items.count()) {
+            (Some(only), 0) => item_name(only),
+            (first, more) => plural(usize::from(first.is_some()) + more, "title"),
+        }
     }
 }
 
@@ -661,6 +723,7 @@ pub(super) fn status(item: &Item) -> String {
         Mark::Waiting => "to check".into(),
         Mark::Checking => "checking".into(),
         Mark::Gone => "not found".into(),
+        Mark::Skipped => "no subtitles needed".into(),
         Mark::Fine => settled(item).into(),
         Mark::Decide | Mark::Stuck => item
             .editions
@@ -717,6 +780,11 @@ pub(super) fn number(n: usize) -> String {
         text.push(digit);
     }
     text
+}
+
+pub(super) fn skipping(n: usize) -> String {
+    let verb = if n == 1 { "doesn’t" } else { "don’t" };
+    format!("{} {verb} need subtitles", number(n))
 }
 
 pub(super) fn plural(n: usize, one: &str) -> String {

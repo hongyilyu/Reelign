@@ -4,6 +4,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query("ALTER TABLE editions ADD COLUMN speech BLOB")
         .statement()
         .await?;
+    // Answers about needing subtitles outlive every check. Null until the user gives one.
+    tx.query("ALTER TABLE editions ADD COLUMN needs TEXT")
+        .statement()
+        .await?;
     // A null target stands for a check that failed as a whole. An outdated
     // generation leaves the row without effect.
     tx.query(

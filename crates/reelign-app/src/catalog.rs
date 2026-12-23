@@ -20,7 +20,7 @@ use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
 pub use model::{
-    Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line, Outcome,
+    Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line, Needs, Outcome,
     Preview, Problem, Question, Verdict,
 };
 pub(crate) use publication::marked;
@@ -200,6 +200,24 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                     AND generation = {generation} AND target IS {target}"
                 )
                 .delete()
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        Command::Need(answers) => {
+            let mut tx = db::begin().await?;
+            for (id, needs) in answers {
+                let nothing = needs.nothing;
+                let json = serde_json::to_string(&needs)?;
+                db::query!(
+                    tx,
+                    "UPDATE editions SET needs = {json},
+                    generation = generation + ({nothing} AND state IN ('queued','checking')),
+                    state = CASE WHEN {nothing} AND state IN ('queued','checking','paused')
+                        THEN 'idle' ELSE state END
+                    WHERE id = {id}"
+                )
+                .update()
                 .await?;
             }
             tx.commit().await?;
@@ -488,7 +506,7 @@ async fn snapshot() -> Snapshot {
         .ok_or(Error::Invalid("No subtitle preferences found."))?;
     catalog.targets = serde_json::from_str(&targets)?;
     let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, previews IS NOT NULL AS has_preview,
-        generation, id IN (SELECT id FROM current_checks) AS current_check
+        needs, generation, id IN (SELECT id FROM current_checks) AS current_check
         FROM editions ORDER BY path").select().await?;
     let mut publications = publication::history(&mut tx).await?;
     let mut left = HashMap::<i64, Vec<Option<Target>>>::new();
@@ -580,6 +598,11 @@ async fn snapshot() -> Snapshot {
             generation: row.try_get("generation")?,
             current: row.try_get("current_check")?,
             left: left.remove(&id).unwrap_or_default(),
+            needs: row
+                .try_get::<Option<String>>("needs")?
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?
+                .unwrap_or_default(),
         });
     }
     catalog.items = items.into_values().collect();

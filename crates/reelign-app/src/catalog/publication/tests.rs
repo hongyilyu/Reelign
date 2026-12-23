@@ -759,6 +759,56 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
     .await
 }
 
+#[tokio::test]
+async fn an_answer_about_needing_subtitles_outlives_the_check() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let id = f.edition;
+        let need = |nothing, english: Option<bool>| {
+            let languages = english.map(|needed| (Target::English, needed));
+            let languages = languages.into_iter().collect();
+            Command::Need(vec![(id, crate::Needs { nothing, languages })])
+        };
+        let run = async |command| {
+            let edition = execute(command).await?.items[0].editions[0].clone();
+            Ok::<_, Error>((edition.problems().count(), edition.state))
+        };
+        let missing = r#"[{"target":"English","verdict":"Missing","files":[],"name_taken":false,"detail":""}]"#;
+        let missing = async || {
+            f.approve(Proposal::Offset).await?;
+            db::query!("UPDATE editions SET results = {missing} WHERE id = {id}")
+                .update()
+                .await
+        };
+        missing().await?;
+        assert_eq!(run(Command::List).await?, (1, EditionState::Checked));
+        for answer in [need(true, None), need(false, Some(false))] {
+            assert_eq!(run(answer).await?.0, 0);
+            missing().await?;
+            assert_eq!(run(Command::List).await?.0, 0);
+        }
+        // The video still lacks subtitles after a yes. The answer is there to read.
+        assert_eq!(run(need(false, Some(true))).await?.0, 1);
+
+        // A queued video that needs nothing leaves the queue and can come back.
+        let check = Command::Check {
+            editions: vec![id],
+            recheck: true,
+        };
+        assert_eq!(run(check).await?.1, EditionState::Queued);
+        let before = execute(Command::List).await?.items[0].editions[0].generation;
+        assert_eq!(run(need(true, None)).await?.1, EditionState::Idle);
+        let catalog = execute(need(false, None)).await?;
+        assert!(!catalog.active);
+        assert_eq!(catalog.items[0].editions[0].needs, crate::Needs::default());
+        assert!(catalog.items[0].editions[0].generation > before);
+        Ok(())
+    })
+    .await
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mount_ids_fence_new_writes_but_do_not_prevent_owned_file_recovery() -> Result<(), Error> {

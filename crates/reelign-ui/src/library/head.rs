@@ -8,7 +8,7 @@ use reelign_app::{Command, EditionState, Target};
 use super::{
     Library, Pace, View,
     panel::alert,
-    shelf::{Kind, list, number, plural},
+    shelf::{Kind, list, number, plural, skipping},
 };
 use crate::theme::{HOVER, INK, LINE, OUTLINE, PAPER, SOFT, TODO, link, primary, quiet, title};
 
@@ -104,7 +104,7 @@ impl Library {
                 },
                 format!("{kinds}Check them for {} subtitles?", list(&languages)),
             )
-        } else if count.total == 0 {
+        } else if count.total + count.skipped == 0 {
             action = Some(self.folder_action(
                 primary(NEXT, "Choose folders"),
                 cx,
@@ -117,7 +117,10 @@ impl Library {
         } else {
             (
                 "Nothing needs you".into(),
-                format!("{} checked.", plural(count.total, "title")),
+                match count.skipped {
+                    0 => format!("{} checked.", plural(count.total, "title")),
+                    n => format!("{} checked. {}.", plural(count.total, "title"), skipping(n)),
+                },
             )
         };
         let running = catalog.active;
@@ -195,7 +198,15 @@ impl Library {
                             .justify_between()
                             .gap_x_6()
                             .gap_y_2()
-                            .child(self.view_switch(cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_x_4()
+                                    .child(self.view_switch(cx))
+                                    .child(self.pick_link(cx)),
+                            )
                             .when(self.view == View::Map, |el| el.child(self.legend())),
                     )
                 },
@@ -207,7 +218,7 @@ impl Library {
             self.shelf
                 .rows
                 .iter()
-                .filter(|row| row.kind() == kind)
+                .filter(|row| row.kind() == kind && self.shelf.tally(row.items()).total > 0)
                 .count()
         };
         let name = |n: usize, one: &str, many: &str| {
