@@ -109,17 +109,22 @@ pub struct Needs {
 }
 
 impl Needs {
-    /// The answers once the user says that they do need subtitles, or none at all.
-    pub fn changed(&self, needed: bool) -> Self {
+    /// The answers once the user says that they need subtitles in these languages.
+    pub fn with(&self, languages: &[Target]) -> Self {
         let mut needs = self.clone();
-        needs.nothing = !needed;
-        if needed {
-            needs
-                .languages
-                .values_mut()
-                .for_each(|answer| *answer = true);
-        }
+        needs.nothing = false;
         needs
+            .languages
+            .extend(languages.iter().map(|&target| (target, true)));
+        needs
+    }
+
+    /// The answers once the user says that they need no subtitles at all.
+    pub fn without_any(&self) -> Self {
+        Self {
+            nothing: true,
+            languages: self.languages.clone(),
+        }
     }
 }
 

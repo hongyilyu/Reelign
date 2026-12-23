@@ -379,6 +379,7 @@ fn only_a_changed_tick_replaces_an_answer() {
             film(2, "Salt Flats (1998)", Verdict::Missing),
             film(3, "Dog (2018)", Verdict::InSync),
         ],
+        targets: vec![Target::English],
         ..Catalog::default()
     };
     let english = |needed| Needs {
@@ -390,7 +391,7 @@ fn only_a_changed_tick_replaces_an_answer() {
     catalog.items[1].editions[0].skipped = true;
     let shelf = Shelf::new(catalog);
     assert!(shelf.ticked(&[2].into()).is_empty());
-    // A new tick keeps the language answers. A cleared one turns a no into a yes.
+    // A new tick keeps the language answers. A cleared one says yes, so nobody is asked again.
     let ticked = Needs {
         nothing: true,
         ..english(true)

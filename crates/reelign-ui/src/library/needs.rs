@@ -6,7 +6,7 @@ use gpui::{
     App, Bounds, Context, Div, PathBuilder, Pixels, Stateful, Toggled, Window, canvas, div, point,
     prelude::*, px, rgb,
 };
-use reelign_app::{Command, Edition, Item, Needs};
+use reelign_app::{Command, Edition, Item, Needs, Target};
 
 use super::{
     Library,
@@ -118,13 +118,15 @@ impl Library {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let answers = self.shelf.answered(cases, needed);
-        let what = if needed {
-            "Answered yes for"
-        } else {
-            "Answered no for"
+        let answer = if needed { "yes" } else { "no" };
+        // All of them lack the same language.
+        let language = cases.first().and_then(|&case| self.shelf.language(case));
+        let what = match language {
+            Some(language) => format!("Answered {answer} to {language} for"),
+            None => format!("Answered {answer} for"),
         };
         self.action(button, cx, move |view, _, cx| {
-            view.need(what, answers.clone(), cx);
+            view.need(&what, answers.clone(), cx);
         })
     }
 
@@ -135,36 +137,41 @@ impl Library {
         asks: bool,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let refused = |target| {
-            let mut files = item.editions.iter();
-            files.any(|e| e.needs.languages.get(target) == Some(&false))
-        };
-        let targets = self.shelf.catalog.targets.iter();
-        let languages: Vec<_> = targets
-            .filter(|target| refused(target))
-            .map(|target| target.label().to_owned())
-            .collect();
+        let targets = &self.shelf.catalog.targets;
+        let refused = |e: &Edition, target: &Target| e.needs.languages.get(target) == Some(&false);
         let skipped = item.editions.iter().any(|e| e.skipped);
-        let needed = skipped || !languages.is_empty();
+        let mut languages = targets.clone();
+        if !skipped {
+            languages.retain(|target| item.editions.iter().any(|e| refused(e, target)));
+        }
+        let needed = !languages.is_empty();
         if asks && !needed {
             return None;
         }
-        let (label, what) = match needed {
-            false => ("I don’t need subtitles".into(), "No subtitles needed for"),
-            true if skipped => ("I do need subtitles".into(), "Subtitles needed for"),
-            true => (
-                format!("I do need {} subtitles", list(&languages)),
-                "Subtitles needed for",
+        let names: Vec<_> = languages.iter().map(|t| t.label().to_owned()).collect();
+        let names = list(&names);
+        let (label, what) = match (needed, skipped) {
+            (false, _) => ("I don’t need subtitles", "No subtitles needed for"),
+            (true, true) => ("I do need subtitles", "Subtitles needed for"),
+            (true, false) => (
+                &*format!("I do need {names} subtitles"),
+                &*format!("{names} subtitles needed for"),
             ),
         };
-        let changed = |e: &Edition| {
-            let needs = e.needs.changed(needed);
-            (needs != e.needs).then_some((e.id, needs))
+        let what = what.to_owned();
+        let files = item.editions.iter();
+        let answers: Vec<_> = if needed {
+            let changes = |e: &&Edition| e.skipped || languages.iter().any(|t| refused(e, t));
+            let files = files.filter(changes);
+            files.map(|e| (e.id, e.needs.with(&languages))).collect()
+        } else {
+            files.map(|e| (e.id, e.needs.without_any())).collect()
         };
-        let answers: Vec<_> = item.editions.iter().filter_map(changed).collect();
-        Some(self.action(link("needs", label), cx, move |view, _, cx| {
-            view.need(what, answers.clone(), cx);
-        }))
+        Some(
+            self.action(link("needs", label.to_owned()), cx, move |view, _, cx| {
+                view.need(&what, answers.clone(), cx);
+            }),
+        )
     }
 
     /// Store new answers and keep the earlier ones for Undo.

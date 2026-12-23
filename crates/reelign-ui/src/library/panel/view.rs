@@ -250,7 +250,7 @@ impl Library {
         let case = decision.cases.iter().find(shown).copied();
         let case = case.unwrap_or(decision.cases[0]);
         let (item, edition) = (self.shelf.item(case), self.shelf.edition(case));
-        let language = self.shelf.language(decision).map(|l| format!("{l}."));
+        let language = self.shelf.language(case).map(|l| format!("{l}."));
         let scope = join(&language.unwrap_or_default(), &self.scope(decision, item));
         let sentence = self.shelf.sentence(decision);
         let mut content = heading(self.shelf.title(decision), join(&scope, &sentence));

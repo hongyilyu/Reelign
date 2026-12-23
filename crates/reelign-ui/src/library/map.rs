@@ -375,10 +375,12 @@ impl Library {
                     let part = items[i].series.as_ref().map(|s| s.part.clone().into());
                     self.mark(&items[i], part, cx)
                 })),
-            Kind::Film => cells.children(
-                row.items()
-                    .map(|i| self.mark(&items[i], Some(status(&items[i]).into()), cx)),
-            ),
+            Kind::Film => cells.children(row.items().map(|i| {
+                // While ticking, the box says whether a film needs subtitles.
+                let ticking = tick.is_some() && mark(&items[i]) == Mark::Skipped;
+                let label = (!ticking).then(|| status(&items[i]).into());
+                self.mark(&items[i], label, cx)
+            })),
         };
         self.columns(stacked, name, marks)
     }

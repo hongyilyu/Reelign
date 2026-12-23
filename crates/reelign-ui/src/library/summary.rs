@@ -83,7 +83,7 @@ impl Library {
         let mut seen = HashSet::new();
         items.retain(|&item| seen.insert(item));
         let titles = items.len();
-        let what = topic.headline(titles, self.shelf.language(decisions[0]));
+        let what = topic.headline(titles, self.shelf.language(decisions[0].cases[0]));
         let names = self.shelf.describe(&items);
         let current = match self.panel {
             Some(Panel::Title(subject)) => self.shelf.decision_for(subject),

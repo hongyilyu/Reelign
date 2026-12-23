@@ -332,7 +332,10 @@ impl Shelf {
     pub fn ticked(&self, files: &HashSet<i64>) -> Vec<(i64, Needs)> {
         self.editions()
             .filter(|e| files.contains(&e.id) != e.skipped)
-            .map(|e| (e.id, e.needs.changed(e.skipped)))
+            .map(|e| match e.skipped {
+                true => (e.id, e.needs.with(&self.catalog.targets)),
+                false => (e.id, e.needs.without_any()),
+            })
             .collect()
     }
 
@@ -404,8 +407,8 @@ impl Shelf {
     }
 
     /// Language of the problem, when more than one was requested.
-    pub fn language(&self, decision: &Decision) -> Option<&'static str> {
-        let target = decision.cases[0].problem.target()?;
+    pub fn language(&self, case: Case) -> Option<&'static str> {
+        let target = case.problem.target()?;
         (self.catalog.targets.len() > 1).then(|| target.label())
     }
 
@@ -420,7 +423,7 @@ impl Shelf {
     /// Two or three words for lists.
     pub fn brief(&self, decision: &Decision) -> String {
         let mut what = brief(decision.cases[0].problem);
-        if let Some(language) = self.language(decision) {
+        if let Some(language) = self.language(decision.cases[0]) {
             what = format!("{language} {what}");
         }
         match self.titles(decision) {
@@ -454,7 +457,7 @@ impl Shelf {
                 }
                 Verdict::Missing => {
                     if matches!(self.topic(case), Topic::Ask(_)) {
-                        let language = self.language(decision);
+                        let language = self.language(case);
                         let what = language.map_or_else(String::new, |name| format!("{name} "));
                         format!("No matching subtitle file. Do you need {what}subtitles?")
                     } else {
