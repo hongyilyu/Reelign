@@ -36,6 +36,10 @@ One track containing dialogue in two languages. Two independently selectable tra
 
 An existing subtitle under consideration for a target, with its original contents and source recorded.
 
+### Plex listing
+
+An offer returned by Plex on-demand search. It identifies a possible subtitle without supplying the text and timestamps required for a candidate.
+
 ### Cue
 
 A timed subtitle entry with a start, an end and text. A cue may contain several lines.

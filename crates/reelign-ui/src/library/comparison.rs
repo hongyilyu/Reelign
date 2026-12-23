@@ -1,12 +1,16 @@
 mod review;
 mod setup;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui::{
     AnyElement, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ListAlignment, ListOffset,
-    ListState, PathPromptOptions, Stateful, Task, Window, div, list, prelude::*, px, rgb,
+    ListState, PathPromptOptions, ScrollHandle, Stateful, Task, Window, div, list, prelude::*, px,
+    rgb,
 };
-use reelign_app::{Alignment, Candidate, Comparison, CopyKind, Cue, Evidence, Video};
+use reelign_app::{Alignment, Candidate, Comparison, CopyKind, Cue, Evidence, Origin, Video};
 
 use super::{ACCENT, LINE, Library, MUTED, button, secondary_button};
 
@@ -22,13 +26,15 @@ pub(super) enum Screen {
         _task: Task<()>,
     },
     Waiting {
-        video: Option<Video>,
+        previous: Box<Screen>,
+        activity: &'static str,
         _task: Task<()>,
     },
     Results {
         video: Video,
-        comparison: Comparison,
+        comparison: Arc<Comparison>,
         candidates: ListState,
+        source_scroll: ScrollHandle,
         buttons: Vec<Option<FocusHandle>>,
         inspection: Option<Inspection>,
         picker_error: Option<String>,
@@ -88,10 +94,10 @@ impl Screen {
         comparison: Comparison,
         mut button: impl FnMut() -> FocusHandle,
     ) -> Self {
-        if comparison.candidates.is_empty() {
+        if comparison.candidates.is_empty() && !comparison.searched() {
             return Self::Setup {
                 video: Some(video),
-                error: Some("Choose at least one SRT subtitle file.".into()),
+                error: Some("Choose at least one subtitle file.".into()),
             };
         }
         let buttons: Vec<_> = comparison
@@ -105,7 +111,8 @@ impl Screen {
             video,
             buttons,
             candidates,
-            comparison,
+            source_scroll: ScrollHandle::new(),
+            comparison: Arc::new(comparison),
             inspection: None,
             picker_error: None,
         }
@@ -115,7 +122,9 @@ impl Screen {
         match self {
             Self::Results { inspection, .. } if inspection.is_some() => *inspection = None,
             Self::Picking { .. } => {}
-            Self::Waiting { video, .. } => *self = Self::setup(video.take()),
+            Self::Waiting { previous, .. } => {
+                *self = std::mem::replace(previous.as_mut(), Self::Library)
+            }
             Self::Results { video, .. } => *self = Self::setup(Some(video.clone())),
             _ => *self = Self::Library,
         }
@@ -207,29 +216,31 @@ impl Library {
                             match role {
                                 FileRole::Video => view.read_video(paths.remove(0), cx),
                                 FileRole::Candidates => {
-                                    let video = match previous {
+                                    view.screen = previous;
+                                    match &view.screen {
                                         Screen::Setup {
                                             video: Some(video), ..
-                                        } => video,
+                                        } => {
+                                            paths.extend_from_slice(video.nearby());
+                                            view.compare_files(video.clone(), paths, cx);
+                                        }
                                         Screen::Results {
                                             video, comparison, ..
                                         } => {
-                                            paths.extend(
-                                                comparison
-                                                    .candidates
-                                                    .into_iter()
-                                                    .filter(|c| !c.embedded)
-                                                    .map(|c| c.path),
+                                            let response = view.backend.add_subtitles(
+                                                video.clone(),
+                                                paths,
+                                                comparison.clone(),
                                             );
-                                            video
+                                            view.await_comparison(
+                                                video.clone(),
+                                                response,
+                                                "Matching subtitles to speech…",
+                                                cx,
+                                            );
                                         }
-                                        other => {
-                                            view.screen = other;
-                                            return;
-                                        }
-                                    };
-                                    paths.extend_from_slice(video.nearby());
-                                    view.compare_files(video, paths, cx);
+                                        _ => return,
+                                    }
                                 }
                             }
                             cx.notify();
@@ -258,7 +269,8 @@ impl Library {
     pub(super) fn read_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let response = self.backend.open_video(path);
         self.screen = Screen::Waiting {
-            video: None,
+            previous: Box::new(Screen::setup(None)),
+            activity: "Looking for subtitles and audio tracks…",
             _task: cx.spawn(async move |this, cx| {
                 let result = response.await;
                 let _ = this.update(cx, |view, cx| {
@@ -282,20 +294,56 @@ impl Library {
 
     fn compare_files(&mut self, video: Video, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let response = self.backend.sync_video(video.clone(), paths);
+        if !matches!(self.screen, Screen::Setup { .. }) {
+            self.screen = Screen::setup(Some(video.clone()));
+        }
+        self.await_comparison(video, response, "Matching subtitles to speech…", cx);
+    }
+
+    fn search_sources(&mut self, cx: &mut Context<Self>) {
+        let (video, previous) = match &self.screen {
+            Screen::Results {
+                video, comparison, ..
+            } => (video.clone(), Some(comparison.clone())),
+            Screen::Setup {
+                video: Some(video), ..
+            } => (video.clone(), None),
+            _ => return,
+        };
+        let response = self.backend.search_sources(video.clone(), previous);
+        self.await_comparison(video, response, "Checking subtitle sources…", cx);
+    }
+
+    fn await_comparison(
+        &mut self,
+        video: Video,
+        response: impl Future<Output = Result<Comparison, String>> + 'static,
+        activity: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         self.screen = Screen::Waiting {
-            video: Some(video.clone()),
+            previous: Box::new(std::mem::replace(&mut self.screen, Screen::Library)),
+            activity,
             _task: cx.spawn(async move |this, cx| {
                 let result = response.await;
                 let _ = this.update(cx, |view, cx| {
-                    view.screen = match result {
+                    match result {
                         Ok(comparison) => {
-                            Screen::results(video, comparison, || cx.focus_handle().tab_stop(true))
+                            view.screen = Screen::results(video, comparison, || {
+                                cx.focus_handle().tab_stop(true)
+                            });
                         }
-                        Err(error) => Screen::Setup {
-                            video: Some(video),
-                            error: Some(error),
-                        },
-                    };
+                        Err(error) => {
+                            view.screen.back();
+                            if let Screen::Setup { error: slot, .. }
+                            | Screen::Results {
+                                picker_error: slot, ..
+                            } = &mut view.screen
+                            {
+                                *slot = Some(error);
+                            }
+                        }
+                    }
                     cx.notify();
                 });
             }),
@@ -382,10 +430,42 @@ impl Library {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
+        if let Screen::Results {
+            source_scroll,
+            inspection: None,
+            comparison,
+            ..
+        } = &self.screen
+            && comparison.searched()
+            && (event.keystroke.modifiers.alt || comparison.candidates.is_empty())
+            && matches!(key, "up" | "down")
+        {
+            let mut offset = source_scroll.offset();
+            offset.y += if key == "up" { px(36.) } else { -px(36.) };
+            source_scroll.set_offset(offset);
+            cx.notify();
+            return;
+        }
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let key = event.keystroke.key.as_str();
+        if key == "f6" && self.backend.has_sources() {
+            let allowed = match &self.screen {
+                Screen::Results {
+                    comparison,
+                    inspection: None,
+                    ..
+                } => !comparison.searched() || comparison.retryable(),
+                Screen::Setup { video: Some(_), .. } => true,
+                _ => false,
+            };
+            if allowed {
+                window.focus(&self.focus, cx);
+                self.search_sources(cx);
+            }
+            return;
+        }
         if key == "escape" {
             return self.go_back(window, cx);
         } else if let Screen::Results {
@@ -422,29 +502,29 @@ impl Library {
                 .justify_center()
                 .items_center()
                 .child("Waiting for file selection…"),
-            Screen::Waiting { video, .. } => body
+            Screen::Waiting { activity, .. } => body
                 .justify_center()
                 .items_center()
                 .child(super::waveform())
-                .child(div().mt_4().text_lg().child(if video.is_some() {
-                    "Matching subtitles to speech…"
-                } else {
-                    "Looking for subtitles and audio tracks…"
-                }))
-                .when(video.is_some(), |el| {
-                    el.child(
-                        div()
-                            .mt_2()
-                            .text_color(rgb(MUTED))
-                            .child("Long videos take more time. You can cancel at any point."),
-                    )
-                }),
-            Screen::Setup { video, error } => {
-                setup::render(body, video.as_ref(), error.as_deref(), compact, cx)
-            }
+                .child(div().mt_4().text_lg().child(*activity))
+                .child(
+                    div()
+                        .mt_2()
+                        .text_color(rgb(MUTED))
+                        .child("You can cancel at any point."),
+                ),
+            Screen::Setup { video, error } => setup::render(
+                body,
+                video.as_ref(),
+                error.as_deref(),
+                compact,
+                self.backend.has_sources(),
+                cx,
+            ),
             Screen::Results {
                 comparison,
                 candidates,
+                source_scroll,
                 inspection,
                 picker_error,
                 ..
@@ -462,9 +542,14 @@ impl Library {
                         hint,
                     )
                 } else {
+                    let retry = comparison.retryable();
                     let header = header
+                        .when(
+                            self.backend.has_sources() && (!comparison.searched() || retry),
+                            |row| row.child(search_button(retry, cx)),
+                        )
                         .child(
-                            secondary_button("add-srt", "Add SRTs")
+                            secondary_button("add-srt", "Add subtitles")
                                 .cursor_pointer()
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     window.focus(&view.focus, cx);
@@ -481,6 +566,34 @@ impl Library {
                                 })),
                         );
                     let count = comparison.candidates.len();
+                    if count == 0 {
+                        return body.child(panel(header)).child(
+                            div()
+                                .id("empty-source-results")
+                                .track_scroll(source_scroll)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .px_6()
+                                .py_4()
+                                .child(
+                                    div().text_lg().child(
+                                        comparison.analysis_error.clone().unwrap_or_else(|| {
+                                            "No subtitle text to compare".into()
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .mt_2()
+                                        .text_color(rgb(MUTED))
+                                        .child(comparison.source_summary()),
+                                )
+                                .when_some(picker_error.clone(), |el, error| {
+                                    el.child(div().mt_2().text_color(rgb(WARNING)).child(error))
+                                }),
+                        );
+                    }
                     let noun = if count == 1 {
                         "candidate"
                     } else {
@@ -492,14 +605,41 @@ impl Library {
                             candidates.clone(),
                             cx.processor(|view, index, _, cx| view.candidate_row(index, cx)),
                         ),
-                        picker_error.clone().unwrap_or_else(|| format!(
-                            "{count} {noun} · Open a result to check timing and save a separate copy."
-                        )),
+                        picker_error.clone().unwrap_or_else(|| {
+                            let hint = if comparison
+                                .candidates
+                                .iter()
+                                .any(|file| file.result.as_ref().is_ok_and(|a| a.script.is_none()))
+                            {
+                                "Open a result to check timing and save a separate SRT copy."
+                            } else if comparison.candidates.iter().any(|file| file.result.is_ok()) {
+                                "ASS and SSA subtitles are read-only."
+                            } else {
+                                "Choose another subtitle file."
+                            };
+                            format!("{count} {noun} · {hint}")
+                        }),
                     )
                 };
                 body.child(panel(header))
                     .child(rows.flex_1().min_h_0().w_full())
-                    .child(footer(hint))
+                    .when(inspection.is_none() && comparison.searched(), |body| {
+                        body.child(footer(
+                            div()
+                                .id("source-summary")
+                                .track_scroll(source_scroll)
+                                .max_h(px(if compact { 52. } else { 90. }))
+                                .overflow_y_scroll()
+                                .child(comparison.source_summary()),
+                        ))
+                    })
+                    .child(footer(
+                        div()
+                            .id("result-hint")
+                            .max_h(px(if compact { 52. } else { 90. }))
+                            .overflow_y_scroll()
+                            .child(hint),
+                    ))
             }
         }
     }
@@ -562,12 +702,20 @@ impl Library {
                     .flex_1()
                     .min_w_0()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                    .when(candidate.embedded, |el| {
+                    .when(matches!(candidate.origin, Origin::Embedded(_)), |el| {
                         el.child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(MUTED))
                                 .child("Embedded subtitle"),
+                        )
+                    })
+                    .when(!candidate.sources.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(candidate.sources.join(" · ")),
                         )
                     })
                     .child(summary(candidate))
@@ -648,6 +796,22 @@ fn result_row() -> Div {
         .py_3()
         .border_b_1()
         .border_color(rgb(LINE))
+}
+
+fn search_button(retry: bool, cx: &mut Context<Library>) -> Stateful<Div> {
+    secondary_button(
+        "sources",
+        if retry {
+            "Retry sources (F6)"
+        } else {
+            "Search sources (F6)"
+        },
+    )
+    .cursor_pointer()
+    .on_click(cx.listener(|view, _, window, cx| {
+        window.focus(&view.focus, cx);
+        view.search_sources(cx);
+    }))
 }
 
 fn panel(content: Div) -> Div {
@@ -812,7 +976,8 @@ mod tests {
     #[test]
     fn cancel_while_probing_returns_to_video_selection() {
         let mut screen = Screen::Waiting {
-            video: None,
+            previous: Box::new(Screen::setup(None)),
+            activity: "Looking for subtitles and audio tracks…",
             _task: Task::ready(()),
         };
         screen.back();

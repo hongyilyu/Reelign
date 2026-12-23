@@ -5,6 +5,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -41,7 +42,7 @@ impl Video {
         &self.path
     }
 
-    /// Matching SRTs beside the video and in its subtitle folders.
+    /// Matching text subtitles beside the video and in its subtitle folders.
     pub fn nearby(&self) -> &[PathBuf] {
         &self.nearby
     }
@@ -142,7 +143,7 @@ impl Backend {
         })
     }
 
-    /// Detect speech once on the chosen stream and compare all selected SRTs to it.
+    /// Detect speech once on the chosen stream and compare all selected text subtitles to it.
     /// Dropping the future stops the decoder. No media or subtitle is modified.
     pub fn sync_video(
         &self,
@@ -150,6 +151,88 @@ impl Backend {
         paths: Vec<PathBuf>,
     ) -> impl Future<Output = Result<Comparison, String>> + use<> {
         self.background(analyze(video, paths))
+    }
+
+    /// Compare additional local files without repeating network searches.
+    pub fn add_subtitles(
+        &self,
+        video: Video,
+        mut paths: Vec<PathBuf>,
+        previous: Arc<Comparison>,
+    ) -> impl Future<Output = Result<Comparison, String>> + use<> {
+        paths.extend(
+            previous
+                .candidates
+                .iter()
+                .filter(|c| c.origin == crate::Origin::File)
+                .map(|c| c.path.clone()),
+        );
+        paths.extend_from_slice(video.nearby());
+        let local = self.sync_video(video, paths);
+        self.background(async move {
+            let mut batch = local.await?;
+            if batch.reference != previous.reference {
+                return Err("Choose the original video to add subtitles.".into());
+            }
+            spawn_blocking(move || {
+                batch.attach(previous.report.clone());
+                batch
+            })
+            .await
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Show the optional search action only after the user supplies source settings.
+    pub fn has_sources(&self) -> bool {
+        !matches!(self.sources.as_ref(), Ok(None))
+    }
+
+    /// Run an explicit search or retry for an open video, retaining existing evidence.
+    pub fn search_sources(
+        &self,
+        video: Video,
+        previous: Option<Arc<Comparison>>,
+    ) -> impl Future<Output = Result<Comparison, String>> + use<> {
+        let sources = self.sources.clone();
+        self.background(async move {
+            let mut batch = match previous {
+                Some(batch) if batch.reference == video.path => {
+                    spawn_blocking(move || Arc::unwrap_or_clone(batch))
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+                Some(_) => return Err("Choose the original video to retry.".into()),
+                None => Comparison::empty(video.path.clone()),
+            };
+            let mut report = std::mem::take(&mut batch.report);
+            match sources.as_ref() {
+                Ok(Some(sources)) => {
+                    let lookup = discovery::Name::parse(&video.path).lookup();
+                    report = sources
+                        .discover(&video.path, lookup.as_ref(), &sources.languages, report)
+                        .await;
+                }
+                Err(err) => report.record(crate::services::Source::Settings, "", Err(*err)),
+                Ok(None) => return Ok(batch),
+            }
+            if batch.candidates.is_empty() {
+                match analyze_if_needed(video, &report).await {
+                    Ok(analyzed) => batch = analyzed,
+                    Err(error) => {
+                        batch.analysis_error = Some(error);
+                        batch.report = report;
+                        return Ok(batch);
+                    }
+                }
+            }
+            spawn_blocking(move || {
+                batch.attach(report);
+                batch
+            })
+            .await
+            .map_err(|e| e.to_string())
+        })
     }
 
     fn background<T: Send + 'static, F: Future<Output = Result<T, String>> + Send + 'static>(
@@ -165,7 +248,18 @@ impl Backend {
     }
 }
 
-pub(crate) async fn analyze(video: Video, paths: Vec<PathBuf>) -> Result<Comparison, String> {
+pub(crate) async fn analyze_if_needed(
+    video: Video,
+    search: &crate::services::Report,
+) -> Result<Comparison, String> {
+    if video.found_count() == 0 && !search.downloaded() {
+        return Ok(Comparison::empty(video.path));
+    }
+    let paths = video.nearby().to_vec();
+    analyze(video, paths).await
+}
+
+async fn analyze(video: Video, paths: Vec<PathBuf>) -> Result<Comparison, String> {
     let metadata = tokio::fs::metadata(&video.path)
         .await
         .map_err(|err| err.to_string())?;

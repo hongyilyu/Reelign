@@ -3,6 +3,7 @@ use std::{
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::discovery::Sidecars;
@@ -24,7 +25,7 @@ pub(super) fn identity(root: &Path) -> io::Result<(u64, u64)> {
 
 pub(super) struct Inventory {
     pub directories: HashSet<(u64, u64)>,
-    pub files: Vec<(Found, Vec<u8>)>,
+    pub files: Vec<(Found, Inputs)>,
 }
 
 pub(super) fn inventory(root: &Path, preferred: &HashSet<PathBuf>) -> io::Result<Inventory> {
@@ -36,9 +37,9 @@ pub(super) fn inventory(root: &Path, preferred: &HashSet<PathBuf>) -> io::Result
         let parent = file.path.parent().unwrap_or(root);
         let sidecars = folders
             .entry(parent.to_owned())
-            .or_insert_with(|| Sidecars::read(parent));
-        let stamp = collect(&file.path, sidecars)?.stamp;
-        files.push((file, stamp));
+            .or_insert_with(|| Arc::new(Sidecars::read(parent)));
+        let inputs = collect(&file.path, sidecars.clone())?;
+        files.push((file, inputs));
     }
     if identity(root)? != before {
         return Err(io::Error::other(
@@ -51,13 +52,14 @@ pub(super) fn inventory(root: &Path, preferred: &HashSet<PathBuf>) -> io::Result
 pub(super) struct Inputs {
     pub stamp: Vec<u8>,
     pub candidates: Vec<PathBuf>,
+    sidecars: Arc<Sidecars>,
 }
 
 pub(super) fn current(path: &Path) -> io::Result<Inputs> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("Invalid video path"))?;
-    collect(path, &Sidecars::read(parent))
+    collect(path, Arc::new(Sidecars::read(parent)))
 }
 
 type FileStamp = [[u8; 8]; 3];
@@ -80,9 +82,10 @@ pub(super) enum VideoPolicy {
 // even when a video was still being copied at the time of the last scan.
 pub(super) fn check_sources(
     mut old: &[u8],
-    mut current: &[u8],
+    inputs: &Inputs,
     video_policy: VideoPolicy,
 ) -> Result<(), &'static str> {
+    let mut current = inputs.stamp.as_slice();
     let video = take_file(&mut old).ok_or("Invalid saved video metadata.")?;
     let found = take_file(&mut current).ok_or("Invalid current video metadata.")?;
     if found != video && matches!(video_policy, VideoPolicy::RequireMatch) {
@@ -90,12 +93,14 @@ pub(super) fn check_sources(
             "The video changed. Reconnect and rescan, or use Remove unavailable after rescanning to accept a replacement.",
         );
     }
-    let available: HashSet<_> = std::iter::from_fn(|| take_file(&mut current))
-        .map(|(path, _)| path)
-        .collect();
+    // Older fingerprints may include a sequel that no longer matches.
+    // Check presence separately from eligibility before dropping such a path.
     while !old.is_empty() {
         let (path, _) = take_file(&mut old).ok_or("Invalid saved subtitle metadata.")?;
-        if !available.contains(path) {
+        if !inputs
+            .sidecars
+            .contains(Path::new(std::ffi::OsStr::from_bytes(path)))
+        {
             return Err(
                 "A subtitle is unavailable. Reconnect and rescan, or use Remove unavailable after rescanning if intentionally removed.",
             );
@@ -105,7 +110,7 @@ pub(super) fn check_sources(
 }
 
 // Record cheap metadata for all inputs. Reading whole videos during a share scan is prohibitive.
-fn collect(video: &Path, sidecars: &Sidecars) -> io::Result<Inputs> {
+fn collect(video: &Path, sidecars: Arc<Sidecars>) -> io::Result<Inputs> {
     if let Some(err) = &sidecars.error {
         return Err(io::Error::new(err.kind(), err.to_string()));
     }
@@ -125,5 +130,36 @@ fn collect(video: &Path, sidecars: &Sidecars) -> io::Result<Inputs> {
         ];
         stamp.extend(fields.as_flattened());
     }
-    Ok(Inputs { stamp, candidates })
+    Ok(Inputs {
+        stamp,
+        candidates,
+        sidecars,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_previous_prefix_match_can_be_excluded_only_after_confirming_its_presence() -> io::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let movie = root.path().join("Film.mkv");
+        let sequel = root.path().join("Film 2.en.srt");
+        fs::write(&movie, [])?;
+        fs::write(&sequel, [])?;
+        let inputs = current(&movie)?;
+        assert!(inputs.candidates.is_empty());
+        let mut old = inputs.stamp.clone();
+        old.extend(sequel.as_os_str().as_bytes());
+        old.push(0);
+        old.extend([0; size_of::<FileStamp>()]);
+        assert!(check_sources(&old, &inputs, VideoPolicy::RequireMatch).is_ok());
+        fs::remove_file(sequel)?;
+        let disconnected = current(&movie)?;
+        assert!(check_sources(&old, &disconnected, VideoPolicy::RequireMatch).is_err());
+        assert!(check_sources(&old, &disconnected, VideoPolicy::RefreshUnchecked).is_err());
+        Ok(())
+    }
 }

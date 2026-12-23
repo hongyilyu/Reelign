@@ -26,11 +26,15 @@ impl Backend {
         mut path: PathBuf,
         kind: CopyKind,
     ) -> impl Future<Output = Result<PathBuf, String>> + use<> {
+        let styled = assessment.script.is_some();
         let alignment = assessment.alignment();
         let cues = assessment.cues.clone();
         let review = assessment.review.clone();
         let runtime = self.runtime.handle().clone();
         async move {
+            if styled {
+                return Err("ASS/SSA is read-only. Saving as SRT would discard styling.".into());
+            }
             if path.extension().is_none() {
                 path.set_extension("srt");
             }

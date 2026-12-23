@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::model::{Outcome, Verdict};
 
-/// Independent local subtitle requests. Tags are hints, never proof of language or script.
+/// Independent subtitle requests. Tags are hints, never proof of language or script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Target {
     /// English.
@@ -68,6 +68,23 @@ impl Target {
         }
     }
 
+    pub(super) fn languages(self) -> &'static [&'static str] {
+        match self {
+            Self::English => &["en"],
+            Self::Simplified => &["zh-cn"],
+            Self::Traditional => &["zh-tw"],
+            Self::Bilingual => &["zh-cn", "zh-tw"],
+            Self::PreferSimplified => &["zh-cn"],
+            Self::Spanish => &["es"],
+            Self::French => &["fr"],
+            Self::German => &["de"],
+            Self::Japanese => &["ja"],
+            Self::Korean => &["ko"],
+            Self::Portuguese => &["pt"],
+            Self::Italian => &["it"],
+        }
+    }
+
     pub(super) fn outcome(self, hints: &[(Hint, String)]) -> Outcome {
         let preferred = if self == Self::PreferSimplified {
             Self::Simplified
@@ -102,7 +119,7 @@ impl Target {
                 Verdict::Missing
             },
             detail: candidate.map_or_else(
-                || "No matching local subtitle".into(),
+                || "No matching subtitle".into(),
                 |(_, name)| format!("Verify language and timing · {name}"),
             ),
         }
@@ -110,7 +127,7 @@ impl Target {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Hint {
+pub(crate) enum Hint {
     Tagged(Target),
     Chinese,
     Unknown,
@@ -130,8 +147,49 @@ impl Hint {
     }
 }
 
-pub(super) fn hint(video: &Path, path: &Path) -> Hint {
+pub(crate) fn language_tag(part: &str) -> Hint {
     use Target::*;
+    Hint::Tagged(match part {
+        "forced" | "signs" => return Hint::Forced,
+        "zh" | "zho" | "chi" | "chinese" => return Hint::Chinese,
+        "hans" | "simplified" | "chs" | "简体" | "简体中文" | "简中" | "sc" => Simplified,
+        "hant" | "traditional" | "cht" | "繁體" | "繁體中文" | "繁体" | "繁体中文" | "繁中"
+        | "tc" => Traditional,
+        "zheng" | "chseng" | "chteng" | "中英" => Bilingual,
+        "en" | "eng" | "english" => English,
+        "es" | "spa" | "spanish" => Spanish,
+        "fr" | "fre" | "fra" | "french" => French,
+        "de" | "deu" | "ger" | "german" => German,
+        "ja" | "jpn" | "japanese" => Japanese,
+        "ko" | "kor" | "korean" => Korean,
+        "pt" | "por" | "portuguese" => Portuguese,
+        "it" | "ita" | "italian" => Italian,
+        "nor" | "nno" | "nob" | "nb" | "nn" | "norwegian" | "dut" | "nld" | "nl" | "dutch"
+        | "swe" | "sv" | "dan" | "da" | "fin" | "fi" | "rus" | "ru" | "pol" | "pl" | "ara"
+        | "ar" | "hin" | "heb" | "he" | "tur" | "tr" | "tha" | "th" | "vie" | "vi" | "ukr"
+        | "uk" | "hun" | "hu" | "cze" | "ces" | "cs" => return Hint::Other,
+        _ => return Hint::Unknown,
+    })
+}
+
+pub(crate) fn bilingual_filename(path: &Path) -> bool {
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    let suffix = stem
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .take_while(|part| {
+            language_tag(part) != Hint::Unknown
+                || matches!(*part, "cn" | "tw" | "hk" | "sg" | "sdh")
+        })
+        .collect::<Vec<_>>();
+    language_hint(&suffix.join(".")) == Hint::Tagged(Target::Bilingual)
+}
+
+pub(super) fn hint(video: &Path, path: &Path) -> Hint {
     let stem = |p: &Path| {
         p.file_stem()
             .unwrap_or_default()
@@ -140,12 +198,53 @@ pub(super) fn hint(video: &Path, path: &Path) -> Hint {
     };
     let name = stem(path);
     let video = stem(video);
-    let suffix = name.strip_prefix(&video).unwrap_or(&name);
+    language_hint(name.strip_prefix(&video).unwrap_or(&name))
+}
+
+// A region modifies the preceding language. For instance, en-IN is English
+// and it-CH is Italian, while a standalone II or 2 may indicate a sequel.
+pub(crate) fn tag_parts(suffix: &str) -> impl Iterator<Item = &str> {
+    suffix
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_'))
+        .flat_map(|word| {
+            let mut language = None;
+            word.split(['-', '_']).filter(move |part| {
+                if part.is_empty() {
+                    language = None;
+                    return false;
+                }
+                if let Some(previous) = language.take()
+                    && is_region(previous, part)
+                {
+                    return false;
+                }
+                let tag = language_tag(part);
+                if matches!(tag, Hint::Tagged(_) | Hint::Chinese | Hint::Other) {
+                    language = Some(tag);
+                }
+                true
+            })
+        })
+}
+
+fn is_region(previous: Hint, part: &str) -> bool {
+    // A second supported language can also be a country code. Keep both hints.
+    if matches!(language_tag(part), Hint::Tagged(_) | Hint::Chinese)
+        || (previous == Hint::Chinese && matches!(part, "cn" | "hk" | "sg" | "tw"))
+    {
+        return false;
+    }
+    (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(super) fn language_hint(suffix: &str) -> Hint {
+    use Target::*;
     let mut tags = Vec::new();
     let mut chinese = false;
     let mut forced = false;
     let mut other = false;
-    for part in suffix.split(|c: char| !c.is_alphanumeric()) {
+    for part in tag_parts(suffix) {
         // A matching episode may have a different release suffix. Ignore words in its title.
         if part
             .strip_prefix('s')
@@ -159,35 +258,24 @@ pub(super) fn hint(video: &Path, path: &Path) -> Hint {
             continue;
         }
         let tag = match part {
-            "forced" | "signs" => {
-                forced = true;
-                continue;
-            }
-            "zh" | "zho" | "chi" | "chinese" => {
-                chinese = true;
-                continue;
-            }
             "cn" | "sg" if chinese => Simplified,
             "tw" | "hk" if chinese => Traditional,
-            "hans" | "chs" | "简体" | "简中" | "sc" => Simplified,
-            "hant" | "cht" | "繁體" | "繁中" | "tc" => Traditional,
-            "zheng" | "chseng" | "chteng" | "中英" => Bilingual,
-            "en" | "eng" | "english" => English,
-            "es" | "spa" | "spanish" => Spanish,
-            "fr" | "fre" | "fra" | "french" => French,
-            "de" | "deu" | "ger" | "german" => German,
-            "ja" | "jpn" | "japanese" => Japanese,
-            "ko" | "kor" | "korean" => Korean,
-            "pt" | "por" | "portuguese" => Portuguese,
-            "it" | "ita" | "italian" => Italian,
-            "nor" | "nno" | "nob" | "nb" | "nn" | "norwegian" | "dut" | "nld" | "nl" | "dutch"
-            | "swe" | "sv" | "dan" | "da" | "fin" | "fi" | "rus" | "ru" | "pol" | "pl" | "ara"
-            | "ar" | "hin" | "heb" | "he" | "tur" | "tr" | "tha" | "th" | "vie" | "vi" | "ukr"
-            | "uk" | "hun" | "hu" | "cze" | "ces" | "cs" => {
-                other = true;
-                continue;
-            }
-            _ => continue,
+            _ => match language_tag(part) {
+                Hint::Tagged(tag) => tag,
+                Hint::Forced => {
+                    forced = true;
+                    continue;
+                }
+                Hint::Chinese => {
+                    chinese = true;
+                    continue;
+                }
+                Hint::Other => {
+                    other = true;
+                    continue;
+                }
+                Hint::Unknown => continue,
+            },
         };
         if !tags.contains(&tag) {
             tags.push(tag);
@@ -219,9 +307,24 @@ mod tests {
         let video = Path::new("It.S01E01.1080p.mp4");
         for (filename, expected) in [
             ("It.S01E01.en.srt", Hint::Tagged(English)),
+            ("It.S01E01.ja-JP.srt", Hint::Tagged(Japanese)),
+            ("It.S01E01.ko-KR.srt", Hint::Tagged(Korean)),
+            ("It.S01E01.es-419.srt", Hint::Tagged(Spanish)),
+            ("It.S01E01.en-IN.srt", Hint::Tagged(English)),
+            ("It.S01E01.en-ja.srt", Hint::Unknown),
+            ("It.S01E01.ko_en.srt", Hint::Unknown),
+            ("It.S01E01.es-ES.srt", Hint::Tagged(Spanish)),
+            ("It.S01E01.pt-PT.srt", Hint::Tagged(Portuguese)),
+            ("It.S01E01.nb-NO.srt", Hint::Other),
+            (
+                "It.S01E01.Chinese (Simplified).srt",
+                Hint::Tagged(Simplified),
+            ),
             ("It.S01E01.zh-CN.srt", Hint::Tagged(Simplified)),
             ("It.S01E01.zh-Hant.srt", Hint::Tagged(Traditional)),
             ("It.S01E01.zh.en.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.chs-en.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.en_zh.srt", Hint::Tagged(Bilingual)),
             ("It.S01E01.1080p.eng.track-3.srt", Hint::Tagged(English)),
             ("It.S01E01.en.forced.srt", Hint::Forced),
             ("It.S01E01.srt", Hint::Unknown),

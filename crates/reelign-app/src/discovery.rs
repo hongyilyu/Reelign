@@ -10,6 +10,7 @@ use std::{
 pub(super) struct Name {
     stem: String,
     series: String,
+    prefix: usize,
     episodes: HashSet<(Option<u16>, u16)>,
 }
 
@@ -20,6 +21,10 @@ impl Name {
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
+        Self::from_stem(stem)
+    }
+
+    fn from_stem(stem: String) -> Self {
         let mut episodes = HashSet::new();
         let mut prefix = stem.len();
         let mut previous = None;
@@ -65,8 +70,39 @@ impl Name {
         Self {
             stem,
             series,
+            prefix,
             episodes,
         }
+    }
+
+    pub(super) fn matches_episode(&self, episode: Option<(u16, u16)>) -> bool {
+        self.episodes.is_empty()
+            || episode.is_some_and(|(season, number)| {
+                self.episodes
+                    .iter()
+                    .all(|&(s, n)| n == number && s.is_none_or(|s| s == season))
+            })
+    }
+
+    // OpenSubtitles search results often omit the extension, even for dotted release names.
+    pub(super) fn accepts_release(name: &str, episode: Option<(u16, u16)>) -> bool {
+        let name = name.to_lowercase();
+        !name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|s| matches!(s, "forced" | "signs"))
+            && Self::from_stem(name).matches_episode(episode)
+    }
+
+    pub(super) fn lookup(&self) -> Option<crate::services::Lookup> {
+        if self.episodes.len() > 1 || self.stem.contains(char::REPLACEMENT_CHARACTER) {
+            return None;
+        }
+        let title = crate::catalog::scan::filename_title(&self.stem[..self.prefix]);
+        let episode = match self.episodes.iter().next() {
+            Some(&(season, n)) => Some((season?, n)),
+            None => None,
+        };
+        crate::services::Lookup::from_title(&title, episode)
     }
 
     // Explicit tags can rule out a candidate, never prove its identity.
@@ -126,6 +162,18 @@ pub(super) fn episode_tag(
     Some((season, numbers))
 }
 
+pub(crate) fn styled(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ass") || ext.eq_ignore_ascii_case("ssa"))
+}
+
+pub(crate) fn supported(path: &Path) -> bool {
+    styled(path)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+}
+
 pub(super) fn nearby(video: &Path) -> Vec<PathBuf> {
     let Some(parent) = video.parent() else {
         return Vec::new();
@@ -179,11 +227,7 @@ impl Sidecars {
                     })
                 {
                     folders.push(file);
-                } else if kind.is_file()
-                    && file
-                        .extension()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("srt"))
-                {
+                } else if kind.is_file() && supported(&file) {
                     let name = Name::parse(&file);
                     list.paths.push((file, name));
                 }
@@ -191,6 +235,12 @@ impl Sidecars {
         }
         list.paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         list
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.paths
+            .binary_search_by(|(p, _)| p.as_path().cmp(path))
+            .is_ok()
     }
 
     pub fn matching(&self, video: &Path) -> Vec<PathBuf> {
@@ -206,7 +256,7 @@ impl Sidecars {
             let same_name = candidate
                 .stem
                 .strip_prefix(&name.stem)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['.', ' ', '-', '_']));
+                .is_some_and(subtitle_suffix);
             let same_episode = !name.episodes.is_empty()
                 && name.episodes.iter().all(|(s, _)| s.is_some())
                 && name.episodes == candidate.episodes
@@ -217,6 +267,37 @@ impl Sidecars {
         }
         found
     }
+}
+
+// A separator can also introduce a sequel or a different movie title.
+fn subtitle_suffix(tail: &str) -> bool {
+    tail.is_empty()
+        || tail.starts_with(['.', ' ', '-', '_'])
+            && crate::catalog::targets::tag_parts(tail).all(|part| {
+                use crate::catalog::targets::{Hint, language_tag};
+                matches!(
+                    part,
+                    "default"
+                        | "sdh"
+                        | "cc"
+                        | "hi"
+                        | "full"
+                        | "dub"
+                        | "foreign"
+                        | "und"
+                        | "latam"
+                        | "ca"
+                        | "au"
+                        | "mx"
+                        | "us"
+                        | "gb"
+                        | "br"
+                        | "cn"
+                        | "hk"
+                        | "sg"
+                        | "tw"
+                ) || language_tag(part) != Hint::Unknown
+            })
 }
 
 #[cfg(test)]
@@ -270,6 +351,66 @@ mod tests {
     }
 
     #[test]
+    fn online_lookup_uses_only_the_basename_and_stops_at_episode_or_year() {
+        let lookup = |s: &str| Name::parse(Path::new(s)).lookup();
+        assert_eq!(
+            lookup("/private/TV/剧名.S02E04.End.Title.1080p.mkv"),
+            Some(crate::services::Lookup {
+                title: "剧名".into(),
+                year: None,
+                episode: Some((2, 4))
+            })
+        );
+        assert_eq!(
+            lookup("/private/Films/2001.A.Space.Odyssey.(1968).1080p.mkv"),
+            Some(crate::services::Lookup {
+                title: "2001 a space odyssey".into(),
+                year: Some(1968),
+                episode: None
+            })
+        );
+        let Some(numbered) = lookup("Harbor.2049.2017.1080p.mkv") else {
+            panic!("missing numbered movie")
+        };
+        assert_eq!(numbered.title, "harbor 2049");
+        assert_eq!(numbered.year, Some(2017));
+        assert!(lookup("Film.WEB-DL.mkv").is_some_and(|query| query.title == "film"));
+        assert!(lookup("S01E01.mkv").is_none());
+        assert!(lookup("Show.S01E01-E02.mkv").is_none());
+        assert!(lookup("Show.E01.mkv").is_none());
+        assert!(lookup("Show.S01E02.S02E02.mkv").is_none());
+        assert!(!Name::accepts_release("Show.E03.srt", Some((2, 4))));
+        assert!(!Name::accepts_release("Show.S01E04-E05.srt", Some((1, 4))));
+    }
+
+    #[test]
+    fn accepts_regional_language_tags_without_accepting_sequel_numbers() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut expected = vec![];
+        for tag in [
+            "ja-JP",
+            "ko-KR",
+            "es-419",
+            "nb-NO",
+            "en-IN",
+            "en.US",
+            "ja_JP",
+            "Chinese (Simplified)",
+            "Chinese (Traditional)",
+        ] {
+            let path = dir.path().join(format!("Film.{tag}.srt"));
+            fs::write(&path, [])?;
+            expected.push(path);
+        }
+        for tag in ["II.zh", "2.en", "419", "en.2"] {
+            fs::write(dir.path().join(format!("Film.{tag}.srt")), [])?;
+        }
+        expected.sort();
+        assert_eq!(nearby(&dir.path().join("Film.mkv")), expected);
+        Ok(())
+    }
+
+    #[test]
     fn limits_search_to_this_movie_or_episode() -> std::io::Result<()> {
         let dir = tempfile::tempdir()?;
         let p = dir.path();
@@ -288,8 +429,22 @@ mod tests {
             "Show S01E01-E02v2.srt",
             "Show S01E01E02.srt",
             "Other S01E01.srt",
+            "Film.ass",
+            "Film.en.SSA",
+            "Film.chs&eng.ass",
+            "Film.简体中文.srt",
+            "Film.繁體中文.srt",
+            "Film.en-CA.srt",
+            "Film.vtt",
             "Film.srt",
             "Film2.srt",
+            "Film 2.en.ssa",
+            "Film.II.zh.srt",
+            "Film - Another Movie.ass",
+            "Film S01E03.srt",
+            "Film (2026).en.srt",
+            "._Film.zh.ass",
+            "Subtitles/.Film.en.ssa",
             "Film.zh.srt",
         ] {
             fs::write(p.join(name), "")?;
@@ -305,7 +460,17 @@ mod tests {
         );
         assert_eq!(
             nearby(&p.join("Film.mkv")),
-            [p.join("Film.srt"), p.join("Film.zh.srt")]
+            [
+                "Film.ass",
+                "Film.chs&eng.ass",
+                "Film.en-CA.srt",
+                "Film.en.SSA",
+                "Film.srt",
+                "Film.zh.srt",
+                "Film.简体中文.srt",
+                "Film.繁體中文.srt"
+            ]
+            .map(|s| p.join(s))
         );
         Ok(())
     }

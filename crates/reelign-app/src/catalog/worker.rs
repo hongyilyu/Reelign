@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -6,13 +7,20 @@ use std::{
 };
 
 use laravel::{
-    Application, db,
+    Application,
+    container::Inject,
+    db,
     queue::{self, Queueable, job},
 };
 use tokio::{process::Command, sync::Notify};
 
 use super::{Line, Preview, Target, Verdict, inputs, path, targets};
-use crate::{Alignment, Comparison, Evidence, video};
+use crate::{
+    Alignment, Comparison, Evidence, Origin,
+    discovery::Name,
+    services::{self, LibrarySources, Lookup},
+    video,
+};
 
 #[cfg(test)]
 mod tests;
@@ -166,18 +174,22 @@ async fn block_launch(lock_path: &Path, pending: &[Pending], error: &str) -> lar
         .await?;
     }
     tx.commit().await?;
+    if let Some(guard) = guard {
+        let _ = guard.unlock();
+    }
     Ok(())
 }
 
 #[job(timeout = 40.minutes())]
 impl CheckEdition {
-    async fn handle(self) -> laravel::Result<()> {
+    async fn handle(self, sources: Inject<LibrarySources>) -> laravel::Result<()> {
         let Self { id, generation } = self;
         let pid = i64::from(std::process::id());
         let Some(row) = db::query!(
             "UPDATE editions SET state = 'checking', worker_pid = {pid}
             WHERE id = {id} AND generation = {generation} AND state = 'queued' AND unavailable = 0
-            RETURNING path, fingerprint, previews IS NOT NULL AS previous, (SELECT targets FROM preferences) AS targets"
+            RETURNING path, fingerprint, title, season, episode, ambiguous, source_retry,
+            previews IS NOT NULL AS previous, (SELECT targets FROM preferences) AS targets"
         )
         .update_returning()
         .await?
@@ -185,15 +197,24 @@ impl CheckEdition {
             return Ok(());
         };
 
+        let video = path(row.try_get("path")?);
         let source = Source {
+            lookup: identity(
+                &video,
+                row.try_get("title")?,
+                row.try_get("season")?,
+                row.try_get("episode")?,
+                row.try_get("ambiguous")?,
+            ),
+            retry: row.try_get("source_retry")?,
             previous: row.try_get("previous")?,
-            video: path(row.try_get("path")?),
+            video,
             stamp: row.try_get("fingerprint")?,
         };
         let targets = row.try_get::<String>("targets")?;
         let targets =
             serde_json::from_str::<Vec<Target>>(&targets).map_err(std::io::Error::other)?;
-        let check = analyze(&source, &targets);
+        let check = analyze(&source, &targets, &sources);
         tokio::pin!(check);
         let outcome = loop {
             tokio::select! {
@@ -209,15 +230,44 @@ impl CheckEdition {
         match outcome {
             Ok(Report {
                 stamp,
-                audio,
-                results,
-                previews,
-                error,
+                evidence,
+                source_summary,
+                source_retry,
+                mut error,
             }) => {
+                let Some(Checked {
+                    audio,
+                    results,
+                    previews,
+                }) = evidence
+                else {
+                    // A decoder failure can leave usable downloads, but no new check.
+                    db::query!(
+                        "UPDATE editions SET state = 'blocked', fingerprint = {stamp}, error = {error},
+                        source_summary = {source_summary}, source_retry = {source_retry}
+                        WHERE id = {id} AND generation = {generation} AND state = 'checking'"
+                    ).update().await?;
+                    return Ok(());
+                };
+                // A partial search can add new candidates. Keep the previous check
+                // only if replacing it would lose original cues for unchanged inputs.
+                let keep = source.previous
+                    && stamp == source.stamp
+                    && error.is_some()
+                    && self.lost_cues(&previews).await?;
+                let previews = (!keep && !previews.is_empty())
+                    .then(|| serde_json::to_vec(&previews))
+                    .transpose()
+                    .map_err(std::io::Error::other)?;
+                if keep && let Some(reason) = &mut error {
+                    reason.push_str(" Showing the previous check.");
+                }
                 let state = if error.is_some() { "blocked" } else { "done" };
                 db::query!(
                     "UPDATE editions SET state = {state}, fingerprint = {stamp}, audio = {audio},
-                    results = {results}, previews = {previews}, error = {error}
+                    results = CASE WHEN {keep} THEN results ELSE {results} END,
+                    previews = CASE WHEN {keep} THEN previews ELSE {previews} END, error = {error},
+                    source_summary = {source_summary}, source_retry = {source_retry}
                     WHERE id = {id} AND generation = {generation} AND state = 'checking'"
                 )
                 .update()
@@ -236,6 +286,33 @@ impl CheckEdition {
 }
 
 impl CheckEdition {
+    async fn lost_cues(&self, current: &[Preview]) -> laravel::Result<bool> {
+        let Self { id, generation } = *self;
+        let Some(data) = db::query!(
+            "SELECT previews FROM editions WHERE id = {id} AND generation = {generation}
+            AND state = 'checking' AND previews IS NOT NULL"
+        )
+        .scalar::<Vec<u8>>()
+        .await?
+        else {
+            return Ok(false);
+        };
+        let previous: Vec<Preview> =
+            serde_json::from_slice(&data).map_err(std::io::Error::other)?;
+        fn original(cue: &Line) -> (&std::ops::Range<u32>, &str) {
+            (&cue.original, &cue.text)
+        }
+        Ok(previous.iter().any(|old| {
+            !old.cues.is_empty()
+                && !current.iter().any(|new| {
+                    new.cues
+                        .iter()
+                        .map(original)
+                        .eq(old.cues.iter().map(original))
+                })
+        }))
+    }
+
     async fn block(&self, reason: String) -> laravel::Result<()> {
         let Self { id, generation } = *self;
         db::query!(
@@ -248,17 +325,46 @@ impl CheckEdition {
     }
 }
 
+fn identity(
+    video: &Path,
+    title: String,
+    season: Option<u16>,
+    number: Option<u16>,
+    ambiguous: bool,
+) -> Option<Lookup> {
+    if ambiguous {
+        return None;
+    }
+    let episode = match (season, number) {
+        (Some(s), Some(n)) => Some((s, n)),
+        (None, None) => None,
+        _ => return None,
+    };
+    if !Name::parse(video).matches_episode(episode) {
+        return None;
+    }
+    Lookup::from_title(&title, episode)
+}
+
 struct Source {
+    lookup: Option<Lookup>,
+    retry: Option<Vec<u8>>,
     previous: bool,
     video: PathBuf,
     stamp: Vec<u8>,
 }
 
-struct Report {
-    stamp: Vec<u8>,
+struct Checked {
     audio: String,
     results: String,
-    previews: Option<Vec<u8>>,
+    previews: Vec<Preview>,
+}
+
+struct Report {
+    stamp: Vec<u8>,
+    evidence: Option<Checked>,
+    source_summary: Option<String>,
+    source_retry: Option<Vec<u8>>,
     error: Option<String>,
 }
 
@@ -268,49 +374,64 @@ async fn read_inputs(source: &Source) -> Result<inputs::Inputs, String> {
         .await
         .map_err(|err| err.to_string())?
         .map_err(|err| format!("Cannot read media. Reconnect the folder or rescan ({err})."))?;
-    inputs::check_sources(
-        &source.stamp,
-        &current.stamp,
-        inputs::VideoPolicy::RequireMatch,
-    )?;
+    inputs::check_sources(&source.stamp, &current, inputs::VideoPolicy::RequireMatch)?;
     Ok(current)
 }
 
-async fn analyze(source: &Source, targets: &[Target]) -> Result<Report, String> {
-    let inputs::Inputs { stamp, candidates } = read_inputs(source).await?;
+async fn analyze(
+    source: &Source,
+    targets: &[Target],
+    sources: &LibrarySources,
+) -> Result<Report, String> {
+    let inputs::Inputs {
+        stamp, candidates, ..
+    } = read_inputs(source).await?;
     let video = video::probe(source.video.clone(), candidates).await?;
     let audio = video.audio_label();
-    let batch = if video.found_count() == 0 {
-        Comparison {
-            reference: source.video.clone(),
-            candidates: vec![],
+    let languages = targets
+        .iter()
+        .flat_map(|target| target.languages())
+        .map(|s| s.to_string())
+        .collect();
+    let unchanged = stamp == source.stamp;
+    let retry = source.retry.as_deref().filter(|_| unchanged);
+    let search = sources
+        .search(&source.video, source.lookup.as_ref(), &languages, retry)
+        .await;
+    let analysis = video::analyze_if_needed(video, &search).await;
+    let targets = targets.to_vec();
+    let report = tokio::task::spawn_blocking(move || match analysis {
+        Ok(mut batch) => {
+            batch.attach(search);
+            summarize(batch, audio, &targets, stamp)
         }
-    } else {
-        let nearby = video.nearby().to_vec();
-        video::analyze(video, nearby).await?
-    };
-    if read_inputs(source).await?.stamp != stamp {
+        Err(error) if !search.attempts.is_empty() => Ok(Report {
+            stamp,
+            evidence: None,
+            error: Some(error),
+            source_summary: Some(search.summary()),
+            source_retry: Some(serde_json::to_vec(&search).map_err(|err| err.to_string())?),
+        }),
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    if read_inputs(source).await?.stamp != report.stamp {
         return Err("Video or subtitle files changed during the check. Retry the check.".into());
-    }
-    let report = summarize(batch, audio, targets, stamp)?;
-    // A retry must not splice evidence by display name or by comparison rank.
-    if source.previous
-        && source.stamp == report.stamp
-        && let Some(error) = &report.error
-    {
-        return Err(format!("{error} Showing the previous check."));
     }
     Ok(report)
 }
 
 fn summarize(
-    batch: Comparison,
+    mut batch: Comparison,
     audio: String,
     targets: &[Target],
     stamp: Vec<u8>,
 ) -> Result<Report, String> {
     let mut previews = vec![];
     let mut hints = vec![];
+    let source_summary = batch.searched().then(|| batch.source_summary());
+    let incomplete = batch.report.attempts.iter().any(|a| a.result.is_err());
     let mut error = None;
     for file in batch.candidates {
         let tag = targets::hint(&batch.reference, &file.path);
@@ -320,11 +441,17 @@ fn summarize(
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let source = if file.embedded {
-            format!("Embedded · {name}")
-        } else {
-            file.path.display().to_string()
+        let mut source = match file.origin {
+            Origin::Embedded(_) => format!("Embedded · {name}"),
+            Origin::File => file.path.display().to_string(),
+            Origin::Download => String::new(),
         };
+        for label in file.sources {
+            if !source.is_empty() {
+                source.push_str(" · ");
+            }
+            source.push_str(&label);
+        }
         let language = tag.label();
         let assessment = match file.result {
             Ok(a) => a,
@@ -338,7 +465,9 @@ fn summarize(
                 continue;
             }
         };
-        hints.push((tag, name));
+        if file.origin != Origin::Download {
+            hints.push((tag, name));
+        }
         let alignment = assessment.alignment();
         let timing = match alignment {
             Alignment::Unchanged => "No shift proposed".into(),
@@ -392,19 +521,57 @@ fn summarize(
             cues,
         });
     }
-    let results: Vec<_> = targets
+    // Identical text can carry different language tags at each source.
+    for attempt in &batch.report.attempts {
+        if let Ok(services::Outcome::Track(track)) = &attempt.result {
+            let tag = if track.bilingual {
+                targets::Hint::Tagged(Target::Bilingual)
+            } else {
+                targets::language_hint(&track.language.to_lowercase())
+            };
+            hints.push((tag, track.label(attempt.source)));
+        }
+    }
+    let mut results: Vec<_> = targets
         .iter()
         .map(|target| target.outcome(&hints))
-        .filter(|result| error.is_none() || result.verdict != Verdict::Missing)
         .collect();
+    if incomplete {
+        error.get_or_insert_with(|| "Subtitle search incomplete. Check source details.".into());
+    } else if error.is_none() {
+        let missing: BTreeSet<_> = results
+            .iter()
+            .filter(|result| result.verdict == Verdict::Missing)
+            .flat_map(|result| result.target.languages())
+            .filter_map(|lang| lang.split('-').next())
+            .collect();
+        if batch.report.attempts.iter().any(|a| {
+            matches!(a.result, Ok(services::Outcome::Listings(_)))
+                && missing.contains(a.language.as_str())
+        }) {
+            error = Some(
+                "Plex offers are listings only. Add a text subtitle or try a direct provider."
+                    .into(),
+            );
+            batch.report.retry_listings(&missing);
+        }
+    }
+    if error.is_some() {
+        results.retain(|result| result.verdict != Verdict::Missing);
+    }
+    let source_retry = (error.is_some() && source_summary.is_some())
+        .then(|| serde_json::to_vec(&batch.report))
+        .transpose()
+        .map_err(|err| err.to_string())?;
     Ok(Report {
         stamp,
-        audio,
+        source_summary,
+        source_retry,
         error,
-        results: serde_json::to_string(&results).map_err(|err| err.to_string())?,
-        previews: (!previews.is_empty())
-            .then(|| serde_json::to_vec(&previews))
-            .transpose()
-            .map_err(|err| err.to_string())?,
+        evidence: Some(Checked {
+            audio,
+            results: serde_json::to_string(&results).map_err(|err| err.to_string())?,
+            previews,
+        }),
     })
 }

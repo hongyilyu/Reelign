@@ -764,6 +764,9 @@ impl Library {
             .when_some(edition.audio.as_ref(), |el, audio| {
                 el.child(note(audio.clone()))
             })
+            .when_some(edition.source_summary.as_ref(), |el, summary| {
+                el.child(note(summary.clone()))
+            })
             .when_some(edition.error.as_ref(), |el, error| {
                 el.child(div().text_color(rgb(WARNING)).child(error.clone()))
             })

@@ -141,6 +141,8 @@ pub struct Edition {
     pub has_preview: bool,
     /// Audio stream used as the timing reference.
     pub audio: Option<String>,
+    /// Last completed source attempts, including read-only Plex listings.
+    pub source_summary: Option<String>,
 }
 
 /// Target-specific conclusion of a read-only check.

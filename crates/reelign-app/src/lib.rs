@@ -6,6 +6,7 @@ mod catalog;
 mod comparison;
 mod discovery;
 mod review;
+mod services;
 pub use reelign_core::Section;
 pub use review::Review;
 mod export;
@@ -27,7 +28,7 @@ use tokio::{
 pub use catalog::{
     Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Target, Verdict,
 };
-pub use comparison::{Assessment, Candidate, Comparison, Evidence};
+pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
 pub use reelign_core::{Alignment, Cue, EditionState, Fit, ItemStatus, LibraryRoot, ReviewReason};
 pub use video::Video;
 
@@ -73,7 +74,13 @@ fn data_dir() -> io::Result<PathBuf> {
 
 fn application(dir: PathBuf, worker: bool) -> laravel::Result<Application> {
     std::fs::create_dir_all(&dir)?;
+    let library = worker.then(|| services::LibrarySources::load(&dir));
     Application::configure()
+        .with_services(move |app| {
+            if let Some(library) = library {
+                app.instance(library);
+            }
+        })
         // A desktop launch must not pick up a web project's .env in the current directory.
         .replace_env(Env::default())
         .with_config(move |config, _| {
@@ -158,14 +165,18 @@ fn respond(reply: oneshot::Sender<Snapshot>, result: Snapshot, wake: &Notify) {
 // transaction during directory traversal.
 async fn update_folders(lock: Arc<Mutex<PathBuf>>, command: Command) -> Snapshot {
     let path = lock.lock().await;
-    let _guard = try_lock(File::create(&*path)?)?.ok_or(Error::Invalid(
+    let guard = try_lock(File::create(&*path)?)?.ok_or(Error::Invalid(
         "Another window is updating folders. Try again when it finishes.",
     ))?;
-    catalog::execute(command).await
+    let result = catalog::execute(command).await;
+    // A concurrently spawned decoder can inherit the descriptor until exec.
+    let _ = guard.unlock();
+    result
 }
 
 /// Catalog commands and a separate lane for potentially slow filesystem scans.
 pub struct Backend {
+    sources: Arc<Result<Option<services::Sources>, services::Failure>>,
     requests: mpsc::Sender<Request>,
     runtime: Runtime,
 }
@@ -186,6 +197,7 @@ impl Backend {
             .worker_threads(1)
             .enable_all()
             .build()?;
+        let sources = Arc::new(services::Sources::load(&dir));
         let (requests, mut inbox) = mpsc::channel::<Request>(8);
         runtime.spawn(async move {
             let folders = Arc::new(Mutex::new(dir.join("folders.lock")));
@@ -238,7 +250,11 @@ impl Backend {
                 }
             }
         });
-        Ok(Self { requests, runtime })
+        Ok(Self {
+            requests,
+            runtime,
+            sources,
+        })
     }
 
     /// Compare local subtitles against a trusted reference without modifying any files.

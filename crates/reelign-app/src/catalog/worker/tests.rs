@@ -71,7 +71,7 @@ async fn launch_failure_only_recovers_unowned_checks() -> Result<(), Error> {
         let current = execute(Command::List).await?;
         assert_eq!(current.items[0].editions[0].state, EditionState::Checking);
         assert_eq!(current.items[1].editions[0].state, EditionState::Queued);
-        drop(active);
+        active.unlock()?;
         block_launch(
             &lock,
             &pending_requests().await?,
@@ -175,7 +175,11 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
     fs::write(&reference, "1\n00:00:00,000 --> 00:00:01,000\nHello\n")?;
     fs::copy(&reference, &good)?;
     fs::write(&bad, "broken")?;
-    let batch = crate::comparison::compare(reference.clone(), vec![good.clone(), bad.clone()])?;
+    let mut batch = crate::comparison::compare(reference.clone(), vec![good.clone(), bad.clone()])?;
+    use crate::services::{Outcome as Remote, Report, Source};
+    batch
+        .report
+        .record(Source::PlexSearch, "en", Ok(Remote::Listings(1)));
     let report = summarize(
         batch,
         "audio".into(),
@@ -183,14 +187,16 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
         vec![],
     )?;
     assert!(report.error.is_some());
-    let results = serde_json::from_str::<Vec<Outcome>>(&report.results)?;
+    let saved: Report = serde_json::from_slice(&report.source_retry.ok_or("missing retry")?)?;
+    assert!(matches!(saved.attempts[0].result, Ok(Remote::Listings(1))));
+    let evidence = report.evidence.ok_or("missing evidence")?;
+    let results = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
     assert_eq!(results.len(), 1);
     assert_eq!(
         (results[0].target, results[0].verdict),
         (Target::English, Verdict::Review)
     );
-    let previews =
-        serde_json::from_slice::<Vec<Preview>>(&report.previews.ok_or("missing previews")?)?;
+    let previews = evidence.previews;
     assert_eq!(previews.len(), 2);
     assert_eq!(previews.iter().flat_map(|p| &p.cues).count(), 1);
     Ok(())
@@ -203,6 +209,8 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
     let video = media.path().join("Film.mp4");
     fs::write(&video, b"original")?;
     let mut source = Source {
+        lookup: None,
+        retry: None,
         previous: false,
         stamp: inputs::current(&video)?.stamp,
         video,
@@ -244,15 +252,23 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     let inputs = super::inputs::current(&video)?;
     assert_eq!(inputs.candidates, std::slice::from_ref(&srt));
     let source = super::Source {
+        lookup: None,
+        retry: None,
         previous: false,
         stamp: inputs.stamp,
         video,
     };
-    let report = super::analyze(&source, &[Target::English]).await?;
+    let report = super::analyze(
+        &source,
+        &[Target::English],
+        &super::LibrarySources::load(root),
+    )
+    .await?;
     assert!(report.error.is_none());
-    let results = serde_json::from_str::<Vec<Outcome>>(&report.results)?;
+    let evidence = report.evidence.ok_or("missing evidence")?;
+    let results = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
     assert_eq!(results[0].verdict, Verdict::Review);
-    let previews = serde_json::from_slice::<Vec<Preview>>(&report.previews.ok_or("no preview")?)?;
+    let previews = evidence.previews;
     assert_eq!(previews.len(), 1);
     assert!(previews[0].detail.contains("Detected speech"));
     assert_eq!(previews[0].cues.len(), 36);
@@ -291,4 +307,125 @@ async fn lock_access_failure_reports_queued_work_without_taking_claims() -> Resu
         Ok::<_, Error>(())
     })
     .await
+}
+
+#[test]
+fn provider_queries_require_one_consistent_catalog_identity() {
+    let lookup = |file: &str, season, episode, ambiguous| {
+        super::identity(
+            file.as_ref(),
+            "Harbor (2022)".into(),
+            season,
+            episode,
+            ambiguous,
+        )
+    };
+    let movie = lookup("Harbor (2022).mp4", None, None, false);
+    assert_eq!(
+        movie,
+        Some(crate::services::Lookup {
+            title: "Harbor".into(),
+            year: Some(2022),
+            episode: None
+        })
+    );
+    assert_eq!(
+        lookup("E03.mkv", Some(2), Some(3), false).and_then(|l| l.episode),
+        Some((2, 3))
+    );
+    assert!(lookup("E03.mkv", None, Some(3), false).is_none());
+    assert!(lookup("Extra.mkv", Some(2), None, false).is_none());
+    assert!(lookup("S01E03.mkv", Some(2), Some(3), false).is_none());
+    assert!(lookup("S02E03-E04.mkv", Some(2), Some(3), false).is_none());
+    assert!(lookup("Harbor.S02E03.mkv", Some(2), Some(3), true).is_none());
+}
+
+#[tokio::test]
+async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    let preview = Preview {
+        source: "Old.en.srt".into(),
+        detail: "English".into(),
+        cues: vec![super::Line {
+            original: 50..500,
+            proposed: None,
+            text: "previous".into(),
+        }],
+    };
+    let id = app.scope(async || {
+        let id = queue_pair(media.path()).await?;
+        let previous = serde_json::to_vec(&[&preview])?;
+        db::query!("UPDATE editions SET state = 'done', previews = {previous}, audio = 'first', results = '[]' WHERE id = {id}").update().await?;
+        db::query!("UPDATE preferences SET check_version = 2").update().await?;
+        Ok::<_,Error>(id)
+    }).await?;
+    drop(app);
+    media.close()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let list = execute(Command::List).await?;
+        assert_eq!(list.items[0].editions[0].state, EditionState::Idle);
+        assert_eq!(list.items[1].editions[0].state, EditionState::Queued);
+        assert_eq!(crate::catalog::inspect(id).await?, [preview]);
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[test]
+fn listings_and_incomplete_sources_cannot_prove_a_missing_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::{Failure, Outcome as Remote, Source};
+    for result in [
+        Ok(Remote::Listings(1)),
+        Err(Failure::Throttled(u64::MAX)),
+        Err(Failure::Expired),
+        Err(Failure::Unavailable),
+        Ok(Remote::Empty),
+    ] {
+        let empty = matches!(result, Ok(Remote::Empty));
+        let mut batch = crate::Comparison::empty("Film.mp4".into());
+        batch.report.record(Source::PlexSearch, "en", result);
+        let report = summarize(batch, "audio".into(), &[Target::English], vec![])?;
+        let evidence = report.evidence.ok_or("missing evidence")?;
+        let outcomes = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+        assert_eq!(report.error.is_none(), empty);
+        assert!(evidence.previews.is_empty());
+        if empty {
+            assert_eq!(outcomes[0].verdict, Verdict::Missing);
+        } else {
+            assert!(outcomes.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn listings_block_only_the_requested_languages_without_usable_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::{Outcome as Remote, Source};
+    for (lang, target, blocked) in [
+        ("en", Target::French, false),
+        ("fr", Target::French, true),
+        ("zh", Target::Traditional, true),
+        ("zh", Target::Bilingual, true),
+    ] {
+        let mut batch = crate::Comparison::empty("Film.mp4".into());
+        batch
+            .report
+            .record(Source::PlexSearch, lang, Ok(Remote::Listings(1)));
+        let report = summarize(batch, "audio".into(), &[target], vec![])?;
+        assert_eq!(report.error.is_some(), blocked);
+        assert_eq!(report.source_retry.is_some(), blocked);
+        let evidence = report.evidence.ok_or("missing evidence")?;
+        let outcomes = serde_json::from_str::<Vec<Outcome>>(&evidence.results)?;
+        if blocked {
+            assert!(outcomes.is_empty());
+        } else {
+            assert_eq!(outcomes[0].verdict, Verdict::Missing);
+        }
+    }
+    Ok(())
 }

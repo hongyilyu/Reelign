@@ -43,7 +43,7 @@ pub(super) fn explanation(a: &Assessment) -> String {
         return "Review · The section shifts are uncertain. Adjust all lines together or try another SRT.".into();
     }
     format!(
-        "{} Try a manual shift or add another SRT.",
+        "{} Try a manual shift or add another subtitle.",
         proposal(a.alignment())
     )
 }
@@ -68,7 +68,8 @@ impl Library {
         if matches!(current.save, Save::Pending { .. }) {
             return;
         }
-        let Ok(a) = &mut comparison.candidates[current.candidate].result else {
+        let Ok(a) = &mut std::sync::Arc::make_mut(comparison).candidates[current.candidate].result
+        else {
             return;
         };
         let Some(review) = &mut a.review else { return };
@@ -96,10 +97,19 @@ impl Library {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> (Div, String) {
-        let mut header = file_header("SRT", &candidate.path).min_h(px(41.));
+        let mut header = file_header("Subtitle", &candidate.path).min_h(px(41.));
         let Ok(a) = &candidate.result else {
             return (header, "Cannot read this file.".into());
         };
+        if a.script.is_some() {
+            return (
+                div()
+                    .child(header)
+                    .child(div().mt_2().child(summary(candidate))),
+                "ASS/SSA is read-only. Check styling and timed effects in the original script."
+                    .into(),
+            );
+        }
         let (label, valid, hint) = if let Some(review) = &a.review {
             let status = review.validate(&a.cues);
             let valid = status.is_ok();
@@ -122,10 +132,9 @@ impl Library {
                 a.alignment(),
                 Alignment::Offset(_) | Alignment::Drift { .. }
             );
-            let hint = format!(
-                "{} entries · Scroll with ↑ ↓ or press Esc to return.",
-                a.cues.len()
-            );
+            let count = a.cues.len();
+            let noun = if count == 1 { "entry" } else { "entries" };
+            let hint = format!("{count} {noun} · Scroll with ↑ ↓ or press Esc to return.");
             ("Save synced copy", valid, hint)
         };
         if valid {

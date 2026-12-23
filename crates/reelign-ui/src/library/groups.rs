@@ -172,6 +172,7 @@ mod tests {
                 state: EditionState::Checked,
                 error: None,
                 audio: None,
+                source_summary: None,
                 has_preview: true,
                 results: [Target::English, Target::Bilingual]
                     .map(|target| Outcome {

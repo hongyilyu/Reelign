@@ -10,6 +10,7 @@ pub(super) fn render(
     video: Option<&Video>,
     error: Option<&str>,
     compact: bool,
+    has_sources: bool,
     cx: &mut Context<Library>,
 ) -> Div {
     let pick = |action: Stateful<Div>, role| {
@@ -25,9 +26,9 @@ pub(super) fn render(
         let found = video.found_count();
         let choose = pick(
             if found > 0 {
-                secondary_button("candidates", "Add SRTs")
+                secondary_button("candidates", "Add subtitles")
             } else {
-                button("candidates", "Choose SRTs")
+                button("candidates", "Choose subtitles")
             },
             FileRole::Candidates,
         );
@@ -49,7 +50,10 @@ pub(super) fn render(
                         })),
                 )
             })
-            .child(choose);
+            .child(choose)
+            .when(has_sources, |actions| {
+                actions.child(super::search_button(false, cx))
+            });
         let tracks = div()
             .flex()
             .items_center()
@@ -80,13 +84,17 @@ pub(super) fn render(
                 )
             });
         let (title, description) = match found {
+            0 if has_sources => (
+                "No matching local subtitles found".to_owned(),
+                "Choose a file or search your configured sources.",
+            ),
             0 => (
                 "No matching subtitles found".to_owned(),
-                "Checked this folder, Subs, Subtitles and supported embedded text tracks. Choose an SRT from another location.",
+                "Checked this folder, Subs, Subtitles and supported embedded text tracks. Choose a subtitle from another location.",
             ),
             n => (
                 format!("Found {n} subtitle{}", if n == 1 { "" } else { "s" }),
-                "Choose the dialogue track to check these subtitles against, or add more SRTs.",
+                "Choose the dialogue track to check these subtitles against, or add more subtitles.",
             ),
         };
         div()

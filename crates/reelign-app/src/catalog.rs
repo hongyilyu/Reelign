@@ -1,7 +1,7 @@
 mod inputs;
 mod model;
-mod scan;
-mod targets;
+pub(super) mod scan;
+pub(super) mod targets;
 mod worker;
 
 use std::{
@@ -20,10 +20,16 @@ pub use targets::Target;
 pub(crate) use worker::{prepare_worker, supervise};
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 2;
+const CHECK_VERSION: i64 = 3;
+const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn refresh_version() -> laravel::Result<()> {
     let mut tx = db::begin().await?;
+    let preserve = tx
+        .query("SELECT check_version FROM preferences")
+        .scalar::<i64>()
+        .await?
+        == Some(LOCAL_PREVIEW_VERSION);
     if db::query!(
         tx,
         "UPDATE preferences SET check_version = {CHECK_VERSION}
@@ -33,9 +39,10 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
     .await?
         > 0
     {
-        tx.query(
+        db::query!(tx,
             "UPDATE editions SET generation = generation + 1, error = NULL,
-            audio = NULL, results = NULL, previews = NULL,
+            audio = CASE WHEN {preserve} THEN audio END, results = NULL,
+            previews = CASE WHEN {preserve} THEN previews END, source_retry = NULL, source_summary = NULL,
             state = CASE WHEN state IN ('queued','checking') THEN 'queued'
                 WHEN state = 'paused' THEN 'paused' ELSE 'idle' END",
         )
@@ -94,7 +101,7 @@ pub(super) async fn execute(command: Command) -> Snapshot {
             {
                 tx.query(
                     "UPDATE editions SET generation = generation + 1, state = 'idle',
-                    error = NULL, results = NULL",
+                    error = NULL, results = NULL, source_retry = NULL, source_summary = NULL",
                 )
                 .update()
                 .await?;
@@ -268,28 +275,39 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
             ),
         );
     }
-    for (file, stamp) in inventory.files {
+    for (file, inputs) in inventory.files {
+        let stamp = &inputs.stamp;
         let title = file.title;
         let season = file.season.map(i64::from);
         let episode = file.episode.map(i64::from);
         let ambiguous = file.ambiguous;
         if let Some((id, old, has_evidence)) = existing.get(&file.path) {
-            let changed = *old != stamp;
+            let changed = old != stamp;
             let policy = if *has_evidence {
                 inputs::VideoPolicy::RequireMatch
             } else {
                 inputs::VideoPolicy::RefreshUnchecked
             };
-            if changed && inputs::check_sources(old, &stamp, policy).is_err() {
+            if changed && inputs::check_sources(old, &inputs, policy).is_err() {
                 continue;
             }
             let id = *id;
             db::query!(
                 tx,
+                "UPDATE editions SET unavailable = 0 WHERE id = {id} AND unavailable = 1"
+            )
+            .update()
+            .await?;
+            db::query!(
+                tx,
                 "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
-                ambiguous = {ambiguous}, unavailable = 0 WHERE id = {id} AND (unavailable = 1
-                OR title != {title} OR season IS NOT {season} OR episode IS NOT {episode}
-                OR ambiguous != {ambiguous})"
+                ambiguous = {ambiguous}, generation = generation + 1,
+                state = CASE WHEN state IN ('queued','checking') THEN 'queued'
+                    WHEN state = 'paused' THEN 'paused' ELSE 'idle' END,
+                results = NULL, previews = NULL, audio = NULL, error = NULL,
+                source_retry = NULL, source_summary = NULL
+                WHERE id = {id} AND (title != {title} OR season IS NOT {season}
+                OR episode IS NOT {episode} OR ambiguous != {ambiguous})"
             )
             .update()
             .await?;
@@ -297,7 +315,8 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                 db::query!(
                     tx,
                     "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1,
-                    state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL
+                    state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL,
+                    source_retry = NULL, source_summary = NULL
                     WHERE id = {id}"
                 )
                 .update()
@@ -342,7 +361,7 @@ async fn snapshot() -> Snapshot {
         .await?
         .ok_or(Error::Invalid("No subtitle preferences found."))?;
     catalog.targets = serde_json::from_str(&targets)?;
-    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, previews IS NOT NULL AS has_preview
+    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, previews IS NOT NULL AS has_preview
         FROM editions ORDER BY path").select().await?;
     tx.commit().await?;
 
@@ -374,12 +393,15 @@ async fn snapshot() -> Snapshot {
                 editions: vec![],
             });
         let state = row.try_get::<String>("state")?;
-        let results = row
+        let mut results = row
             .try_get::<Option<String>>("results")?
             .map(|json| serde_json::from_str::<Vec<Outcome>>(&json))
             .transpose()?
             .unwrap_or_default();
         let unavailable = row.try_get::<bool>("unavailable")?;
+        if unavailable || state != "done" {
+            results.retain(|r| r.verdict != Verdict::Missing);
+        }
         catalog.active |= !unavailable && matches!(state.as_str(), "queued" | "checking");
         catalog.paused |= !unavailable && state == "paused";
         item.editions.push(Edition {
@@ -400,6 +422,7 @@ async fn snapshot() -> Snapshot {
             has_preview: row.try_get("has_preview")?,
             error: row.try_get("error")?,
             audio: row.try_get("audio")?,
+            source_summary: row.try_get("source_summary")?,
         });
     }
     catalog.items = items.into_values().collect();

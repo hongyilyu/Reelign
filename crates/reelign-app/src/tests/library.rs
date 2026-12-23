@@ -718,3 +718,48 @@ fn rescan_before_first_success_preserves_known_subtitles() -> Result<(), Error> 
     assert_eq!(backend.send(Command::Rescan(root))?, queued);
     Ok(())
 }
+
+#[test]
+fn styled_sidecars_share_the_inventory_fingerprint_and_disconnect_protection() -> Result<(), Error>
+{
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let root = media.path();
+    let sub = root.join("Subs");
+    fs::create_dir(&sub)?;
+    let video = root.join("Film.mkv");
+    fs::write(&video, [])?;
+    fs::write(root.join("Film 2.mkv"), [])?;
+    fs::write(root.join("Film 2.en.ass"), [])?;
+    fs::write(root.join("._Film.ass"), [])?;
+    let local = root.join("Film.en.ass");
+    let nearby = sub.join("Film.en.SSA");
+    fs::write(&local, [])?;
+    fs::write(&nearby, [])?;
+    assert_eq!(
+        crate::discovery::nearby(&video),
+        [local.clone(), nearby.clone()]
+    );
+    let backend = Backend::start_in(data.path().into())?;
+    let catalog = backend.send(Command::Add(vec![root.into()]))?;
+    let folder = catalog.roots[0].id;
+    for file in [local, nearby] {
+        fs::remove_file(&file)?;
+        for _ in 0..2 {
+            let checked = backend.send(Command::Rescan(folder))?;
+            for edition in checked.items.iter().flat_map(|item| &item.editions) {
+                assert_eq!(edition.unavailable, edition.path == video);
+            }
+        }
+        fs::write(file, [])?;
+        let reconnected = backend.send(Command::Rescan(folder))?;
+        assert!(
+            reconnected
+                .items
+                .iter()
+                .flat_map(|item| &item.editions)
+                .all(|e| !e.unavailable)
+        );
+    }
+    Ok(())
+}

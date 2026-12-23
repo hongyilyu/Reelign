@@ -344,6 +344,7 @@ fn section_review_requires_explicit_export_and_preserves_every_line() -> Result<
         Some(cues[52].timing.start + 2500)
     );
     let a = Assessment {
+        script: None,
         timing: Err(ReviewReason::SpeechMismatch),
         cues,
         review: Some(r),
@@ -394,6 +395,7 @@ fn only_speech_verified_text_can_guide_another_track() -> Result<(), Box<dyn Err
     let mut a = Assessment {
         cues,
         timing: Err(ReviewReason::SpeechMismatch),
+        script: None,
         review: None,
     };
     assert!(super::text_guide(&a).is_none());
@@ -417,5 +419,70 @@ fn only_speech_verified_text_can_guide_another_track() -> Result<(), Box<dyn Err
         .map(|s| (s.first, s.shift_ms))
         .collect();
     assert_eq!(shifts, [(0, -2700), (72, -4200)]);
+    Ok(())
+}
+
+#[test]
+fn styled_track_keeps_its_script_next_to_a_malformed_file() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let [reference, valid, broken] = ["ref.srt", "good.SsA", "bad.ass"].map(|s| dir.path().join(s));
+    fs::write(&reference, subtitles(1000, 0, "Reference"))?;
+    let script = "\u{feff}[Events]\r\nFormat: Start, End, Text\r\nDialogue: 0:00:00.02,0:00:03.00,{\\i1}A, B\r\n";
+    fs::write(&valid, script)?;
+    fs::write(&broken, format!("{script}Dialogue: bad"))?;
+    let batch = compare(&reference, &[&broken, &valid])?;
+    assert_eq!(batch.candidates.len(), 2);
+    let good = batch.candidates[0]
+        .result
+        .as_ref()
+        .map_err(String::as_str)?;
+    assert_eq!(good.script.as_deref(), Some(script));
+    assert_eq!(good.cues[0].timing, 20..3000);
+    assert!(batch.candidates[1].result.is_err());
+    Ok(())
+}
+
+#[test]
+fn bom_marked_styled_files_preserve_unicode_and_reject_broken_encodings()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let [reference, ass, ssa, truncated, unpaired, srt] = [
+        "ref.srt",
+        "le.ass",
+        "be.ssa",
+        "odd.ass",
+        "surrogate.ssa",
+        "utf16.srt",
+    ]
+    .map(|s| dir.path().join(s));
+    fs::write(&reference, subtitles(1000, 0, "Reference"))?;
+    let script = "\u{feff}[Events]\r\nFormat: Start, End, Text\r\nDialogue: 0:00:01.23,0:00:04.56,{\\i1}夜, 🌙\\NLine 2\r\n";
+    let le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<u8> = script.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    fs::write(&ass, &le)?;
+    fs::write(&ssa, &be)?;
+    fs::write(&truncated, &le[..le.len() - 1])?;
+    fs::write(&unpaired, [be.as_slice(), &[0xd8, 0]].concat())?;
+    fs::write(
+        &srt,
+        "\u{feff}1\n00:00:00,000 --> 00:00:01,000\nText\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let batch = compare(&reference, &[&truncated, &ass, &unpaired, &ssa, &srt])?;
+    assert_eq!(batch.candidates.len(), 5);
+    for file in &batch.candidates {
+        if file.path == ass || file.path == ssa {
+            let a = file.result.as_ref().map_err(String::as_str)?;
+            assert_eq!(a.script.as_deref(), Some(script));
+            assert_eq!(a.cues[0].text, r"{\i1}夜, 🌙\NLine 2");
+            assert_eq!(a.cues[0].timing, 1230..4560);
+        } else {
+            assert!(file.result.is_err());
+        }
+    }
+    assert_eq!(fs::read(&ass)?, le);
+    assert_eq!(fs::read(&ssa)?, be);
     Ok(())
 }

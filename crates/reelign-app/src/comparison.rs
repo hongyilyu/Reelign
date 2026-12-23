@@ -5,9 +5,11 @@ use std::{
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use super::{Alignment, Cue, Fit, ReviewReason, discovery::Name, review::Guide};
+use crate::services::{Failure, Outcome, Report};
 use reelign_core::{SpeechFit, SpeechTrack};
 
 #[cfg(test)]
@@ -18,21 +20,47 @@ pub(super) const FILE_LIMIT: u64 = 4 * MIB;
 pub(super) const COMPARISON_LIMIT: u64 = 16 * MIB;
 
 /// Timing evidence for the selected files, with no automatic winner.
-#[derive(Debug)]
+#[derive(Clone)]
 pub struct Comparison {
+    speech: Option<Arc<Analysis>>,
+    pub(crate) report: Report,
+    /// A failed local analysis can be retried with the downloaded tracks.
+    pub analysis_error: Option<String>,
     /// The selected video or subtitle reference.
     pub reference: PathBuf,
     /// File results in evidence order, preserving selection order within ties.
     pub candidates: Vec<Candidate>,
 }
 
+impl std::fmt::Debug for Comparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Comparison")
+            .field("reference", &self.reference)
+            .field("candidates", &self.candidates)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How to interpret a candidate's path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A readable local file.
+    File,
+    /// An extracted text track with its container stream index.
+    Embedded(u32),
+    /// A display name for an in-memory download.
+    Download,
+}
+
 /// The outcome for one selected subtitle file.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Candidate {
-    /// The first selected path to this file.
+    /// Local path or a display name derived from the local video.
     pub path: PathBuf,
-    /// Whether the displayed name represents a stream inside the selected video.
-    pub embedded: bool,
+    /// Where the bytes were read.
+    pub origin: Origin,
+    /// Provider and file identifiers, including duplicates matching local cues.
+    pub sources: Vec<String>,
     /// Timing evidence or the reason this file could not be assessed.
     pub result: Result<Assessment, String>,
 }
@@ -63,12 +91,14 @@ impl Evidence {
 }
 
 /// The proposed timing map or reason for review, alongside the original subtitles.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Assessment {
     /// Timing relative to the reference.
     pub timing: Result<Evidence, ReviewReason>,
     /// Original candidate times and text in authored order.
     pub cues: Vec<Cue>,
+    /// Read-only ASS/SSA script, including styles, comments and event metadata.
+    pub script: Option<String>,
     /// Optional human-only adjustments, separate from automatic timing.
     pub review: Option<crate::Review>,
 }
@@ -85,7 +115,11 @@ pub(super) fn compare(reference: PathBuf, paths: Vec<PathBuf>) -> Result<Compari
     let mut remaining = COMPARISON_LIMIT;
     let reference_error = |err| format!("Cannot read reference {} ({err})", reference.display());
     let (file, id) = open_subtitle(&reference).map_err(reference_error)?;
-    let times = timings(&read_subtitle(file, &mut remaining).map_err(reference_error)?);
+    let times = timings(
+        &read_subtitle(&reference, file, &mut remaining)
+            .map_err(reference_error)?
+            .cues,
+    );
 
     let mut batch = compare_files(reference, id, paths, &mut remaining, |candidate| {
         reelign_core::assess(&times, candidate).map(Evidence::Subtitles)
@@ -106,24 +140,26 @@ pub(super) fn from_speech(
     let assess = |candidate: &[Range<u32>]| track.assess(candidate).map(Evidence::Speech);
     let mut remaining = COMPARISON_LIMIT;
     let mut batch = compare_files(video.path().to_owned(), id, paths, &mut remaining, assess);
-    for (path, bytes) in extra.files {
+    for (index, path, bytes) in extra.files {
         if stop.is_cancelled() {
             break;
         }
         let result = bytes
-            .and_then(|bytes| parse(&bytes, &mut remaining).map_err(|e| e.to_string()))
-            .map(|cues| {
+            .and_then(|bytes| parse(&path, &bytes, &mut remaining).map_err(|e| e.to_string()))
+            .map(|Parsed { cues, script }| {
                 let timing = assess(&timings(&cues));
                 Assessment {
                     timing,
                     cues,
+                    script,
                     review: None,
                 }
             });
         batch.candidates.push(Candidate {
             path,
             result,
-            embedded: true,
+            origin: Origin::Embedded(index),
+            sources: vec![],
         });
     }
     // Only speech-verified streams can guide a rejected text track. A track
@@ -131,7 +167,7 @@ pub(super) fn from_speech(
     let mut guides: Vec<_> = batch
         .candidates
         .iter()
-        .filter(|c| c.embedded)
+        .filter(|c| matches!(c.origin, Origin::Embedded(_)))
         .filter_map(|c| c.result.as_ref().ok())
         .filter_map(text_guide)
         .collect();
@@ -144,23 +180,43 @@ pub(super) fn from_speech(
             .then_with(|| a.ends.cmp(&b.ends))
             .then_with(|| a.label.cmp(&b.label))
     });
+    let analysis = Analysis {
+        track,
+        guides,
+        duration: video.duration_ms,
+    };
     for file in &mut batch.candidates {
         if stop.is_cancelled() {
             break;
         }
-        if let Ok(a) = &mut file.result
-            && let Err(reason) = a.timing
-            && reason != ReviewReason::EpisodeMismatch
-        {
-            if guides.is_empty() && reason == ReviewReason::SpeechMismatch {
-                a.review = crate::Review::speech(&a.cues, &track, video.duration_ms);
-            }
-            a.review
-                .get_or_insert_with(|| crate::Review::new(&a.cues, &guides, video.duration_ms));
+        if let Ok(a) = &mut file.result {
+            analysis.prepare_review(a);
         }
     }
     sort(&mut batch.candidates);
+    batch.speech = Some(Arc::new(analysis));
     batch
+}
+
+struct Analysis {
+    track: SpeechTrack,
+    guides: Vec<Guide>,
+    duration: Option<u32>,
+}
+
+impl Analysis {
+    fn prepare_review(&self, a: &mut Assessment) {
+        if a.script.is_none()
+            && let Err(reason) = a.timing
+            && reason != ReviewReason::EpisodeMismatch
+        {
+            if self.guides.is_empty() && reason == ReviewReason::SpeechMismatch {
+                a.review = crate::Review::speech(&a.cues, &self.track, self.duration);
+            }
+            a.review
+                .get_or_insert_with(|| crate::Review::new(&a.cues, &self.guides, self.duration));
+        }
+    }
 }
 
 fn text_guide(a: &Assessment) -> Option<Guide> {
@@ -195,27 +251,34 @@ fn compare_files(
     for path in paths {
         let result = match open_subtitle(&path) {
             Ok((_, id)) if !seen_files.insert(id) => continue,
-            Ok((file, _)) => read_subtitle(file, remaining).map(|cues| {
-                let timing = if name.conflicts(&Name::parse(&path)) {
-                    Err(ReviewReason::EpisodeMismatch)
-                } else {
-                    assess(&timings(&cues))
-                };
-                Assessment {
-                    timing,
-                    cues,
-                    review: None,
-                }
-            }),
+            Ok((file, _)) => {
+                read_subtitle(&path, file, remaining).map(|Parsed { cues, script }| {
+                    let timing = if name.conflicts(&Name::parse(&path)) {
+                        Err(ReviewReason::EpisodeMismatch)
+                    } else {
+                        assess(&timings(&cues))
+                    };
+                    Assessment {
+                        timing,
+                        cues,
+                        script,
+                        review: None,
+                    }
+                })
+            }
             Err(err) => Err(err),
         };
         candidates.push(Candidate {
             path,
-            embedded: false,
+            origin: Origin::File,
+            sources: vec![],
             result: result.map_err(|err| err.to_string()),
         });
     }
     Comparison {
+        speech: None,
+        report: Report::default(),
+        analysis_error: None,
         reference,
         candidates,
     }
@@ -254,14 +317,44 @@ fn open_subtitle(path: &Path) -> io::Result<(File, (u64, u64))> {
     Ok((file, (opened.dev(), opened.ino())))
 }
 
-fn read_subtitle(file: File, remaining: &mut u64) -> io::Result<Vec<Cue>> {
+struct Parsed {
+    pub cues: Vec<Cue>,
+    pub script: Option<String>,
+}
+
+fn read_subtitle(path: &Path, file: File, remaining: &mut u64) -> io::Result<Parsed> {
     let mut input = Vec::new();
     file.take(FILE_LIMIT.min(*remaining) + 1)
         .read_to_end(&mut input)?;
-    parse(&input, remaining)
+    parse(path, &input, remaining)
 }
 
-fn parse(input: &[u8], remaining: &mut u64) -> io::Result<Vec<Cue>> {
+fn decode_script(input: &[u8]) -> io::Result<String> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected a UTF-8 or BOM-marked UTF-16 script",
+        )
+    };
+    let decode = match input {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => {
+            return str::from_utf8(input)
+                .map(str::to_owned)
+                .map_err(|_| invalid());
+        }
+    };
+    let (words, remainder) = input.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(invalid());
+    }
+    char::decode_utf16(words.iter().copied().map(decode))
+        .collect::<Result<String, _>>()
+        .map_err(|_| invalid())
+}
+
+fn parse(path: &Path, input: &[u8], remaining: &mut u64) -> io::Result<Parsed> {
     let bytes = input.len() as u64;
     if bytes > FILE_LIMIT {
         return Err(io::Error::other(format!(
@@ -275,10 +368,144 @@ fn parse(input: &[u8], remaining: &mut u64) -> io::Result<Vec<Cue>> {
             COMPARISON_LIMIT / MIB
         )));
     }
-    let text = str::from_utf8(input)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Expected a UTF-8 subtitle"))?;
-    let cues = reelign_core::parse_srt(text)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let parsed = if crate::discovery::styled(path) {
+        let text = decode_script(input)?;
+        Parsed {
+            cues: reelign_core::parse_ass(&text)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+            script: Some(text),
+        }
+    } else {
+        let text = str::from_utf8(input)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Expected a UTF-8 subtitle"))?;
+        Parsed {
+            cues: reelign_core::parse_srt(text)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+            script: None,
+        }
+    };
     *remaining -= bytes;
-    Ok(cues)
+    Ok(parsed)
+}
+
+impl Comparison {
+    pub(crate) fn empty(reference: PathBuf) -> Self {
+        Self {
+            reference,
+            candidates: vec![],
+            speech: None,
+            report: Report::default(),
+            analysis_error: None,
+        }
+    }
+
+    /// Whether any optional source has been checked for this video.
+    pub fn searched(&self) -> bool {
+        !self.report.attempts.is_empty()
+    }
+
+    /// Explain what each configured service found or why the search is incomplete.
+    pub fn source_summary(&self) -> String {
+        self.report.summary()
+    }
+
+    /// Whether search or local analysis can be retried with the current settings.
+    pub fn retryable(&self) -> bool {
+        self.analysis_error.is_some()
+            || self.report.attempts.iter().any(|a| {
+                matches!(
+                    a.result,
+                    Err(Failure::Unavailable
+                        | Failure::PlexConflict
+                        | Failure::Expired
+                        | Failure::Unmapped
+                        | Failure::InvalidResponse
+                        | Failure::Throttled(_))
+                )
+            })
+    }
+
+    pub(crate) fn attach(&mut self, mut report: Report) {
+        let mut downloads: Vec<_> = self
+            .candidates
+            .extract_if(.., |c| c.origin == Origin::Download)
+            .collect();
+        for candidate in &mut self.candidates {
+            candidate.sources.clear();
+        }
+        for attempt in &mut report.attempts {
+            if let Ok(Outcome::Embedded(index)) = attempt.result {
+                let Some(file) = self
+                    .candidates
+                    .iter_mut()
+                    .find(|c| c.origin == Origin::Embedded(index))
+                else {
+                    attempt.result = Err(Failure::Unmapped);
+                    continue;
+                };
+                file.sources.push(attempt.source.label().to_owned());
+            }
+            let Ok(Outcome::Track(track)) = &attempt.result else {
+                continue;
+            };
+            let label = track.label(attempt.source);
+            let path = self.reference.with_extension(format!(
+                "{}.{}.{}.{}",
+                track.language,
+                attempt.source.label(),
+                track.id,
+                track.extension
+            ));
+            let mut budget = FILE_LIMIT;
+            let Ok(parsed) = parse(&path, track.text.as_bytes(), &mut budget) else {
+                attempt.result = Err(Failure::InvalidResponse);
+                continue;
+            };
+            if let Some(same) = self.candidates.iter_mut().find(|c| {
+                c.result.as_ref().is_ok_and(|a| {
+                    a.cues == parsed.cues
+                        && a.script == parsed.script
+                        && a.timing != Err(ReviewReason::EpisodeMismatch)
+                })
+            }) {
+                same.sources.push(label);
+                continue;
+            }
+            if let Some(i) = downloads.iter().position(|old| {
+                old.sources.contains(&label)
+                    && old
+                        .result
+                        .as_ref()
+                        .is_ok_and(|a| a.cues == parsed.cues && a.script == parsed.script)
+            }) {
+                let mut retained = downloads.swap_remove(i);
+                retained.sources = vec![label];
+                retained.path = path;
+                self.candidates.push(retained);
+                continue;
+            }
+            let Some(analysis) = &self.speech else {
+                attempt.result = Err(Failure::InvalidResponse);
+                continue;
+            };
+            let mut assessment = Assessment {
+                timing: analysis
+                    .track
+                    .assess(&timings(&parsed.cues))
+                    .map(Evidence::Speech),
+                cues: parsed.cues,
+                script: parsed.script,
+                review: None,
+            };
+            analysis.prepare_review(&mut assessment);
+            self.candidates.push(Candidate {
+                path,
+                origin: Origin::Download,
+                sources: vec![label],
+                result: Ok(assessment),
+            });
+        }
+        sort(&mut self.candidates);
+        self.report = report;
+    }
 }

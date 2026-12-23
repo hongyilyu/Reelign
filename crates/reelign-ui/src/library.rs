@@ -73,7 +73,8 @@ impl Library {
                 (path, is_dir)
             });
             view.screen = Screen::Waiting {
-                video: None,
+                previous: Box::new(Screen::setup(None)),
+                activity: "Opening media…",
                 _task: cx.spawn(async move |this, cx| {
                     let (path, is_dir) = resolve.await;
                     let _ = this.update(cx, |view, cx| {

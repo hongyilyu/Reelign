@@ -1,3 +1,5 @@
+mod styled;
+
 use super::detect;
 use crate::{Alignment, Backend, ReviewReason};
 use std::{fs, process::Command};
@@ -141,11 +143,14 @@ fn generated_dialogue() -> Result<(), Box<dyn std::error::Error>> {
     let mixed = rt.block_on(backend.sync_video(open("mixed.mkv")?, vec![root.join("edit.srt")]))?;
     assert_eq!(mixed.candidates.len(), 4);
     let invalid = &mixed.candidates[3];
-    assert!(invalid.embedded && invalid.result.as_ref().is_err_and(|e| e.contains("UTF-8")));
+    assert!(
+        matches!(invalid.origin, crate::Origin::Embedded(_))
+            && invalid.result.as_ref().is_err_and(|e| e.contains("UTF-8"))
+    );
     // The first embedded stream itself needs -2700 ms. Its mapped starts
     // guide the other two copies, without importing that delay into either.
     for (i, file) in mixed.candidates[1..3].iter().enumerate() {
-        assert_eq!(file.embedded, i == 1);
+        assert_eq!(matches!(file.origin, crate::Origin::Embedded(_)), i == 1);
         let a = file.result.as_ref().map_err(String::as_str)?;
         let review = a.review.as_ref().ok_or("no section review")?;
         assert_eq!(
@@ -198,7 +203,7 @@ fn check_embedded(
         panic!("expected exactly one embedded stream")
     };
     let a = file.result.as_ref().map_err(String::as_str)?;
-    assert!(file.embedded);
+    assert!(matches!(file.origin, crate::Origin::Embedded(_)));
     assert!(matches!(a.alignment(), Alignment::Offset(ms) if ms.abs_diff(-2700) <= 100));
     assert_eq!(a.cues[0].text, "<Whispering> Line 1\n对白");
     Ok(())
@@ -221,6 +226,64 @@ async fn unavailable_video_does_not_hide_known_embedded_text()
     };
     let embedded = super::subtitles::read(&video).await;
     assert_eq!(embedded.files.len(), 1);
-    assert!(embedded.files[0].1.is_err());
+    assert!(embedded.files[0].2.is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ffmpeg and ffprobe"]
+fn embedded_mov_text_and_webvtt_keep_milliseconds_and_line_breaks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("source.srt"),
+        "1\n00:00:00,250 --> 00:00:01,750\nExisting text\nLine 2\n",
+    )?;
+    let backend = Backend::start_in(root.join("catalog"))?;
+    let rt = &backend.runtime;
+    for (file, codec) in [("text.mp4", "mov_text"), ("text.mkv", "webvtt")] {
+        assert!(
+            Command::new("ffmpeg")
+                .current_dir(root)
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=s=16x16:r=1:d=2"
+                ])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=8000:cl=mono:d=2",
+                    "-i",
+                    "source.srt"
+                ])
+                .args([
+                    "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:a", "aac", "-c:s",
+                    codec, file
+                ])
+                .status()?
+                .success()
+        );
+        let video = rt.block_on(backend.open_video(root.join(file)))?;
+        assert_eq!(video.found_count(), 1);
+        let batch = rt.block_on(backend.sync_video(video, vec![]))?;
+        let [track] = batch.candidates.as_slice() else {
+            panic!("expected one embedded {codec} track")
+        };
+        assert_eq!(track.origin, crate::Origin::Embedded(2));
+        let candidate = track.result.as_ref().map_err(String::as_str)?;
+        let [cue] = candidate.cues.as_slice() else {
+            panic!("expected one {codec} cue")
+        };
+        assert_eq!(cue.timing, 250..1750);
+        assert_eq!(cue.text, "Existing text\nLine 2");
+        assert!(candidate.script.is_none());
+    }
     Ok(())
 }

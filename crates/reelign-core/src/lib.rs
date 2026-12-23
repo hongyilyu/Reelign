@@ -4,8 +4,10 @@
 
 use std::path::PathBuf;
 
+mod ass;
 mod srt;
 
+pub use ass::{AssError, parse_ass};
 pub use reelign_align::{
     Alignment, Fit, ReviewReason, Section, SpeechFit, SpeechTrack, assess, compare, review_sections,
 };

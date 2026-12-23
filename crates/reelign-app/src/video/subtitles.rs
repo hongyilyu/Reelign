@@ -1,4 +1,4 @@
-//! Optional embedded evidence. A broken stream cannot block local SRTs.
+//! Optional embedded evidence. A broken stream cannot block local files.
 
 use super::{Stream, Video, media_command};
 use crate::{
@@ -8,7 +8,7 @@ use crate::{
 use std::{collections::HashMap, path::PathBuf, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
-type Extracted = (PathBuf, Result<Vec<u8>, String>);
+type Extracted = (u32, PathBuf, Result<Vec<u8>, String>);
 
 #[derive(Default)]
 pub(crate) struct Embedded {
@@ -20,7 +20,7 @@ impl Stream {
     pub(super) fn text_track(&self) -> bool {
         matches!(
             self.codec_name.as_deref(),
-            Some("subrip" | "mov_text" | "webvtt")
+            Some("subrip" | "mov_text" | "webvtt" | "ass" | "ssa")
         )
     }
 }
@@ -39,19 +39,19 @@ pub(super) async fn read(video: &Video) -> Embedded {
     let mut budget = COMPARISON_LIMIT;
     for stream in video.subtitles.iter().filter(|s| s.text_track()) {
         let lang = stream.tags.language().unwrap_or("und");
-        // Re-encoding SubRip strips dialogue such as <Whispering>.
-        let codec = if stream.codec_name.as_deref() == Some("subrip") {
-            "copy"
-        } else {
-            "srt"
+        // Transcoding loses literal SubRip dialogue and script styles.
+        let (codec, format) = match stream.codec_name.as_deref() {
+            Some("ass" | "ssa") => ("copy", "ass"),
+            Some("subrip") => ("copy", "srt"),
+            _ => ("srt", "srt"),
         };
         let name = video
             .path
-            .with_extension(format!("{lang}.track-{}.srt", stream.index));
+            .with_extension(format!("{lang}.track-{}.{format}", stream.index));
         let path = match &path {
             Ok(path) => path,
             Err(err) => {
-                extra.files.push((name, Err(err.to_string())));
+                extra.files.push((stream.index, name, Err(err.to_string())));
                 continue;
             }
         };
@@ -60,12 +60,12 @@ pub(super) async fn read(video: &Video) -> Embedded {
             .arg(path)
             .arg("-map")
             .arg(format!("0:{}", stream.index))
-            .args(["-c:s", codec, "-f", "srt", "pipe:1"]);
+            .args(["-c:s", codec, "-f", format, "pipe:1"]);
         let result = bounded(cmd, FILE_LIMIT.min(budget)).await;
         if let Ok(data) = &result {
             budget -= data.len() as u64;
         }
-        extra.files.push((name, result));
+        extra.files.push((stream.index, name, result));
     }
     // PGS stores pictures, but their presentation timestamps can provide a
     // second timing signal. Never extract images or claim they contain text.

@@ -16,10 +16,16 @@ cargo run --locked -p reelign-ui
 
 ### Sync subtitles to a video
 
-1. Select **Choose video** or pass a local movie or episode path to the executable. Reelign looks beside it and in nearby `Subs` and `Subtitles` folders for matching SRTs. Both discovery modes skip hidden sidecars, including metadata files created by macOS. It also checks embedded SubRip, MOV text and WebVTT tracks. It needs no library setup or synchronized SRT.
-2. If there is one audio track and subtitles were found, analysis starts immediately. For multiple tracks, use **Next track** to select the dialogue, then **Check subtitles**. Use **Choose SRTs** when nothing matched, or **Add SRTs** to compare other releases with the same video.
-3. Select **Inspect** for a reliable match, **Review timing** for estimated section shifts or **Adjust timing** to set a delay yourself. A positive shift displays lines later. A negative shift displays them earlier.
+1. Select **Choose video** or pass a local movie or episode path to the executable. Reelign looks beside it and in nearby `Subs` and `Subtitles` folders for matching SRT, ASS and SSA files. Both discovery modes skip hidden sidecars, including metadata files created by macOS. For movies, use the video basename followed by language and role tags, as in `Film.en.sdh.srt`. This keeps sequels such as `Film 2.en.srt` separate. Reelign also checks embedded SubRip, MOV text, WebVTT, ASS and SSA tracks. It needs no library setup or synchronized SRT.
+2. If there is one audio track and subtitles were found, analysis starts immediately. For multiple tracks, use **Next track** to select the dialogue, then **Check subtitles**. Use **Choose subtitles** when nothing matched, or **Add subtitles** to compare other releases with the same video.
+3. For SRT, select **Inspect** for a reliable match, **Review timing** for estimated section shifts or **Adjust timing** to set a delay yourself. A positive shift displays lines later. A negative shift displays them earlier.
 4. Check the proposed times and select **Save synced copy** or **Save reviewed copy**. Choose a new filename. Reelign preserves SRT text and line breaks and refuses to overwrite files. Nothing is saved automatically.
+
+ASS and SSA tracks are read-only. Local scripts can use UTF-8, or UTF-16 with a byte order mark. Inspect the original dialogue with its styling tags and line escapes. Zero-duration events and lines containing only formatting or whitespace are skipped during analysis. Reelign keeps the script intact and does not render timed effects or export styled tracks as SRT.
+
+### Search optional sources
+
+[Configure OpenSubtitles, SubDL or Plex](SOURCES.md) to enable **Search sources** for a video. **Retry sources** keeps successful results and retries failed lookups. Use **F6** to search or retry when the corresponding button is available. Use **Alt+Up** and **Alt+Down** to scroll the source summary. Plex can identify the exact edition and the connected user's selected track. Optional Plex on-demand listings show how many offers exist. Only retrieved text can be compared. All services are off by default.
 
 ### When a single correction fails
 
@@ -29,7 +35,7 @@ For embedded text, Reelign first checks the track against speech and applies any
 
 When Reelign cannot identify the section shifts, **Adjust timing** applies a manual shift to the whole file. Try another file if different sections need different changes. A conflicting episode number blocks correction. Timing alone cannot confirm episode identity or translation quality. The app analyzes speech locally without transcription or translation. Music and sound effects can make speech detection unreliable. Even a good match can miss an isolated line or a brief edit. Check the timing on both sides of scene changes before saving.
 
-The automatic speech comparison covers shifts up to two minutes in either direction and one playback speed adjustment of up to 5%. It needs at least nine distinct dialogue intervals spanning 20 seconds. It checks short stretches throughout the video for matching speech starts. When the evidence is weak or a scene changes timing, the app asks you to review it. Use numbered SRT entries with comma-separated milliseconds, for example `00:00:05,200 --> 00:00:07,772`. The limits are 4 MiB per SRT and 16 MiB of successfully parsed SRTs per batch. Video size does not count toward either limit. Decoding stops after 12 hours of audio. An audio or embedded subtitle read times out after 90 seconds without data.
+The automatic speech comparison covers shifts up to two minutes in either direction and one playback speed adjustment of up to 5%. It needs at least nine distinct dialogue intervals spanning 20 seconds. It checks short stretches throughout the video for matching speech starts. When the evidence is weak or a scene changes timing, the app asks you to review it. Use numbered SRT entries with comma-separated milliseconds, for example `00:00:05,200 --> 00:00:07,772`. The limits are 4 MiB per subtitle and 16 MiB of successfully parsed subtitles per batch. Video size does not count toward either limit. Decoding stops after 12 hours of audio. An audio or embedded subtitle read times out after 90 seconds without data.
 
 Use Tab and Shift+Tab to move between files, Enter to inspect, arrow or page keys to scroll and Escape to return or cancel analysis.
 
@@ -47,16 +53,17 @@ A failed scan leaves the previous catalog intact. If a successful rescan cannot 
 
 When selecting nested folders together, the parent covers its subfolders. Reelign rejects a new folder that overlaps a saved one. A stalled mount can delay folder changes. You can still cancel checks during a scan.
 
-Library checks use the default audio stream and the local sources supported by single-video comparison. Filename and stream tags are language hints. Every candidate match requires review. A missing result means no matching local candidate was found. The library never saves subtitles.
+Library checks use the default audio stream. By default they check only nearby files and embedded tracks. To include [configured sources](SOURCES.md) in queued checks, set `"library": true` in `sources.json`. Folder scans stay local. An incomplete search is **Blocked**. You can inspect available cues offline and use **Retry blocked** to retry failed sources. **Missing** means a completed search found no matching subtitle. File and stream tags are hints, so every match needs review. The library never writes to media folders.
 
 Reelign stores folder paths, check requests, results and preview text in SQLite at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS. **Forget** removes that folder's catalog records and leaves its files in place.
 
 ### Development checks
 
-The [speech tests](crates/reelign-align/tests/speech.rs) cover timing recovery, ambiguity, silence and cuts. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video in a temporary folder, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. Run it with the following command.
+The [speech tests](crates/reelign-align/tests/speech.rs) cover timing recovery, ambiguity, silence and cuts. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video in a temporary folder, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. The same command tests styled embedded tracks and retries against local service doubles with temporary video and catalog files.
 
 ```sh
-cargo test --locked -p reelign-app --lib video::tests::generated_dialogue -- --ignored --nocapture
+cargo build --locked -p reelign-ui
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored --nocapture
 ```
 
 The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/accuracy.rs). Independent editions still need separate evaluation.
@@ -74,7 +81,7 @@ To compare the five synthetic subtitle-only tracks with [FFsubsync](https://gith
 cargo test --locked -p reelign-app --test baselines -- --ignored --nocapture
 ```
 
-The [Linux library test](crates/reelign-app/src/tests/library.rs) creates temporary media and an isolated catalog. It checks 30 episodes, three duplicate editions, two targets, cancellation, a killed worker, offline cue inspection and invalidation after a subtitle changes. It needs FFmpeg and the desktop executable.
+The [Linux source tests](crates/reelign-app/src/services/tests/library.rs) use the same executable, two temporary media folders and a loopback Plex double to check retries, stale results and read-only previews. The [Linux library test](crates/reelign-app/src/tests/library.rs) creates temporary media and an isolated catalog. It checks 30 episodes, three duplicate editions, two targets, cancellation, a killed worker, offline cue inspection and invalidation after a subtitle changes. It needs FFmpeg and the desktop executable.
 
 ```sh
 cargo build --locked -p reelign-ui
@@ -109,7 +116,7 @@ These are examples. The app has no fixed language pair. A bilingual track contai
 
 ### Online sources
 
-The initial provider plan starts with [OpenSubtitles.com](https://ai.opensubtitles.com/api-docs), followed by [SubDL](https://subdl.com/api-doc). Users choose which sources to enable and supply any required account access. Reelign prefers local candidates and respects download limits. An unavailable service never prevents local checks. Online searches send only the lookup fields needed by that service. Video and audio stay on the local network.
+Reelign checks [OpenSubtitles.com](https://ai.opensubtitles.com/api-docs) before [SubDL](https://subdl.com/api-doc/) when both are enabled. Users choose which sources to enable and supply any required account access. Reelign prefers local candidates and respects download limits. An unavailable service never prevents local checks. Online searches send only the lookup fields needed by that service. Video and audio stay on the local network.
 
 ## Library and review
 

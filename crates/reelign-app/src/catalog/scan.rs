@@ -438,12 +438,20 @@ pub(super) fn series_key(name: &str) -> String {
 }
 
 fn without_year(name: &str) -> &str {
+    split_year(name).0
+}
+
+pub(crate) fn filename_title(stem: &str) -> String {
+    title(&words(stem))
+}
+
+pub(crate) fn split_year(name: &str) -> (&str, Option<u16>) {
     if let Some((title, suffix)) = name.rsplit_once(" (")
-        && suffix.strip_suffix(')').is_some_and(is_year)
+        && let Some(year) = suffix.strip_suffix(')').filter(|year| is_year(year))
     {
-        return title;
+        return (title, year.parse().ok());
     }
-    name
+    (name, None)
 }
 
 fn words(s: &str) -> Vec<&str> {
