@@ -638,6 +638,9 @@ async fn disconnected_subtitles_and_replacement_videos_keep_evidence_until_remov
         let evidence = serde_json::to_vec(&vec![Preview {
             source: "Film.en.srt".into(),
             detail: "English".into(),
+            origin: vec![],
+            approval: None,
+            proposal: crate::Proposal::Inspect,
             cues: vec![Line {
                 original: 100..750,
                 proposed: None,

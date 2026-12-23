@@ -209,6 +209,7 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
     let video = media.path().join("Film.mp4");
     fs::write(&video, b"original")?;
     let mut source = Source {
+        root: media.path().to_owned(),
         lookup: None,
         retry: None,
         previous: false,
@@ -218,7 +219,7 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
     assert!(read_inputs(&source).await.is_ok());
     fs::write(media.path().join("Film.en.srt"), b"new subtitle")?;
     assert_eq!(
-        read_inputs(&source).await.map(|i| i.candidates.len()),
+        read_inputs(&source).await.map(|(i, _)| i.candidates.len()),
         Ok(1)
     );
     source.stamp = inputs::current(&source.video)?.stamp;
@@ -252,6 +253,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     let inputs = super::inputs::current(&video)?;
     assert_eq!(inputs.candidates, std::slice::from_ref(&srt));
     let source = super::Source {
+        root: video.parent().ok_or("missing parent")?.to_owned(),
         lookup: None,
         retry: None,
         previous: false,
@@ -348,6 +350,9 @@ async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Res
     let preview = Preview {
         source: "Old.en.srt".into(),
         detail: "English".into(),
+        origin: vec![],
+        approval: None,
+        proposal: crate::Proposal::Inspect,
         cues: vec![super::Line {
             original: 50..500,
             proposed: None,

@@ -2,7 +2,9 @@ use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, ListAlignment, ListOffset, ListState,
     Role, Stateful, Window, div, list, prelude::*, px, relative, rgb,
 };
-use reelign_app::{Command, Edition, EditionState, LibraryRoot, Target, Verdict};
+use reelign_app::{
+    Command, Edition, EditionState, LibraryRoot, Publication, SaveState, Target, Verdict,
+};
 
 use super::{
     ACCENT, LINE, Library, MUTED, WARNING, button,
@@ -192,8 +194,8 @@ impl Library {
                             .child(self.add_folder(cx)),
                     )
                     .child(note(match confirm {
-                        Some(Removal::Unavailable(_, _)) => "Remove all listed unavailable entries and their checks in this folder? Media files stay unchanged.",
-                        _ => "Forgetting a folder removes its checks and keeps the files on disk.",
+                        Some(Removal::Unavailable(_, _)) => "Remove unavailable entries and their checks? Entries with saved or interrupted copies will stay.",
+                        _ => "Forgetting removes checks and undo records. Files and hidden backups stay on disk.",
                     })),
                 self.catalog
                     .roots
@@ -770,6 +772,13 @@ impl Library {
             .when_some(edition.error.as_ref(), |el, error| {
                 el.child(div().text_color(rgb(WARNING)).child(error.clone()))
             })
+            .children(
+                edition
+                    .publications
+                    .iter()
+                    .filter(|p| p.state != SaveState::Undone)
+                    .map(|p| self.publication_row(p, cx)),
+            )
             .children(edition.results.iter().map(|result| {
                 let verdict = match result.verdict {
                     Verdict::Missing => "Missing",
@@ -784,6 +793,77 @@ impl Library {
                     )
                     .child(note(result.detail.clone()))
             }))
+    }
+
+    pub(super) fn publication_row(&self, publication: &Publication, cx: &Context<Self>) -> Div {
+        let id = publication.id;
+        let state = publication.state;
+        let status = match state {
+            SaveState::Saved => "Saved",
+            SaveState::Unverified => "Could not verify saved copy · Check the file and its backup",
+            SaveState::Exported => "Local export only",
+            SaveState::Blocked => "Save failed",
+            SaveState::Interrupted => "Verify interrupted save",
+            SaveState::Undone => "Undone",
+        };
+        let mut line = div().flex().items_center().gap_2().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(note(format!("{} · {status}", publication.target.label())))
+                .child(path_title(publication.path.display().to_string()))
+                .when_some(publication.detail.as_ref(), |el, detail| {
+                    el.child(note(detail.clone()))
+                }),
+        );
+        if matches!(
+            state,
+            SaveState::Interrupted | SaveState::Saved | SaveState::Unverified | SaveState::Exported
+        ) {
+            let interrupted = state == SaveState::Interrupted;
+            let action = if interrupted { "Verify" } else { "Undo" };
+            line = line.child(
+                self.folder_action(
+                    secondary_button(("publication", id as usize), action)
+                        .aria_label(format!(
+                            "{action} {} · {}",
+                            publication.target.label(),
+                            publication.path.display()
+                        ))
+                        .py_1(),
+                    cx,
+                    move |view, window, cx| {
+                        window.focus(&view.focus, cx);
+                        view.send(
+                            if interrupted {
+                                Command::Recover(id)
+                            } else {
+                                Command::Undo(id)
+                            },
+                            cx,
+                        )
+                    },
+                ),
+            );
+        }
+        if publication.needs_refresh {
+            line = line.child(
+                self.folder_action(
+                    secondary_button(("retry-refresh", id as usize), "Retry Plex refresh")
+                        .aria_label(format!(
+                            "Retry Plex refresh for {}",
+                            publication.path.display()
+                        ))
+                        .py_1(),
+                    cx,
+                    move |view, window, cx| {
+                        window.focus(&view.focus, cx);
+                        view.send(Command::RetryRefresh(id), cx);
+                    },
+                ),
+            );
+        }
+        line
     }
 }
 

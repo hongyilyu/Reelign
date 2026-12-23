@@ -3,9 +3,12 @@ use std::{ops::Range, path::PathBuf};
 use reelign_core::{EditionState, ItemStatus, LibraryRoot, item_status};
 use serde::{Deserialize, Serialize};
 
-use super::targets::Target;
+use super::{
+    publication::{Approval, Proposal, Publication, Save},
+    targets::Target,
+};
 
-/// Library commands never write to a media folder.
+/// Catalog operations. Only explicit publication commands can modify sidecars.
 #[derive(Debug)]
 pub enum Command {
     /// Read the catalog without contacting the media folders.
@@ -27,6 +30,21 @@ pub enum Command {
         /// Include files with completed checks.
         recheck: bool,
     },
+    /// Accept the inspected candidate for this specific target.
+    Publish {
+        /// Opaque selection issued with the current preview.
+        approval: Approval,
+        /// Language or combination confirmed by the reviewer.
+        target: Target,
+        /// Destination and replacement policy.
+        save: Save,
+    },
+    /// Remove an unchanged output and restore its backup, if any.
+    Undo(i64),
+    /// Check the result of an interrupted operation without approving a new write.
+    Recover(i64),
+    /// Retry a pending refresh without retrying the write.
+    RetryRefresh(i64),
     /// Stop unfinished checks and keep completed results.
     Cancel,
     /// Continue checks explicitly stopped by the user.
@@ -34,10 +52,17 @@ pub enum Command {
 }
 
 impl Command {
-    pub(crate) fn changes_folders(&self) -> bool {
+    pub(crate) fn needs_folder_lock(&self) -> bool {
         matches!(
             self,
-            Self::Add(_) | Self::Rescan(_) | Self::Forget(_) | Self::RemoveUnavailable(_)
+            Self::Add(_)
+                | Self::Rescan(_)
+                | Self::Forget(_)
+                | Self::RemoveUnavailable(_)
+                | Self::Publish { .. }
+                | Self::Recover(_)
+                | Self::RetryRefresh(_)
+                | Self::Undo(_)
         )
     }
 }
@@ -139,6 +164,8 @@ pub struct Edition {
     pub error: Option<String>,
     /// At least one stored candidate can be inspected, even after a partial failure.
     pub has_preview: bool,
+    /// Publication history, independent of check progress.
+    pub publications: Vec<Publication>,
     /// Audio stream used as the timing reference.
     pub audio: Option<String>,
     /// Last completed source attempts, including read-only Plex listings.
@@ -172,6 +199,14 @@ pub struct Preview {
     pub source: String,
     /// Language and timing evidence, or an error.
     pub detail: String,
+    /// The only operation supported by this candidate.
+    #[serde(default)]
+    pub proposal: Proposal,
+    #[serde(default)]
+    pub(crate) origin: Vec<u8>,
+    /// Issued only when inspecting a current, completed check.
+    #[serde(skip)]
+    pub approval: Option<Approval>,
     /// Original lines in authored order.
     pub cues: Vec<Line>,
 }

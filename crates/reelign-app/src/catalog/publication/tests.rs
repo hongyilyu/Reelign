@@ -1,0 +1,695 @@
+mod combined;
+mod evaluation;
+use crate::export::time;
+
+use super::*;
+use crate::{
+    Command, EditionState, Line, boot,
+    catalog::{execute, inspect},
+};
+use std::{fs::File, os::unix::fs::PermissionsExt};
+
+const ORIGINAL: &str = "\u{feff}7\r\n00:00:02,000 --> 00:00:03,000\r\n<i>Keep me</i>\r\n你好\r\n";
+const RETIMED: &str = "1\n00:00:01,000 --> 00:00:02,000\n<i>Keep me</i>\n你好\n\n";
+
+struct Fixture {
+    root: tempfile::TempDir,
+    video: PathBuf,
+    source: PathBuf,
+    output: PathBuf,
+    edition: i64,
+    folder: i64,
+}
+
+impl Fixture {
+    async fn new() -> Result<Self, Error> {
+        let root = tempfile::tempdir()?;
+        let video = root.path().join("Film (2025).mkv");
+        let source = root.path().join("Subs/Film (2025).en.srt");
+        let output = video.with_extension("en.srt");
+        fs::create_dir(root.path().join("Subs"))?;
+        fs::write(&video, b"video")?;
+        fs::write(&source, ORIGINAL)?;
+        let catalog = execute(Command::Add(vec![root.path().into()])).await?;
+        let item = &catalog.items[0].editions[0];
+        Ok(Self {
+            root,
+            video,
+            source,
+            output,
+            edition: item.id,
+            folder: item.root_id,
+        })
+    }
+
+    fn preview(&self, proposal: Proposal) -> Preview {
+        Preview {
+            source: self.source.display().to_string(),
+            detail: "fixture".into(),
+            proposal,
+            origin: self.source.as_os_str().as_bytes().to_vec(),
+            approval: None,
+            cues: vec![Line {
+                original: 2000..3000,
+                proposed: Some(if proposal == Proposal::Unchanged {
+                    2000..3000
+                } else {
+                    1000..2000
+                }),
+                text: "<i>Keep me</i>\n你好".into(),
+            }],
+        }
+    }
+
+    async fn check(&self, candidates: &[Preview]) -> Result<Vec<Preview>, Error> {
+        let id = self.edition;
+        let files = inputs::current(&self.video)?;
+        let revision =
+            serde_json::to_string(&Revision::capture(self.root.path(), &self.video, &files)?)?;
+        let previews = serde_json::to_vec(candidates)?;
+        db::query!("UPDATE editions SET state='done',generation=generation+1,revision={revision},previews={previews} WHERE id={id}")
+            .update().await?;
+        inspect(id).await
+    }
+
+    async fn approve(&self, proposal: Proposal) -> Result<Approval, Error> {
+        self.check(&[self.preview(proposal)]).await?[0]
+            .approval
+            .ok_or(Error::Invalid("Expected an actionable preview"))
+    }
+}
+
+fn save(approval: Approval) -> Command {
+    Command::Publish {
+        approval,
+        target: Target::English,
+        save: Save::BesideVideo,
+    }
+}
+
+#[tokio::test]
+async fn reviewed_replacement_restores_exact_backup_and_rescan_is_idempotent() -> Result<(), Error>
+{
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let first = f.approve(Proposal::Unchanged).await?;
+        let saved = execute(save(first)).await?;
+        assert_eq!(saved.items[0].editions[0].state, EditionState::Checked);
+        let original = &saved.items[0].editions[0].publications[0];
+        assert_eq!(original.state, SaveState::Saved);
+        assert_eq!(original.path, f.output);
+        assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
+        assert_eq!(execute(Command::Rescan(f.folder)).await?, saved);
+        assert_eq!(execute(save(first)).await?, saved);
+        let next = f.approve(Proposal::Offset).await?;
+        assert!(execute(save(first)).await.is_err());
+        assert!(execute(save(next)).await.is_err());
+        assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
+        let replaced = execute(Command::Publish {
+            approval: next,
+            target: Target::English,
+            save: Save::Replace(original.id),
+        })
+        .await?;
+        let new = &replaced.items[0].editions[0].publications[0];
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        let backup = Record::get(new.id).await?.hidden("backup");
+        assert_eq!(fs::read_to_string(f.root.path().join(backup))?, ORIGINAL);
+        execute(Command::Undo(new.id)).await?;
+        assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
+        execute(Command::Undo(original.id)).await?;
+        execute(Command::Undo(original.id)).await?;
+        assert!(!f.output.exists());
+        assert_eq!(fs::read_to_string(&f.source)?, ORIGINAL);
+        assert_eq!(fs::read(&f.video)?, b"video");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn read_only_media_retains_a_verified_local_export() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o555))?;
+        let result = execute(save(approval)).await;
+        fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700))?;
+        let catalog = result?;
+        let edition = &catalog.items[0].editions[0];
+        assert_eq!(edition.state, EditionState::Checked);
+        let local = &edition.publications[0];
+        assert_eq!(local.state, SaveState::Exported);
+        assert!(local.path.starts_with(data.path()));
+        assert_eq!(fs::read_to_string(&local.path)?, RETIMED);
+        assert!(!f.output.exists());
+        let undone = execute(Command::Undo(local.id)).await?;
+        assert!(undone.items[0].editions[0].publications[0].detail.is_none());
+        assert!(!local.path.exists());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stale_jobs_edits_and_disconnected_media_never_authorize_a_write() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        let offline = data.path().join("offline");
+        fs::rename(f.root.path(), &offline)?;
+        assert!(execute(save(approval)).await.is_err());
+        fs::rename(&offline, f.root.path())?;
+        let modified = f.source.metadata()?.modified()?;
+        fs::write(&f.source, ORIGINAL.replace("Keep", "Edit"))?;
+        File::open(&f.source)?.set_modified(modified)?;
+        assert!(execute(save(approval)).await.is_err());
+        fs::write(&f.source, ORIGINAL)?;
+        let current = f.approve(Proposal::Offset).await?;
+        let plan = Plan::load(current, Target::English, None).await?;
+        let mut record = plan.intent(Save::BesideVideo, None).await?;
+        execute(Command::Check {
+            editions: vec![f.edition],
+            recheck: true,
+        })
+        .await?;
+        execute(Command::Cancel).await?;
+        assert!(install(&plan, &mut record).await.is_err());
+        execute(Command::Recover(record.id)).await?;
+        assert!(!f.output.exists());
+        assert!(execute(save(current)).await.is_err());
+        assert_eq!(fs::read_dir(f.root.path())?.count(), 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn edited_substituted_and_preexisting_outputs_stay_intact() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        fs::write(&f.output, RETIMED)?;
+        let approval = f.approve(Proposal::Offset).await?;
+        assert!(execute(save(approval)).await.is_err());
+        let blocked = execute(Command::List).await?.items[0].editions[0].publications[0].id;
+        assert!(execute(Command::Undo(blocked)).await.is_err());
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        fs::remove_file(&f.output)?;
+        let approval = f.approve(Proposal::Offset).await?;
+        std::os::unix::fs::symlink(&f.source, &f.output)?;
+        assert!(execute(save(approval)).await.is_err());
+        fs::remove_file(&f.output)?;
+        let saved = execute(save(approval)).await?;
+        let id = saved.items[0].editions[0].publications[0].id;
+        fs::write(&f.output, "user edit")?;
+        assert!(execute(save(approval)).await.is_err());
+        let refused = execute(Command::Undo(id)).await;
+        assert!(matches!(refused, Err(Error::Invalid(files::CHANGED))));
+        let refreshed = execute(Command::List).await?;
+        assert_eq!(
+            refreshed.items[0].editions[0].publications[0].state,
+            SaveState::Unverified
+        );
+        assert_eq!(fs::read_to_string(&f.output)?, "user edit");
+        fs::remove_file(&f.output)?;
+        fs::write(&f.output, RETIMED)?;
+        assert!(matches!(
+            execute(Command::Undo(id)).await,
+            Err(Error::Invalid(files::CHANGED))
+        ));
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        assert_eq!(fs::read_to_string(&f.source)?, ORIGINAL);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn interrupted_writes_survive_forget_and_do_not_prevent_local_export() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        let plan = Plan::load(approval, Target::English, None).await?;
+        let export = plan.intent(Save::Export, None).await?;
+        execute(Command::Recover(export.id)).await?;
+        assert_eq!(Record::get(export.id).await?.state, "blocked");
+        let record = plan.intent(Save::BesideVideo, None).await?;
+        let id = record.id;
+        let dir = record.dir()?;
+        let identity = dir.stage(&record, &plan.bytes)?;
+        db::query!("UPDATE publications SET identity={identity} WHERE id={id}")
+            .update()
+            .await?;
+        dir.move_new(record.hidden("stage").as_ref(), record.name()?)?;
+        fs::write(&f.output, "user edit after interruption")?;
+        assert!(execute(Command::Forget(f.folder)).await.is_err());
+        assert_eq!(Record::get(id).await?.state, "writing");
+        execute(Command::Recover(id)).await?;
+        assert_eq!(Record::get(id).await?.state, "blocked");
+        let catalog = execute(Command::Publish {
+            approval,
+            target: Target::English,
+            save: Save::Export,
+        })
+        .await?;
+        let export = &catalog.items[0].editions[0].publications[0];
+        assert_eq!(export.state, SaveState::Exported);
+        assert_eq!(fs::read_to_string(&export.path)?, RETIMED);
+        assert_eq!(
+            fs::read_to_string(&f.output)?,
+            "user edit after interruption"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn restart_recognizes_its_rename_but_never_adopts_equal_user_bytes() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    let (f, approval, id) = app
+        .scope(async || {
+            let f = Fixture::new().await?;
+            let approval = f.approve(Proposal::Offset).await?;
+            let plan = Plan::load(approval, Target::English, None).await?;
+            let orphan = plan.intent(Save::BesideVideo, None).await?;
+            fs::write(&f.output, RETIMED)?;
+            execute(Command::Recover(orphan.id)).await?;
+            assert!(execute(Command::Undo(orphan.id)).await.is_err());
+            assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+            fs::remove_file(&f.output)?;
+            let record = plan.intent(Save::BesideVideo, None).await?;
+            let id = record.id;
+            let dir = record.dir()?;
+            let identity = dir.stage(&record, &plan.bytes)?;
+            db::query!("UPDATE publications SET identity={identity} WHERE id={id}")
+                .update()
+                .await?;
+            dir.move_new(record.hidden("stage").as_ref(), record.name()?)?;
+            Ok::<_, Error>((f, approval, id))
+        })
+        .await?;
+    drop(app);
+    let reboot = boot(data.path().into()).await?;
+    reboot
+        .scope(async || {
+            let catalog = execute(save(approval)).await?;
+            let pubs = &catalog.items[0].editions[0].publications;
+            assert_eq!(pubs.len(), 1);
+            assert_eq!((pubs[0].id, pubs[0].state), (id, SaveState::Saved));
+            assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+            execute(Command::Undo(id)).await?;
+            assert!(!f.output.exists());
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn refresh_failure_retries_only_the_verified_item_after_restart() -> Result<(), Error> {
+    use crate::catalog::execute_with;
+    use std::{os::unix::fs::MetadataExt, pin::Pin, sync::Mutex};
+
+    struct Server {
+        video: PathBuf,
+        item: refresh::Item,
+        calls: Mutex<Vec<u64>>,
+    }
+    impl Plex for Server {
+        fn verified_item(&self, video: &Path) -> Option<refresh::Item> {
+            (video == self.video).then(|| self.item.clone())
+        }
+        fn refresh(&self, key: u64) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>> {
+            Box::pin(async move {
+                assert!(self.video.with_extension("en.srt").is_file());
+                let mut calls = self.calls.lock().map_err(|_| ())?;
+                calls.push(key);
+                if calls.len() == 1 { Err(()) } else { Ok(()) }
+            })
+        }
+    }
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    let (f, mut server, id) = app
+        .scope(async || {
+            let f = Fixture::new().await?;
+            let approval = f.approve(Proposal::Offset).await?;
+            let server = Server {
+                video: f.video.clone(),
+                item: refresh::Item {
+                    server: "local double".into(),
+                    section: 7,
+                    id: crate::services::plex::PartId {
+                        rating_key: 741,
+                        media: 52,
+                        part: 95,
+                    },
+                    series_key: None,
+                    edition_title: None,
+                    lookup: crate::services::Lookup {
+                        title: "Film".into(),
+                        year: Some(2025),
+                        episode: None,
+                    },
+                },
+                calls: Mutex::default(),
+            };
+            let edition = f.edition;
+            let item = serde_json::to_string(&server.item)?;
+            db::query!("UPDATE editions SET plex_edition={item} WHERE id={edition}")
+                .update()
+                .await?;
+            let catalog = execute_with(save(approval), Some(&server)).await?;
+            let saved = &catalog.items[0].editions[0].publications[0];
+            assert!(saved.needs_refresh);
+            assert_eq!(saved.state, SaveState::Saved);
+            Ok::<_, Error>((f, server, saved.id))
+        })
+        .await?;
+    let before = f.output.metadata()?;
+    drop(app);
+    let reboot = boot(data.path().into()).await?;
+    reboot
+        .scope(async || {
+            let verified = server.item.clone();
+            for change in 0..7 {
+                match change {
+                    0 => server.item.id.part += 1,
+                    1 => server.item.id.media += 1,
+                    2 => server.item.id.rating_key += 1,
+                    3 => server.item.server = "unrelated".into(),
+                    4 => server.item.section += 1,
+                    5 => server.item.lookup.year = Some(2024),
+                    _ => server.item.lookup.episode = Some((1, 2)),
+                }
+                assert!(
+                    execute_with(Command::RetryRefresh(id), Some(&server))
+                        .await
+                        .is_err()
+                );
+                server.item = verified.clone();
+            }
+            fs::write(&f.source, ORIGINAL.replace("Keep", "Edit"))?;
+            let catalog = execute_with(Command::RetryRefresh(id), Some(&server)).await?;
+            assert!(!catalog.items[0].editions[0].publications[0].needs_refresh);
+            assert!(
+                execute_with(Command::RetryRefresh(id), Some(&server))
+                    .await
+                    .is_err()
+            );
+            let after = f.output.metadata()?;
+            assert_eq!(
+                (before.ino(), before.modified()?),
+                (after.ino(), after.modified()?)
+            );
+            assert_eq!(
+                server
+                    .calls
+                    .into_inner()
+                    .map_err(|_| Error::Invalid("Calls"))?,
+                [741, 741]
+            );
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn interruption_after_backup_or_halfway_through_undo_restores_the_prior_version()
+-> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    let (f, id, replace) = app
+        .scope(async || {
+            let f = Fixture::new().await?;
+            let catalog = execute(save(f.approve(Proposal::Unchanged).await?)).await?;
+            let old = Record::get(catalog.items[0].editions[0].publications[0].id).await?;
+            let approval = f.approve(Proposal::Offset).await?;
+            let plan = Plan::load(approval, Target::English, None).await?;
+            let save = Save::Replace(old.id);
+            let record = plan.intent(save, None).await?;
+            let dir = record.dir()?;
+            let identity = dir.stage(&record, &plan.bytes)?;
+            let id = record.id;
+            db::query!("UPDATE publications SET identity={identity} WHERE id={id}")
+                .update()
+                .await?;
+            dir.move_owned(&old, old.name()?, record.hidden("backup").as_ref())?;
+            assert!(!f.output.exists());
+            Ok::<_, Error>((
+                f,
+                id,
+                Command::Publish {
+                    approval,
+                    target: Target::English,
+                    save,
+                },
+            ))
+        })
+        .await?;
+    drop(app);
+    let reboot = boot(data.path().into()).await?;
+    let new_id = reboot
+        .scope(async || {
+            let pending = Record::get(id).await?;
+            let previous = pending
+                .previous
+                .ok_or(Error::Invalid("Missing previous version"))?;
+            assert!(execute(Command::Undo(previous)).await.is_err());
+            assert_eq!(Record::get(previous).await?.state, "saved");
+            assert_eq!(Record::get(id).await?.state, "writing");
+            execute(Command::Recover(id)).await?;
+            assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
+            let saved = execute(replace).await?;
+            let new_id = saved.items[0].editions[0].publications[0].id;
+            assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+            let record = Record::get(new_id).await?;
+            db::query!("UPDATE publications SET state='undoing' WHERE id={new_id}")
+                .update()
+                .await?;
+            record
+                .dir()?
+                .move_owned(&record, record.name()?, record.hidden("undo").as_ref())?;
+            Ok::<_, Error>(new_id)
+        })
+        .await?;
+    drop(reboot);
+    let booted = boot(data.path().into()).await?;
+    booted
+        .scope(async || {
+            execute(Command::Recover(new_id)).await?;
+            assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
+            assert_eq!(fs::read_dir(f.root.path())?.count(), 3);
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn racing_destination_and_tampered_stage_never_replace_another_file() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let plan = Plan::load(f.approve(Proposal::Offset).await?, Target::English, None).await?;
+        let mut record = plan.intent(Save::BesideVideo, None).await?;
+        let dir = record.dir()?;
+        record.identity = Some(dir.stage(&record, &plan.bytes)?);
+        let temp = record.hidden("stage");
+        fs::write(&f.output, "created during stage")?;
+        let err = dir
+            .move_owned(&record, temp.as_ref(), record.name()?)
+            .err()
+            .ok_or(Error::Invalid("Allowed competing writer"))?;
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&f.output)?, "created during stage");
+        fs::remove_file(&f.output)?;
+        fs::write(f.root.path().join(&temp), "wrong staged bytes")?;
+        assert!(
+            dir.move_owned(&record, temp.as_ref(), record.name()?)
+                .is_err()
+        );
+        assert!(!f.output.exists());
+        assert_eq!(fs::read_to_string(&f.source)?, ORIGINAL);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let mut f = Fixture::new().await?;
+        let chinese = f.source.with_file_name("Film (2025).zh.srt");
+        fs::rename(&f.source, &chinese)?;
+        f.source = chinese;
+        execute(Command::Targets(vec![
+            Target::Simplified,
+            Target::Bilingual,
+        ]))
+        .await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        let choose = |target, save| Command::Publish {
+            approval,
+            target,
+            save,
+        };
+        execute(choose(Target::Simplified, Save::BesideVideo)).await?;
+        let dest = f.video.with_extension("zh.srt");
+        assert!(
+            execute(choose(Target::Bilingual, Save::BesideVideo))
+                .await
+                .is_err()
+        );
+        let exports = execute(choose(Target::Bilingual, Save::Export)).await?;
+        let local = &exports.items[0].editions[0].publications[0];
+        assert_eq!(local.state, SaveState::Exported);
+        assert_ne!(local.path, dest);
+        assert_eq!(fs::read_to_string(&local.path)?, RETIMED);
+        assert_eq!(fs::read_to_string(dest)?, RETIMED);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn deleted_copies_can_be_recreated_or_undone_without_losing_a_backup() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let first = f.approve(Proposal::Unchanged).await?;
+        let saved = execute(save(first)).await?;
+        let id = saved.items[0].editions[0].publications[0].id;
+        fs::remove_file(&f.output)?;
+        let recreated = execute(Command::Publish {
+            approval: first,
+            target: Target::English,
+            save: Save::Replace(id),
+        })
+        .await?;
+        let recreated = recreated.items[0].editions[0].publications[0].id;
+        assert_ne!(id, recreated);
+        assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
+        let next = f.approve(Proposal::Offset).await?;
+        let replacement = execute(Command::Publish {
+            approval: next,
+            target: Target::English,
+            save: Save::Replace(recreated),
+        })
+        .await?;
+        let replacement = replacement.items[0].editions[0].publications[0].id;
+        fs::remove_file(&f.output)?;
+        assert!(execute(save(next)).await.is_err());
+        execute(Command::Undo(replacement)).await?;
+        assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
+        fs::remove_file(&f.output)?;
+        execute(Command::Undo(recreated)).await?;
+        assert!(!f.output.exists());
+        execute(save(next)).await?;
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mount_ids_fence_new_writes_but_do_not_prevent_owned_file_recovery() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        let plan = Plan::load(approval, Target::English, None).await?;
+        let saved = execute(save(approval)).await?;
+        let id = saved.items[0].editions[0].publications[0].id;
+        let edition = f.edition;
+        let mut stale = serde_json::to_value(&plan.revision)?;
+        stale["mount"] = 0.into();
+        let revision = stale.to_string();
+        db::query!("UPDATE publications SET state='writing', revision={revision} WHERE id={id}")
+            .update()
+            .await?;
+        db::query!("UPDATE editions SET revision={revision} WHERE id={edition}")
+            .update()
+            .await?;
+        assert!(Plan::load(approval, Target::English, None).await.is_err());
+        execute(Command::Recover(id)).await?;
+        stale["folder"] = serde_json::json!([0, 0]);
+        let other = stale.to_string();
+        db::query!("UPDATE publications SET revision={other} WHERE id={id}")
+            .update()
+            .await?;
+        assert!(execute(Command::Undo(id)).await.is_err());
+        assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
+        db::query!("UPDATE publications SET revision={revision} WHERE id={id}")
+            .update()
+            .await?;
+        execute(Command::Undo(id)).await?;
+        assert!(!f.output.exists());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn deleted_exports_can_be_recreated_under_a_symlinked_profile() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let folder = data.path().join("actual");
+    let link = data.path().join("alias");
+    fs::create_dir(&folder)?;
+    std::os::unix::fs::symlink(&folder, &link)?;
+    let app = boot(link).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        let export = || Command::Publish {
+            approval,
+            target: Target::English,
+            save: Save::Export,
+        };
+        let catalog = execute(export()).await?;
+        let first = &catalog.items[0].editions[0].publications[0];
+        assert!(first.path.starts_with(&folder));
+        fs::remove_file(&first.path)?;
+        let catalog = execute(export()).await?;
+        let next = &catalog.items[0].editions[0].publications[0];
+        assert_ne!(next.path, first.path);
+        assert_eq!(fs::read_to_string(&next.path)?, RETIMED);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_inspector_can_warn_about_source_names_and_unconfirmed_languages() -> Result<(), Error>
+{
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let mut file = f.preview(Proposal::Offset);
+        assert!(file.tagged_for(&f.video, Target::English));
+        assert!(!file.tagged_for(&f.video, Target::French));
+        assert!(!file.occupies_destination(&f.video, Target::English));
+        file.origin = f.output.as_os_str().as_bytes().to_vec();
+        assert!(file.occupies_destination(&f.video, Target::English));
+        assert!(!file.occupies_destination(&f.video, Target::French));
+        Ok(())
+    })
+    .await
+}

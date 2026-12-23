@@ -23,3 +23,5 @@ httpdate = "1"
 rustix = { version = "1", features = ["process", "fs"] }
 secrecy = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+sha2 = "0.11"
+uuid = { version = "1", features = ["v4"] }

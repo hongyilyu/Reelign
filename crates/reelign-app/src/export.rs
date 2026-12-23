@@ -67,7 +67,7 @@ impl Backend {
     }
 }
 
-fn time(ms: u32) -> String {
+pub(crate) fn time(ms: u32) -> String {
     format!(
         "{:02}:{:02}:{:02},{:03}",
         ms / 3_600_000,

@@ -369,3 +369,167 @@ async fn a_failed_decode_can_reuse_downloaded_text_on_retry() -> Test {
     })
     .await
 }
+
+#[tokio::test]
+#[ignore = "requires REELIGN_BIN, FFmpeg, Python 3 and espeak-ng"]
+async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failures() -> Test {
+    use crate::{Proposal, Save, SaveState};
+    use laravel::db;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dialogue.py");
+    assert!(
+        Process::new("python3")
+            .arg(script)
+            .current_dir(root)
+            .status()
+            .await?
+            .success()
+    );
+    let media = root.join("TV");
+    fs::create_dir_all(media.join("Subs"))?;
+    let video = media.join("Show.S02E04.mkv");
+    fs::copy(root.join("Show.S01E02.mp4"), &video)?;
+    let source = media.join("Subs/Show.S02E04.en.srt");
+    fs::copy(root.join("late.srt"), &source)?;
+    let output = video.with_extension("en.srt");
+    let server = Server::serve(|_| {
+        vec![
+            selected(),
+            selected(),
+            response("200 OK", SRT),
+            response("503 Offline", ""),
+            response("503 Offline", ""),
+            ok(json!({"MediaContainer":{"size":0}})),
+        ]
+    })
+    .await?;
+    let dir = root.join("reelign");
+    let app = boot(dir.clone()).await.map_err(crate::Error::from)?;
+    let export = |approval| Command::Publish {
+        approval,
+        target: Target::English,
+        save: Save::Export,
+    };
+    let (id, old) = app
+        .scope(async || {
+            let added = execute(Command::Add(vec![media.clone()])).await?;
+            let id = added.items[0].editions[0].id;
+            let queue = || Command::Check {
+                editions: vec![id],
+                recheck: true,
+            };
+            execute(queue()).await?;
+            assert!(worker(root)?.status().await?.success());
+            let before = inspect(id).await?.remove(0);
+            assert_eq!(before.proposal, Proposal::Offset);
+            let old = before.approval.ok_or("expected a reviewed offset")?;
+            fs::copy(root.join("rapid.srt"), &source)?;
+            configure(root, &server.url, true)?;
+            let shim = root.join("ffmpeg");
+            fs::write(&shim, "#!/bin/sh\nexit 1\n")?;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+            let path = std::env::join_paths(std::iter::once(root.to_owned()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").ok_or("missing PATH")?),
+            ))?;
+            let mut stamp = None;
+            for decode in [false, true] {
+                execute(queue()).await?;
+                let mut process = worker(root)?;
+                if !decode {
+                    process.env("PATH", &path);
+                }
+                assert!(process.status().await?.success());
+                let current = execute(Command::List).await?;
+                let entry = &current.items[0].editions[0];
+                assert_eq!(entry.state, EditionState::Blocked);
+                if decode {
+                    assert!(
+                        entry
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.contains("Showing the previous check"))
+                    );
+                }
+                let row = db::query!("SELECT fingerprint,revision FROM editions WHERE id={id}")
+                    .select_one()
+                    .await
+                    .map_err(crate::Error::from)?
+                    .ok_or("missing edition")?;
+                assert!(
+                    row.try_get::<Option<String>>("revision")
+                        .map_err(crate::Error::from)?
+                        .is_none()
+                );
+                let now = row
+                    .try_get::<Vec<u8>>("fingerprint")
+                    .map_err(crate::Error::from)?;
+                if let Some(previous) = stamp {
+                    assert_eq!(previous, now);
+                }
+                stamp = Some(now);
+                let held = inspect(id).await?;
+                assert_eq!(held[0].cues, before.cues);
+                assert!(held.iter().all(|file| file.approval.is_none()));
+                assert!(execute(export(old)).await.is_err());
+                assert!(!output.exists());
+            }
+            execute(queue()).await?;
+            assert!(worker(root)?.status().await?.success());
+            assert!(execute(Command::List).await?.items[0].review());
+            assert!(execute(export(old)).await.is_err());
+            Ok::<_, Box<dyn Error>>((id, old))
+        })
+        .await?;
+    drop(app);
+    let reboot = boot(dir).await.map_err(crate::Error::from)?;
+    reboot
+        .scope(async || {
+            let current = execute(Command::List).await?;
+            assert!(current.items[0].editions[0].publications.is_empty());
+            assert!(!output.exists());
+            assert!(execute(export(old)).await.is_err());
+            let files = inspect(id).await?;
+            let rapid = files
+                .iter()
+                .find(|p| p.proposal == Proposal::Sections)
+                .ok_or("missing reviewed speech sections")?;
+            assert!(rapid.detail.contains("Detected speech"));
+            assert_eq!(rapid.cues.len(), 36);
+            assert!(files.iter().any(|p| p.source.contains("Plex selection")
+                && p.approval.is_none()
+                && p.origin.is_empty()));
+            let reviewed = rapid.approval.ok_or("missing explicit review action")?;
+            for save in [Save::BesideVideo, Save::Replace(1)] {
+                assert!(
+                    execute(Command::Publish {
+                        approval: reviewed,
+                        target: Target::English,
+                        save
+                    })
+                    .await
+                    .is_err()
+                );
+            }
+            let saved = execute(export(reviewed)).await?;
+            let publication = &saved.items[0].editions[0].publications[0];
+            assert_eq!(publication.state, SaveState::Exported);
+            let parsed = reelign_core::parse_srt(&fs::read_to_string(&publication.path)?)?;
+            assert_eq!(parsed.len(), 36);
+            for (i, (actual, expected)) in parsed.iter().zip(&rapid.cues).enumerate() {
+                let delay = if (24..35).contains(&i) { 2300 } else { 1500 };
+                assert_eq!(
+                    actual.timing,
+                    expected.original.start - delay..expected.original.end - delay
+                );
+                assert_eq!(actual.text, expected.text);
+            }
+            assert_eq!(execute(export(reviewed)).await?, saved);
+            execute(Command::Undo(publication.id)).await?;
+            assert!(!output.exists() && !publication.path.exists());
+            assert_eq!(fs::read(&source)?, fs::read(root.join("rapid.srt"))?);
+            assert_eq!(server.requests().len(), 6);
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await
+}

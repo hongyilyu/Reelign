@@ -227,7 +227,7 @@ impl Sidecars {
                     })
                 {
                     folders.push(file);
-                } else if kind.is_file() && supported(&file) {
+                } else if kind.is_file() && supported(&file) && !crate::catalog::marked(&file) {
                     let name = Name::parse(&file);
                     list.paths.push((file, name));
                 }

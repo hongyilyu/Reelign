@@ -1,5 +1,6 @@
 mod inputs;
 mod model;
+mod publication;
 pub(super) mod scan;
 pub(super) mod targets;
 mod worker;
@@ -16,6 +17,8 @@ use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
 pub use model::{Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Verdict};
+pub(crate) use publication::marked;
+pub use publication::{Approval, Proposal, Publication, Save, SaveState};
 pub use targets::Target;
 pub(crate) use worker::{prepare_worker, supervise};
 
@@ -40,7 +43,7 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
         > 0
     {
         db::query!(tx,
-            "UPDATE editions SET generation = generation + 1, error = NULL,
+            "UPDATE editions SET generation = generation + 1, revision = NULL, error = NULL,
             audio = CASE WHEN {preserve} THEN audio END, results = NULL,
             previews = CASE WHEN {preserve} THEN previews END, source_retry = NULL, source_summary = NULL,
             state = CASE WHEN state IN ('queued','checking') THEN 'queued'
@@ -54,6 +57,10 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
 }
 
 pub(super) async fn execute(command: Command) -> Snapshot {
+    execute_with(command, None).await
+}
+
+async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) -> Snapshot {
     match command {
         Command::List => {}
         Command::Add(paths) => add_folders(paths).await?,
@@ -75,7 +82,9 @@ pub(super) async fn execute(command: Command) -> Snapshot {
             for id in ids {
                 db::query!(
                     tx,
-                    "DELETE FROM editions WHERE id = {id} AND unavailable = 1"
+                    "DELETE FROM editions WHERE id = {id} AND unavailable = 1
+                     AND NOT EXISTS (SELECT 1 FROM publications WHERE edition_id={id}
+                     AND state IN ('writing','undoing','saved','unverified','backup'))"
                 )
                 .delete()
                 .await?;
@@ -100,7 +109,7 @@ pub(super) async fn execute(command: Command) -> Snapshot {
                 > 0
             {
                 tx.query(
-                    "UPDATE editions SET generation = generation + 1, state = 'idle',
+                    "UPDATE editions SET generation = generation + 1, revision = NULL, state = 'idle',
                     error = NULL, results = NULL, source_retry = NULL, source_summary = NULL",
                 )
                 .update()
@@ -113,7 +122,7 @@ pub(super) async fn execute(command: Command) -> Snapshot {
             for id in editions {
                 db::query!(
                     tx,
-                    "UPDATE editions SET state = 'queued', generation = generation + 1, error = NULL
+                    "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL
                     WHERE id = {id} AND unavailable = 0 AND state NOT IN ('queued', 'checking')
                     AND (state != 'done' OR {recheck})"
                 )
@@ -122,6 +131,14 @@ pub(super) async fn execute(command: Command) -> Snapshot {
             }
             tx.commit().await?;
         }
+        Command::Publish {
+            approval,
+            target,
+            save,
+        } => publication::publish(approval, target, save, plex).await?,
+        Command::Undo(id) => publication::undo(id).await?,
+        Command::RetryRefresh(id) => publication::retry_refresh(id, plex).await?,
+        Command::Recover(id) => publication::recover(id).await?,
         Command::Cancel => {
             db::query!(
                 "UPDATE editions SET state = 'paused', generation = generation + 1
@@ -301,7 +318,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
             db::query!(
                 tx,
                 "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
-                ambiguous = {ambiguous}, generation = generation + 1,
+                ambiguous = {ambiguous}, generation = generation + 1, revision = NULL,
                 state = CASE WHEN state IN ('queued','checking') THEN 'queued'
                     WHEN state = 'paused' THEN 'paused' ELSE 'idle' END,
                 results = NULL, previews = NULL, audio = NULL, error = NULL,
@@ -314,7 +331,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
             if changed {
                 db::query!(
                     tx,
-                    "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1,
+                    "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1, revision = NULL,
                     state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL,
                     source_retry = NULL, source_summary = NULL
                     WHERE id = {id}"
@@ -338,7 +355,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
     for (id, ..) in existing.into_values() {
         db::query!(
             tx,
-            "UPDATE editions SET unavailable = 1, generation = generation + (state IN ('queued','checking')),
+            "UPDATE editions SET unavailable = 1, revision = NULL, generation = generation + (state IN ('queued','checking')),
             state = CASE WHEN state = 'checking' THEN 'queued' ELSE state END
             WHERE id = {id} AND unavailable = 0"
         )
@@ -363,8 +380,8 @@ async fn snapshot() -> Snapshot {
     catalog.targets = serde_json::from_str(&targets)?;
     let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, previews IS NOT NULL AS has_preview
         FROM editions ORDER BY path").select().await?;
+    let mut publications = publication::history(&mut tx).await?;
     tx.commit().await?;
-
     let mut items = BTreeMap::new();
     let mut titles = HashMap::new();
     for row in rows {
@@ -419,6 +436,7 @@ async fn snapshot() -> Snapshot {
                 _ => return Err(Error::Invalid("Unknown edition state.")),
             },
             results,
+            publications: publications.remove(&id).unwrap_or_default(),
             has_preview: row.try_get("has_preview")?,
             error: row.try_get("error")?,
             audio: row.try_get("audio")?,
@@ -430,13 +448,28 @@ async fn snapshot() -> Snapshot {
 }
 
 pub(super) async fn inspect(id: i64) -> Result<Vec<Preview>, Error> {
-    let data = db::query!("SELECT previews FROM editions WHERE id = {id} AND previews IS NOT NULL")
-        .scalar::<Vec<u8>>()
-        .await?
-        .ok_or(Error::Invalid("This result is no longer available."))?;
-    let files: Vec<Preview> = serde_json::from_slice(&data)?;
+    let row = db::query!(
+        "SELECT previews, generation, EXISTS(SELECT 1 FROM current_checks WHERE id={id}) AS current_check
+            FROM editions WHERE id = {id} AND previews IS NOT NULL"
+    )
+    .select_one()
+    .await?
+    .ok_or(Error::Invalid("This result is no longer available."))?;
+    let mut files: Vec<Preview> = serde_json::from_slice(&row.try_get::<Vec<u8>>("previews")?)?;
     if files.is_empty() {
         return Err(Error::Invalid("This result is no longer available."));
+    }
+    if row.try_get::<bool>("current_check")? {
+        let generation = row.try_get("generation")?;
+        for (index, file) in files.iter_mut().enumerate() {
+            if file.proposal.can_save() {
+                file.approval = Some(Approval {
+                    id,
+                    generation,
+                    index,
+                });
+            }
+        }
     }
     Ok(files)
 }

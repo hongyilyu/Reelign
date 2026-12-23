@@ -36,6 +36,7 @@ enum FolderWork {
 pub struct Library {
     backend: Backend,
     focus: FocusHandle,
+    review_focus: FocusHandle,
     catalog: Catalog,
     browser: Browser,
     screen: Screen,
@@ -53,6 +54,7 @@ impl Library {
         let mut view = Self {
             backend,
             focus,
+            review_focus: cx.focus_handle(),
             catalog: Catalog::default(),
             browser: Browser::default(),
             screen: Screen::setup(None),
@@ -127,6 +129,10 @@ impl Library {
             Command::RemoveUnavailable(_) => Request::Writing("Removing unavailable entries…"),
             Command::Targets(_) => Request::Writing("Updating targets…"),
             Command::Check { .. } => Request::Writing("Queuing checks…"),
+            Command::Publish { .. } => Request::Writing("Verifying and saving…"),
+            Command::Undo(_) => Request::Writing("Verifying and undoing…"),
+            Command::RetryRefresh(_) => Request::Writing("Requesting a Plex refresh…"),
+            Command::Recover(_) => Request::Writing("Checking the destination…"),
             Command::Cancel => Request::Writing("Canceling checks…"),
             Command::Resume => Request::Writing("Resuming checks…"),
         };
@@ -139,6 +145,10 @@ impl Library {
         if self.busy() {
             return;
         }
+        let publication = matches!(
+            command,
+            Command::Publish { .. } | Command::Undo(_) | Command::Recover(_)
+        );
         self.request = request;
         if self.busy() {
             self.error = None;
@@ -151,7 +161,10 @@ impl Library {
                 let request = std::mem::take(&mut view.request);
                 match result {
                     Ok(catalog) => view.catalog = catalog,
-                    Err(err) => view.error = Some(err.to_string()),
+                    Err(err) => {
+                        view.error = Some(err.to_string());
+                        view.refresh_pending |= publication;
+                    }
                 }
                 if let Request::Queued(command) = request {
                     view.send(command, cx);
@@ -270,7 +283,7 @@ impl Library {
             .child(
                 div()
                     .flex_1()
-                    .child("Read-only library · Results are provisional."),
+                    .child("Automatic saving is off · Review before saving."),
             );
         if let Request::Writing(status) = self.request {
             footer = footer.child(status);

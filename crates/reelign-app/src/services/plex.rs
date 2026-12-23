@@ -44,8 +44,13 @@ pub(crate) struct PartId {
     pub part: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Edition {
+    // Older discovery caches have no binding to a server and cannot request a refresh.
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub section: u32,
     pub id: PartId,
     pub series_key: Option<u64>,
     pub edition_title: Option<String>,
@@ -249,6 +254,8 @@ impl PlexClient {
             return Err(Failure::InvalidResponse);
         }
         let edition = Edition {
+            server: self.origin.origin().ascii_serialization(),
+            section: mapping.section,
             id,
             series_key: item
                 .grandparent_rating_key

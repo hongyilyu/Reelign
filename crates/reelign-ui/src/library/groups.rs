@@ -174,6 +174,7 @@ mod tests {
                 audio: None,
                 source_summary: None,
                 has_preview: true,
+                publications: vec![],
                 results: [Target::English, Target::Bilingual]
                     .map(|target| Outcome {
                         target,

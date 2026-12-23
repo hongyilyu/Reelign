@@ -14,7 +14,11 @@ use laravel::{
 };
 use tokio::{process::Command, sync::Notify};
 
-use super::{Line, Preview, Target, Verdict, inputs, path, targets};
+use super::{
+    Line, Preview, Target, Verdict, inputs, path,
+    publication::{Proposal, Revision},
+    targets,
+};
 use crate::{
     Alignment, Comparison, Evidence, Origin,
     discovery::Name,
@@ -186,9 +190,10 @@ impl CheckEdition {
         let Self { id, generation } = self;
         let pid = i64::from(std::process::id());
         let Some(row) = db::query!(
-            "UPDATE editions SET state = 'checking', worker_pid = {pid}
+            "UPDATE editions SET state = 'checking', revision = NULL, worker_pid = {pid}
             WHERE id = {id} AND generation = {generation} AND state = 'queued' AND unavailable = 0
             RETURNING path, fingerprint, title, season, episode, ambiguous, source_retry,
+            (SELECT path FROM library_roots WHERE id = editions.root_id) AS root,
             previews IS NOT NULL AS previous, (SELECT targets FROM preferences) AS targets"
         )
         .update_returning()
@@ -199,6 +204,7 @@ impl CheckEdition {
 
         let video = path(row.try_get("path")?);
         let source = Source {
+            root: path(row.try_get("root")?),
             lookup: identity(
                 &video,
                 row.try_get("title")?,
@@ -229,6 +235,7 @@ impl CheckEdition {
         };
         match outcome {
             Ok(Report {
+                revision,
                 stamp,
                 evidence,
                 source_summary,
@@ -236,6 +243,7 @@ impl CheckEdition {
                 mut error,
             }) => {
                 let Some(Checked {
+                    plex_edition,
                     audio,
                     results,
                     previews,
@@ -264,7 +272,7 @@ impl CheckEdition {
                 }
                 let state = if error.is_some() { "blocked" } else { "done" };
                 db::query!(
-                    "UPDATE editions SET state = {state}, fingerprint = {stamp}, audio = {audio},
+                    "UPDATE editions SET state = {state}, revision = {revision}, fingerprint = {stamp}, audio = {audio}, plex_edition = {plex_edition},
                     results = CASE WHEN {keep} THEN results ELSE {results} END,
                     previews = CASE WHEN {keep} THEN previews ELSE {previews} END, error = {error},
                     source_summary = {source_summary}, source_retry = {source_retry}
@@ -347,6 +355,7 @@ fn identity(
 }
 
 struct Source {
+    root: PathBuf,
     lookup: Option<Lookup>,
     retry: Option<Vec<u8>>,
     previous: bool,
@@ -354,28 +363,35 @@ struct Source {
     stamp: Vec<u8>,
 }
 
-struct Checked {
+pub(super) struct Checked {
+    plex_edition: Option<String>,
     audio: String,
     results: String,
-    previews: Vec<Preview>,
+    pub(super) previews: Vec<Preview>,
 }
 
-struct Report {
+pub(super) struct Report {
+    revision: Option<String>,
     stamp: Vec<u8>,
-    evidence: Option<Checked>,
+    pub(super) evidence: Option<Checked>,
     source_summary: Option<String>,
     source_retry: Option<Vec<u8>>,
     error: Option<String>,
 }
 
-async fn read_inputs(source: &Source) -> Result<inputs::Inputs, String> {
+async fn read_inputs(source: &Source) -> Result<(inputs::Inputs, Revision), String> {
+    let root = source.root.clone();
     let path = source.video.clone();
-    let current = tokio::task::spawn_blocking(move || inputs::current(&path))
-        .await
-        .map_err(|err| err.to_string())?
-        .map_err(|err| format!("Cannot read media. Reconnect the folder or rescan ({err})."))?;
+    let (current, revision) = tokio::task::spawn_blocking(move || {
+        let current = inputs::current(&path)?;
+        let revision = Revision::capture(&root, &path, &current)?;
+        Ok::<_, std::io::Error>((current, revision))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| format!("Cannot read media. Reconnect the folder or rescan ({err})."))?;
     inputs::check_sources(&source.stamp, &current, inputs::VideoPolicy::RequireMatch)?;
-    Ok(current)
+    Ok((current, revision))
 }
 
 async fn analyze(
@@ -383,9 +399,12 @@ async fn analyze(
     targets: &[Target],
     sources: &LibrarySources,
 ) -> Result<Report, String> {
-    let inputs::Inputs {
-        stamp, candidates, ..
-    } = read_inputs(source).await?;
+    let (
+        inputs::Inputs {
+            stamp, candidates, ..
+        },
+        revision,
+    ) = read_inputs(source).await?;
     let video = video::probe(source.video.clone(), candidates).await?;
     let audio = video.audio_label();
     let languages = targets
@@ -399,13 +418,14 @@ async fn analyze(
         .search(&source.video, source.lookup.as_ref(), &languages, retry)
         .await;
     let analysis = video::analyze_if_needed(video, &search).await;
-    let targets = targets.to_vec();
-    let report = tokio::task::spawn_blocking(move || match analysis {
+    let selected = targets.to_vec();
+    let mut report = tokio::task::spawn_blocking(move || match analysis {
         Ok(mut batch) => {
             batch.attach(search);
-            summarize(batch, audio, &targets, stamp)
+            summarize(batch, audio, &selected, stamp)
         }
         Err(error) if !search.attempts.is_empty() => Ok(Report {
+            revision: None,
             stamp,
             evidence: None,
             error: Some(error),
@@ -416,13 +436,42 @@ async fn analyze(
     })
     .await
     .map_err(|err| err.to_string())??;
-    if read_inputs(source).await?.stamp != report.stamp {
+    if read_inputs(source).await?.1 != revision {
         return Err("Video or subtitle files changed during the check. Retry the check.".into());
+    }
+    // Older cues can survive a decoder failure and multiple partial retries.
+    // Only bind an entirely successful comparison to its own input bytes.
+    if report.error.is_none()
+        && let Some(lookup) = &source.lookup
+        && let Some(checked) = &mut report.evidence
+    {
+        for preview in &mut checked.previews {
+            if preview.proposal.can_save()
+                && (!Name::parse(&path(preview.origin.clone())).matches_episode(lookup.episode)
+                    || !targets
+                        .iter()
+                        .any(|target| preview.supports_target(&source.video, *target)))
+            {
+                preview.proposal = Proposal::Inspect;
+            }
+        }
+        report.revision = Some(serde_json::to_string(&revision).map_err(|e| e.to_string())?);
     }
     Ok(report)
 }
 
-fn summarize(
+fn beside_video(video: &Path, subtitle: &Path) -> bool {
+    let (Some(video_name), Some(name)) = (video.file_stem(), subtitle.file_stem()) else {
+        return false;
+    };
+    video.parent() == subtitle.parent()
+        && name
+            .as_encoded_bytes()
+            .strip_prefix(video_name.as_encoded_bytes())
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"."))
+}
+
+pub(super) fn summarize(
     mut batch: Comparison,
     audio: String,
     targets: &[Target],
@@ -460,11 +509,15 @@ fn summarize(
                 previews.push(Preview {
                     source,
                     detail: err,
+                    origin: vec![],
+                    approval: None,
+                    proposal: Proposal::Inspect,
                     cues: vec![],
                 });
                 continue;
             }
         };
+        let forced = tag == targets::Hint::Forced;
         if file.origin != Origin::Download {
             hints.push((tag, name));
         }
@@ -495,6 +548,9 @@ fn summarize(
         if let Some(source) = review.and_then(|review| review.source.as_deref()) {
             detail.push_str(&format!(" · Review timing · {source}"));
         }
+        let local = file.origin == Origin::File;
+        let playable = matches!(file.origin, Origin::Embedded(_))
+            || (local && beside_video(&batch.reference, &file.path));
         let cues = assessment
             .cues
             .iter()
@@ -514,8 +570,32 @@ fn summarize(
                     text: cue.text.clone(),
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let proposal = match alignment {
+            _ if forced || assessment.script.is_some() => Proposal::Inspect,
+            _ if cues
+                .iter()
+                .any(|line| line.proposed.as_ref().is_none_or(|range| range.is_empty())) =>
+            {
+                Proposal::Inspect
+            }
+            Alignment::Unchanged if playable => Proposal::InSync,
+            _ if !local => Proposal::Inspect,
+            Alignment::Unchanged => Proposal::Unchanged,
+            Alignment::Offset(_) => Proposal::Offset,
+            Alignment::Drift { .. } => Proposal::Drift,
+            Alignment::Review(crate::ReviewReason::EpisodeMismatch) => Proposal::Inspect,
+            Alignment::Review(_) if review.is_some() => Proposal::Sections,
+            Alignment::Review(_) => Proposal::Inspect,
+        };
         previews.push(Preview {
+            proposal,
+            origin: if local {
+                file.path.into_os_string().into_encoded_bytes()
+            } else {
+                vec![]
+            },
+            approval: None,
             source,
             detail,
             cues,
@@ -564,11 +644,20 @@ fn summarize(
         .transpose()
         .map_err(|err| err.to_string())?;
     Ok(Report {
+        revision: None,
         stamp,
         source_summary,
         source_retry,
         error,
         evidence: Some(Checked {
+            plex_edition: batch
+                .report
+                .edition
+                .as_ref()
+                .filter(|item| item.section != 0 && !item.server.is_empty())
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| e.to_string())?,
             audio,
             results: serde_json::to_string(&results).map_err(|err| err.to_string())?,
             previews,

@@ -26,7 +26,8 @@ use tokio::{
 };
 
 pub use catalog::{
-    Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Target, Verdict,
+    Approval, Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Proposal,
+    Publication, Save, SaveState, Target, Verdict,
 };
 pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
 pub use reelign_core::{Alignment, Cue, EditionState, Fit, ItemStatus, LibraryRoot, ReviewReason};
@@ -230,12 +231,19 @@ impl Backend {
             }
             while let Some(request) = inbox.recv().await {
                 match request {
-                    Request::Execute(command, reply) if command.changes_folders() => {
+                    Request::Execute(command, reply) if command.needs_folder_lock() => {
                         let (app, folders, wake) = (app.clone(), folders.clone(), wake.clone());
                         tokio::spawn(async move {
-                            let result = app
-                                .scope(async || update_folders(folders, command).await)
-                                .await;
+                            // A stalled share must not block the runtime's single async thread.
+                            let result = tokio::task::spawn_blocking(move || {
+                                tokio::runtime::Handle::current().block_on(
+                                    app.scope(async || update_folders(folders, command).await),
+                                )
+                            })
+                            .await
+                            .unwrap_or(Err(Error::Invalid(
+                                "Background operation failed. Verify its status before retrying.",
+                            )));
                             respond(reply, result, &wake);
                         });
                     }

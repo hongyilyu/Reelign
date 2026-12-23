@@ -2,7 +2,7 @@
 //! have different retry and catalog semantics.
 mod config;
 mod http;
-mod plex;
+pub(crate) mod plex;
 mod providers;
 #[cfg(test)]
 mod tests;
