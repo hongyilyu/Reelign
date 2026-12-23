@@ -87,21 +87,16 @@ fn without_article(words: &[String]) -> &[String] {
     }
 }
 
-/// "Tin Harbour Trilogy" holds one series whatever its films are called.
-fn trilogy(folder: &str) -> Option<&str> {
-    const LABELS: &[&str] = &["trilogy", "duology", "quadrilogy", "tetralogy", "saga"];
+/// The name in "Tin Harbour Trilogy" or "Alien Collection", and whether the label alone
+/// makes it a series. Collections also gather a director's or a studio's films.
+fn labeled(folder: &str) -> Option<(&str, bool)> {
     let (name, label) = folder.trim_end().rsplit_once(char::is_whitespace)?;
-    LABELS
-        .contains(&label.to_ascii_lowercase().as_str())
-        .then_some(name.trim_end())
-}
-
-/// Collections also gather a director's or a studio's films.
-fn collection(folder: &str) -> Option<&str> {
-    let (name, label) = folder.trim_end().rsplit_once(char::is_whitespace)?;
-    label
-        .eq_ignore_ascii_case("collection")
-        .then_some(name.trim_end())
+    let certain = match label.to_ascii_lowercase().as_str() {
+        "trilogy" | "duology" | "quadrilogy" | "tetralogy" | "saga" => true,
+        "collection" => false,
+        _ => return None,
+    };
+    Some((name.trim_end(), certain))
 }
 
 impl Film {
@@ -201,8 +196,9 @@ pub(super) fn group(items: &mut [Item], roots: &[LibraryRoot], separate: &HashSe
             named.count()
         };
         // A plain folder such as "War" is a series only if every title starts with its name.
-        let name = trilogy(folder)
-            .or_else(|| collection(folder).filter(|name| named(name) > 0))
+        let name = labeled(folder)
+            .filter(|&(name, certain)| certain || named(name) > 0)
+            .map(|(name, _)| name)
             .or_else(|| (named(folder) == list.len()).then_some(folder));
         if let Some(name) = name {
             groups.add(name.to_owned(), Shared::Folder, &films, list);

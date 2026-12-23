@@ -225,11 +225,13 @@ impl Edition {
         let checked = !self.unavailable && self.state == EditionState::Checked;
         let blocked =
             !self.unavailable && self.state == EditionState::Blocked && !self.left.contains(&None);
-        let unconfirmed = self
+        // One question about the whole file at a time.
+        let whole = self
             .publications
             .iter()
-            .filter(|p| matches!(p.state, SaveState::Interrupted | SaveState::Unverified))
-            .map(|p| Problem::Unconfirmed(p.id));
+            .find(|p| matches!(p.state, SaveState::Interrupted | SaveState::Unverified))
+            .map(|p| Problem::Unconfirmed(p.id))
+            .or(blocked.then_some(Problem::Blocked));
         let results = self
             .results
             .iter()
@@ -243,9 +245,7 @@ impl Edition {
                     })
             })
             .map(|r| Problem::Result(r.target, r.verdict));
-        unconfirmed
-            .chain(blocked.then_some(Problem::Blocked))
-            .chain(results)
+        whole.into_iter().chain(results)
     }
 
     /// Result of the last check for this target.

@@ -25,7 +25,7 @@ pub(super) enum Entry {
     Row(Key),
     /// Single films that need nothing, drawn as unnamed bars.
     Films(Vec<usize>),
-    /// Number of rows left out. None when the user asked for all of them.
+    /// Number of rows left out. Zero once the user has unfolded them.
     More(Kind, usize),
     Nothing,
 }
@@ -290,8 +290,10 @@ impl Library {
                 count.needs_user()
             ),
         };
-        let key = row.key.clone();
-        let opens = row.items().next().map(|i| subject(&items[i]));
+        let opens = match &row.key {
+            Key::Film(_) => Panel::Title(subject(&items[row.groups[0].1[0]])),
+            key => Panel::Row(key.clone()),
+        };
         let mut name = div()
             .id(("row", index))
             .role(Role::Button)
@@ -319,14 +321,7 @@ impl Library {
                 view.focus_entry(index, false, window, cx);
             }))
             .on_click(cx.listener(move |view, _, window, cx| {
-                let panel = match &key {
-                    Key::Film(_) => match opens {
-                        Some(subject) => Panel::Title(subject),
-                        None => return,
-                    },
-                    key => Panel::Row(key.clone()),
-                };
-                let panel = (view.panel.as_ref() != Some(&panel)).then_some(panel);
+                let panel = (view.panel.as_ref() != Some(&opens)).then(|| opens.clone());
                 view.show(panel, window, cx);
             }));
         if let Some(handle) = self.handles.get(&row.key) {

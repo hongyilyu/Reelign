@@ -191,6 +191,12 @@ mod tests {
             decide(vec![other, labeled], true),
             (Verdict::InSync, vec![1])
         );
+        let labeled = file("Harbor.S02E01.en.srt", Proposal::Inspect, 0);
+        let other = file("Harbor.S02E01.srt", Proposal::InSync, 0);
+        assert_eq!(
+            decide(vec![other, labeled], true),
+            (Verdict::Review(Doubt::ReadOnly), vec![1])
+        );
     }
 
     #[test]

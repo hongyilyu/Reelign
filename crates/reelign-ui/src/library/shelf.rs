@@ -520,7 +520,7 @@ pub(super) fn subject(item: &Item) -> Subject {
         .editions
         .iter()
         .find_map(|e| Some((e.id, e.problems().next()?.target())));
-    problem.unwrap_or_else(|| (item.editions.first().map_or(0, |e| e.id), None))
+    problem.unwrap_or((item.editions[0].id, None))
 }
 
 fn rows(items: &[Item]) -> Vec<Row> {
@@ -578,14 +578,14 @@ fn rows(items: &[Item]) -> Vec<Row> {
     rows.extend(grouped);
     let mut single: Vec<Row> = films
         .into_iter()
-        .filter_map(|i| {
+        .map(|i| {
             let item = &items[i];
             let shared = names.get(item.name()).is_some_and(|&n| n > 1);
-            Some(Row {
-                key: Key::Film(item.editions.first()?.id),
+            Row {
+                key: Key::Film(item.editions[0].id),
                 name: if shared { &item.title } else { item.name() }.to_owned(),
                 groups: vec![(None, vec![i])],
-            })
+            }
         })
         .collect();
     single.sort_by_cached_key(|row| sort_name(&row.name));

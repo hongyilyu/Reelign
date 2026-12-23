@@ -154,6 +154,13 @@ fn a_summary_names_shows_and_series_once() {
         shelf.describe(&all(&shelf)),
         "An episode of City Desk, 2 episodes of Harbor, 2 Lantern Street films and Salt Flats"
     );
+    let seasons = self::shelf(vec![
+        episode(1, "Harbor", 1, 1, late(2_400)),
+        episode(2, "Harbor", 2, 1, late(2_400)),
+        episode(3, "Harbor", 2, 2, late(900)),
+    ]);
+    assert_eq!(seasons.decisions.len(), 3);
+    assert_eq!(seasons.describe(&all(&seasons)), "3 episodes of Harbor");
 }
 
 #[test]
@@ -247,9 +254,39 @@ fn a_result_from_an_outdated_check_offers_no_fix() {
     let case = |shelf: &Shelf| shelf.decisions[0].cases[0];
     let current = shelf(vec![item.clone()]);
     assert!(current.fix(case(&current), None, 0).is_some());
+    let picked = current.fix(case(&current), Some(3), 0);
+    assert_eq!(picked.map(|fix| fix.approval), item.editions[0].approval(3));
     item.editions[0].current = false;
     let stale = shelf(vec![item]);
     assert!(stale.fix(case(&stale), None, 0).is_none());
+}
+
+#[test]
+fn a_taken_name_is_saved_apart_and_decided_apart() {
+    let mut taken = episode(2, "Harbor", 1, 2, late(2_400));
+    taken.editions[0].results[0].name_taken = true;
+    let shelf = shelf(vec![episode(1, "Harbor", 1, 1, late(2_400)), taken]);
+    let saves: Vec<_> = shelf
+        .decisions
+        .iter()
+        .filter_map(|d| Some(shelf.fix(d.cases[0], None, 0)?.save))
+        .collect();
+    assert_eq!(saves, [Save::BesideVideo, Save::Export]);
+}
+
+#[test]
+fn stepping_follows_the_rows() {
+    let shelf = shelf(vec![
+        film(1, "Salt Flats (1998)", Verdict::InSync),
+        film(2, "Moon (2009)", late(500)),
+    ]);
+    let (moon, salt) = ((2, Some(Target::English)), (1, None));
+    assert_eq!(shelf.beside(None, true), Some(moon));
+    assert_eq!(shelf.beside(Some(2), true), Some(salt));
+    assert_eq!(shelf.beside(Some(1), false), Some(moon));
+    assert_eq!(shelf.beside(Some(1), true), None);
+    // Without a problem of its own, French opens what the file does have.
+    assert_eq!(shelf.decision_for((2, Some(Target::French))), Some(0));
 }
 
 #[test]

@@ -294,6 +294,51 @@ fn actual_episode_conflicts_and_disagreeing_image_guides_are_inspection_only()
 }
 
 #[test]
+fn a_check_records_language_identity_and_a_taken_name() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::{Change, Doubt, Outcome, Verdict};
+    let video = Path::new("/fixture/Film (2025).mkv");
+    let targets = [Target::English, Target::French];
+    let check = |suffix: &str, identified: bool| -> Result<Vec<Outcome>, String> {
+        let mut batch = Comparison::empty(video.into());
+        batch.candidates.push(Candidate {
+            path: video.with_extension(suffix),
+            origin: Origin::File,
+            sources: vec![],
+            result: Ok(Assessment {
+                timing: Ok(Evidence::Subtitles(Fit {
+                    alignment: Alignment::Offset(-1000),
+                    intervals: 32,
+                    worst_error_ms: 0,
+                })),
+                cues: reelign_core::parse_srt(
+                    "1\n00:00:02,000 --> 00:00:03,000\nClose the door.\n",
+                )
+                .map_err(|e| e.to_string())?,
+                script: None,
+                review: None,
+            }),
+        });
+        let lookup = identified
+            .then(|| crate::services::Lookup::from_title("Film (2025)", None))
+            .flatten();
+        let report = worker::summarize(batch, "Audio".into(), &targets, vec![], lookup.as_ref())?;
+        Ok(report.evidence.ok_or("no evidence")?.results)
+    };
+    let fix = Verdict::Fix(Change::Shift(-1000));
+    let unlabeled = check("srt", true)?;
+    let verdicts: Vec<_> = unlabeled.iter().map(|r| r.verdict).collect();
+    assert_eq!(verdicts, [fix, Verdict::Missing]);
+    assert!(!unlabeled[0].name_taken);
+    let named = &check("en.srt", true)?[0];
+    assert_eq!((named.verdict, named.name_taken), (fix, true));
+    assert_eq!(
+        check("en.srt", false)?[0].verdict,
+        Verdict::Review(Doubt::Identity)
+    );
+    Ok(())
+}
+
+#[test]
 fn incomplete_maps_are_inspection_only() -> Result<(), Box<dyn std::error::Error>> {
     let video = Path::new("/fixture/Film.mp4");
     let mut batch = Comparison::empty(video.into());

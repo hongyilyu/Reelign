@@ -748,8 +748,12 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
         execute(Command::Leave(vec![question])).await?;
         f.approve(Proposal::Offset).await?;
         assert_eq!(open(Command::List).await?, 1);
-        // The old answer cannot settle the new check.
+        // The old answer can neither settle nor reopen the new check.
         assert_eq!(open(Command::Leave(vec![question])).await?, 1);
+        let current =
+            execute(Command::List).await?.items[0].editions[0].question(Some(Target::English));
+        assert_eq!(open(Command::Leave(vec![current])).await?, 0);
+        assert_eq!(open(Command::Reopen(vec![question])).await?, 0);
         Ok(())
     })
     .await

@@ -98,7 +98,7 @@ impl Library {
             _ => None,
         };
         let current = current.map(|i| &self.shelf.decisions[i]);
-        let chosen = |d: &&Decision| current.is_some_and(|current| std::ptr::eq(*d, current));
+        let chosen = |d: &&Decision| current == Some(*d);
         let open = self.open == Some(topic) || decisions.iter().any(chosen);
         let action = self.topic_action(topic, titles, decisions, cx);
         line()
