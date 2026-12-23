@@ -534,16 +534,21 @@ impl Library {
             return;
         }
         let key = stroke.key.as_str();
+        // Keys pressed in the search field are about the search, not about the open title.
+        let searching = self.find.focus.is_focused(window);
         if key == "escape" {
             if !matches!(self.page, Page::Overview) {
                 self.back(window, cx);
-            } else if self.panel.is_some() {
+            } else if self.panel.is_some() && !(searching && !self.find.query().is_empty()) {
                 self.show(None, window, cx);
             } else {
                 self.find.clear();
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
+            return;
+        }
+        if searching && matches!(key, "left" | "right") {
             return;
         }
         // Left and right reach the single marks of a row while they are being ticked.
@@ -555,7 +560,7 @@ impl Library {
             return;
         }
         // Up and down step through the decisions, left and right through every title.
-        if matches!(self.page, Page::Overview) && self.ticking.is_none() {
+        if matches!(self.page, Page::Overview) && self.ticking.is_none() && !searching {
             let open = match &self.panel {
                 Some(Panel::Title(subject)) => Some(*subject),
                 _ => None,
