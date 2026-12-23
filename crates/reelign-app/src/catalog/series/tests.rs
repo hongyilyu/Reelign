@@ -75,33 +75,40 @@ fn numbers_and_subtitles_continue_a_title() {
 }
 
 #[test]
-fn a_series_folder_groups_unrelated_titles_and_a_sorting_folder_does_not() {
+fn a_trilogy_folder_groups_unrelated_titles() {
     assert_eq!(
         grouped([
             "Tin Harbour Trilogy/The Salt Road (2008)/The Salt Road (2008).mkv",
             "Tin Harbour Trilogy/North of Nowhere (2015).mkv",
-            "Spielberg Collection/Jurassic Park (1993)/Jurassic Park (1993).mkv",
-            "Spielberg Collection/Jaws (1975)/Jaws (1975).mkv",
-            "Christmas Collection/White Christmas (1954).mkv",
-            "Christmas Collection/Elf (2003).mkv",
-            "A-F/Heat (1995).mkv",
-            "A-F/Brazil (1985).mkv",
-            "2010s/Whiplash (2014).mkv",
-            "2010s/Arrival (2016).mkv",
         ]),
         [
             within("Tin Harbour", "The Salt Road"),
             within("Tin Harbour", "North of Nowhere"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
         ]
     );
+}
+
+#[test]
+fn a_folder_that_only_sorts_films_is_not_a_series() {
+    let sorted = grouped([
+        "Spielberg Collection/Jurassic Park (1993)/Jurassic Park (1993).mkv",
+        "Spielberg Collection/Jaws (1975)/Jaws (1975).mkv",
+        "Marvel Collection/Iron Man (2008).mkv",
+        "Marvel Collection/Captain Marvel (2019).mkv",
+        "Christmas/A Christmas Carol (2009).mkv",
+        "Christmas/White Christmas (1954).mkv",
+        "A/A Beautiful Mind (2001).mkv",
+        "A/A Quiet Place (2018).mkv",
+        "The/The Matrix (1999).mkv",
+        "The/The Fly (1986).mkv",
+        "#/9 (2009).mkv",
+        "#/1917 (2019).mkv",
+        "A-F/Heat (1995).mkv",
+        "A-F/Brazil (1985).mkv",
+        "2010s/Whiplash (2014).mkv",
+        "2010s/Arrival (2016).mkv",
+    ]);
+    assert_eq!(sorted, [const { None }; 16]);
 }
 
 #[test]

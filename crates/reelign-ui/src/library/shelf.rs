@@ -296,11 +296,13 @@ impl Shelf {
 
     /// The decision about this subject, or else the first one about the same file.
     pub fn decision_for(&self, subject: Subject) -> Option<usize> {
-        let about = |test: &dyn Fn(Subject) -> bool| {
-            let cases = |d: &Decision| d.cases.iter().any(|&case| test(self.subject(case)));
-            self.decisions.iter().position(cases)
-        };
-        about(&|s| s == subject).or_else(|| about(&|s| s.0 == subject.0))
+        self.position(|s| s == subject)
+            .or_else(|| self.position(|s| s.0 == subject.0))
+    }
+
+    pub fn position(&self, about: impl Fn(Subject) -> bool) -> Option<usize> {
+        let cases = |d: &Decision| d.cases.iter().any(|&case| about(self.subject(case)));
+        self.decisions.iter().position(cases)
     }
 
     /// The title before or after this file's title in the order of the rows, or the first one.

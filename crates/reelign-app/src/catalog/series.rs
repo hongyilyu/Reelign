@@ -82,7 +82,9 @@ fn numbered(words: &[String]) -> Option<(&[String], usize)> {
 
 fn without_article(words: &[String]) -> &[String] {
     match words {
-        [first, rest @ ..] if matches!(first.as_str(), "the" | "a" | "an") => rest,
+        [first, rest @ ..] if !rest.is_empty() && matches!(first.as_str(), "the" | "a" | "an") => {
+            rest
+        }
         _ => words,
     }
 }
@@ -192,7 +194,8 @@ pub(super) fn group(items: &mut [Item], roots: &[LibraryRoot], separate: &HashSe
         let named = |name: &str| {
             let name = words(name);
             let titles = list.iter().map(|&i| without_article(&films[i].words));
-            let named = titles.filter(|title| title.starts_with(without_article(&name)));
+            let named = titles
+                .filter(|title| !name.is_empty() && title.starts_with(without_article(&name)));
             named.count()
         };
         // A plain folder such as "War" is a series only if every title starts with its name.

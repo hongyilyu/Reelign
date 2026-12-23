@@ -42,6 +42,8 @@ impl Library {
                 }
             },
         };
+        // Room for the picture matters most while the subtitles are being moved.
+        let undo = (!self.adjusting()).then(|| self.taken_back(cx)).flatten();
         let close = quiet("close-panel", "Close")
             .cursor_pointer()
             .on_click(cx.listener(|view, _, window, cx| view.show(None, window, cx)));
@@ -67,7 +69,7 @@ impl Library {
                         .px(px(PANEL_PADDING))
                         .child(controls)
                         .children(self.error.as_ref().map(|error| alert(error).mt_4()))
-                        .children(self.taken_back(cx).map(|undo| undo.mt_5())),
+                        .children(undo.map(|undo| undo.mt_5())),
                 )
                 .child(close.absolute().top(px(11.)).right(px(PANEL_PADDING - 11.)))
                 .into_any_element(),
@@ -99,11 +101,12 @@ impl Library {
                 let mut text = format!("Fixed {}.", titles(&mut copies().map(|(id, _)| id)));
                 match away {
                     0 => {}
-                    1 => text.push_str(" The copy is in Reelign’s exports folder."),
                     n if n == copies().count() => {
-                        text.push_str(" The copies are in Reelign’s exports folder.");
+                        text.push_str(" Saved in Reelign’s exports folder.");
                     }
-                    n => text.push_str(&format!(" {} are in Reelign’s exports folder.", number(n))),
+                    n => {
+                        text.push_str(&format!(" {} went to Reelign’s exports folder.", number(n)))
+                    }
                 }
                 text
             }
@@ -283,6 +286,9 @@ impl Library {
         match evidence.map(|e| &e.state) {
             Some(Loaded::Ready(inspection)) => {
                 let shown = picked.or_else(|| candidates.first().copied());
+                if candidates.len() > 1 && !fixes.is_empty() {
+                    content = content.child(file_choice(&inspection.files, candidates, shown, cx));
+                }
                 if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
                     content = content
                         .child(
@@ -291,23 +297,24 @@ impl Library {
                         )
                         .child(sample(file, shift));
                 }
-                if candidates.len() > 1 && !fixes.is_empty() {
-                    content = content.child(file_choice(&inspection.files, candidates, shown, cx));
-                }
             }
             Some(Loaded::Loading { .. }) => {
                 content = content.child(soft("Loading the timing…").mt_4());
             }
             _ => {}
         }
-        let adjusting = evidence.is_some_and(|e| e.adjusting);
+        let adjusting = self.adjusting();
         let destination = self.destination(case, &fixes);
         let controls = div()
             .when(adjusting, |el| el.child(self.adjustment(cx)))
             .child(self.buttons(decision, case, fixes, cx))
             .children(destination.map(|text| soft(text).mt_3().text_sm()))
-            .child(self.links(edition, cx));
+            .when(!adjusting, |el| el.child(self.links(edition, cx)));
         (content, controls)
+    }
+
+    fn adjusting(&self) -> bool {
+        self.evidence.as_ref().is_some_and(|e| e.adjusting)
     }
 
     fn scope(&self, decision: &Decision, item: &Item) -> String {

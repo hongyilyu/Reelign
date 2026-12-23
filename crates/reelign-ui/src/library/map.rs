@@ -95,8 +95,9 @@ impl Library {
                 entries.push(Entry::Row(row.key.clone()));
             }
         }
-        if folds {
-            entries.push(Entry::More(kind, rows.len() - (entries.len() - start)));
+        let hidden = rows.len() - (entries.len() - start);
+        if folds && (hidden > 0 || !folded) {
+            entries.push(Entry::More(kind, hidden));
         }
     }
 

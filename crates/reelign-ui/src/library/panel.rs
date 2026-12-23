@@ -245,7 +245,14 @@ impl Library {
             return;
         }
         self.last = Some(answer);
-        if let Some(position) = position {
+        // An answer about other titles leaves the open one where it is.
+        let settled = |panel: &Panel| match panel {
+            Panel::Title(open) => self.shelf.position(|subject| subject == *open).is_none(),
+            Panel::Row(_) => false,
+        };
+        if let Some(position) = position
+            && self.panel.as_ref().is_some_and(settled)
+        {
             self.panel = self
                 .decision_panel(position)
                 .or_else(|| self.decision_panel(0));
