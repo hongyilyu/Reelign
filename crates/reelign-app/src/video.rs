@@ -397,6 +397,9 @@ async fn decode(video: &Video) -> Result<SpeechTrack, String> {
             "-dn",
             "-ac",
             "1",
+            // Avoid a machine-sized filter pool per simultaneous mono stream.
+            "-filter_threads",
+            "1",
             "-af",
             "aresample=8000:async=1:first_pts=0",
             "-ar",

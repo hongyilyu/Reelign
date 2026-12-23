@@ -26,6 +26,26 @@ pub(crate) use worker::{prepare_worker, supervise};
 const CHECK_VERSION: i64 = 3;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
+// Read the unmodified preference even if a different queue version wrote it.
+// Settings need neither a full catalog snapshot nor a change to running checks.
+pub(super) async fn check_limit(change: Option<&str>) -> Result<i64, Error> {
+    if let Some(value) = change {
+        let count = crate::parse_check_limit(value)?;
+        return db::query!(
+            "UPDATE preferences SET check_limit = {count} WHERE id = 1 RETURNING check_limit"
+        )
+        .update_returning()
+        .await?
+        .ok_or(Error::Invalid("No library preferences found."))?
+        .try_get("check_limit")
+        .map_err(Into::into);
+    }
+    db::query!("SELECT check_limit FROM preferences WHERE id = 1")
+        .scalar::<i64>()
+        .await?
+        .ok_or(Error::Invalid("No library preferences found."))
+}
+
 pub(super) async fn refresh_version() -> laravel::Result<()> {
     let mut tx = db::begin().await?;
     let preserve = tx

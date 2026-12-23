@@ -12,7 +12,11 @@ use laravel::{
     db,
     queue::{self, Queueable, job},
 };
-use tokio::{process::Command, sync::Notify};
+use rustix::process::{Pid, Signal, kill_process_group};
+use tokio::{
+    process::{Child, Command},
+    sync::Notify,
+};
 
 use super::{
     Line, Preview, Target, Verdict, inputs, path,
@@ -71,6 +75,35 @@ async fn pending_requests() -> laravel::Result<Vec<Pending>> {
     .await
 }
 
+// Quitting drops the supervisor. Killing just the worker would orphan its media
+// tools, which could still be reading files when the desktop resumes the queue.
+struct WorkerGroup(Child);
+
+impl Drop for WorkerGroup {
+    fn drop(&mut self) {
+        // After wait has reaped the child, its PID may be reused. Never signal it.
+        if let Some(id) = self.0.id()
+            && let Ok(raw) = i32::try_from(id)
+            && let Some(group) = Pid::from_raw(raw)
+        {
+            let _ = kill_process_group(group, Signal::KILL);
+        }
+    }
+}
+
+fn worker_command(exe: &Path, count: i64) -> Result<Command, crate::Error> {
+    let count = count.to_string();
+    crate::parse_check_limit(&count)?;
+    let mut command = Command::new(exe);
+    command
+        .args(["queue:work", "--stop-when-empty", "--concurrency", &count])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true);
+    Ok(command)
+}
+
 pub(crate) async fn supervise(
     app: Application,
     exe: PathBuf,
@@ -92,19 +125,27 @@ pub(crate) async fn supervise(
                 continue;
             }
         };
+        // Snapshot the setting only at launch. An active worker drains its own batch.
+        let command = app
+            .scope(async || super::check_limit(None).await)
+            .await
+            .and_then(|count| worker_command(&exe, count));
+        let mut command = match command {
+            Ok(command) => command,
+            Err(err) => {
+                eprintln!("Cannot start library checks: {err}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
         // Avoid starting more processes until the worker can open its lock again.
-        let child = crate::worker_file(&worker_lock).and_then(|_| {
-            Command::new(&exe)
-                .args(["queue:work", "--stop-when-empty"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-        });
+        let child = crate::worker_file(&worker_lock)
+            .and_then(|_| command.spawn())
+            .map(WorkerGroup);
         let result = match child {
             Ok(mut child) => {
-                let pid = child.id().map(i64::from);
-                let reason = match child.wait().await {
+                let pid = child.0.id().map(i64::from);
+                let reason = match child.0.wait().await {
                     Ok(status) if status.success() => {
                         stalled.clear();
                         continue;

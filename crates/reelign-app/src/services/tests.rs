@@ -760,6 +760,34 @@ fn online_text_can_be_the_only_candidate() -> Test {
 mod library;
 
 #[tokio::test]
+async fn simultaneous_library_searches_honor_the_first_rate_limit() -> Test {
+    let server = Server::serve(|_| {
+        vec![
+            response("429 Slow down\r\nRetry-After: 60", ""),
+            ok(json!({"data":[]})),
+        ]
+    })
+    .await?;
+    let library = LibrarySources {
+        sources: Ok(Some(server.sources(json!({"opensubtitles":true}))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    };
+    let languages = BTreeSet::from(["en".into()]);
+    let query = lookup();
+    let search = || library.search(Path::new(FILE), Some(&query), &languages, None);
+    let (first, second) = tokio::join!(search(), search());
+    for report in [first, second] {
+        assert!(matches!(
+            report.attempts[0].result,
+            Err(Failure::Throttled(_))
+        ));
+    }
+    assert_eq!(server.requests().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn library_cache_observes_cooldowns_targets_and_settings_revisions() -> Test {
     let server = Server::serve(|_| {
         vec![
@@ -775,6 +803,7 @@ async fn library_cache_observes_cooldowns_targets_and_settings_revisions() -> Te
         Ok(LibrarySources {
             sources: Ok(Some(sources)),
             revision: [Some((1, version, 0)); 4],
+            discovery: Default::default(),
         })
     };
     let languages = BTreeSet::from(["fr".into()]);
@@ -956,6 +985,7 @@ async fn library_rechecks_a_listing_without_repeating_completed_provider_searche
     let library = LibrarySources {
         sources: Ok(Some(server.sources(config)?)),
         revision: Default::default(),
+        discovery: Default::default(),
     };
     let langs = BTreeSet::from(["en".into()]);
     let mut first = library

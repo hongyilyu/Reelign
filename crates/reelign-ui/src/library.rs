@@ -2,6 +2,7 @@ mod browser;
 mod comparison;
 mod groups;
 mod inspector;
+mod settings;
 
 use std::{path::PathBuf, time::Duration};
 
@@ -12,6 +13,7 @@ use gpui::{
     Window, div, prelude::*, px, rgb,
 };
 use reelign_app::{Backend, Catalog, Command};
+use settings::Settings;
 
 const ACCENT: u32 = 0xc4ed83;
 const MUTED: u32 = 0xa2acaf;
@@ -40,6 +42,7 @@ pub struct Library {
     catalog: Catalog,
     browser: Browser,
     screen: Screen,
+    settings: Option<Settings>,
     request: Request,
     folder_work: Option<FolderWork>,
     refresh_pending: bool,
@@ -51,6 +54,9 @@ impl Library {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // Check, Cancel and Resume can disappear while focused. Keep shortcuts reachable.
+        cx.on_focus_lost(window, |view, window, cx| window.focus(&view.focus, cx))
+            .detach();
         let mut view = Self {
             backend,
             focus,
@@ -58,6 +64,7 @@ impl Library {
             catalog: Catalog::default(),
             browser: Browser::default(),
             screen: Screen::setup(None),
+            settings: None,
             request: Request::Idle,
             folder_work: None,
             refresh_pending: false,
@@ -208,7 +215,12 @@ impl Library {
         .detach();
     }
 
-    fn header(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn header(
+        &self,
+        compact: bool,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let mark = div()
             .flex()
             .flex_col()
@@ -231,10 +243,21 @@ impl Library {
                     .font_weight(FontWeight::BOLD)
                     .child("Reelign"),
             )
-            .child(div().h_4().w_px().bg(rgb(LINE)))
-            .child(div().text_color(rgb(MUTED)).child(self.screen.title()))
+            .when(!narrow || self.settings.is_some(), |header| {
+                let title = if self.settings.is_some() {
+                    "Settings"
+                } else {
+                    self.screen.title()
+                };
+                header
+                    .child(div().h_4().w_px().bg(rgb(LINE)))
+                    .child(div().text_color(rgb(MUTED)).child(title))
+            })
             .child(div().flex_1())
-            .child(self.navigation(cx))
+            .when(self.settings.is_none(), |header| {
+                header.child(self.navigation(cx))
+            })
+            .child(self.settings_button(narrow, cx))
     }
 
     fn action(
@@ -314,8 +337,12 @@ impl Library {
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = window.viewport_size().height < px(430.);
+        let narrow = window.viewport_size().width < px(670.);
         let body = div()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|view, _: &crate::OpenSettings, window, cx| {
+                view.open_settings(window, cx);
+            }))
             .on_action(|_: &crate::Tab, window, cx| window.focus_next(cx))
             .on_action(|_: &crate::BackTab, window, cx| window.focus_prev(cx))
             .size_full()
@@ -324,7 +351,17 @@ impl Render for Library {
             .bg(rgb(0x161b1e))
             .text_color(rgb(0xf0f3ed))
             .text_sm()
-            .child(self.header(compact && matches!(self.screen, Screen::Library), cx));
+            .child(self.header(
+                compact && (self.settings.is_some() || matches!(self.screen, Screen::Library)),
+                narrow,
+                cx,
+            ));
+
+        if let Some(settings) = &self.settings {
+            return body
+                .on_key_down(cx.listener(Self::settings_key))
+                .child(settings.panel(self.catalog.active, window, cx));
+        }
 
         if !matches!(self.screen, Screen::Library) {
             return body
@@ -333,7 +370,7 @@ impl Render for Library {
         }
 
         body.on_key_down(cx.listener(Self::library_key))
-            .child(self.content(window.viewport_size().width < px(670.), cx))
+            .child(self.content(narrow, cx))
             .when_some(self.error.as_ref(), |body, error| {
                 body.child(
                     div()

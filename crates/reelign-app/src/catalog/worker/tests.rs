@@ -434,3 +434,49 @@ fn listings_block_only_the_requested_languages_without_usable_text()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn check_limit_storage_requires_a_positive_integer_independent_of_worker_type()
+-> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        for value in ["0", "-1", "1.5", "many"] {
+            assert!(
+                db::query!("UPDATE preferences SET check_limit = {value}")
+                    .update()
+                    .await
+                    .is_err()
+            );
+        }
+        db::query!("UPDATE preferences SET check_limit = 100000")
+            .update()
+            .await?;
+        assert_eq!(crate::catalog::check_limit(None).await?, 100000);
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[test]
+fn worker_arguments_match_laravels_positive_u16_without_starting_jobs() -> Result<(), Error> {
+    let exe = std::path::Path::new("reelign");
+    for count in [1, 20, 65535] {
+        let command = super::worker_command(exe, count)?;
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "queue:work",
+                "--stop-when-empty",
+                "--concurrency",
+                &count.to_string()
+            ]
+        );
+    }
+    assert!(super::worker_command(exe, 0).is_err());
+    let Err(error) = super::worker_command(exe, 65536) else {
+        panic!("queue count overflow")
+    };
+    assert!(error.to_string().contains("Laravel"));
+    Ok(())
+}

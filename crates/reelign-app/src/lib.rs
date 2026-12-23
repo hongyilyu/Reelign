@@ -35,6 +35,17 @@ pub use video::Video;
 
 db::migrations!(fn migrations = "database/migrations");
 
+/// Parse a positive whole number in the format accepted by Laravel's queue:work.
+pub fn parse_check_limit(value: &str) -> Result<u16, Error> {
+    let value = value.trim();
+    if !value.bytes().all(|b| b.is_ascii_digit()) || value.trim_start_matches('0').is_empty() {
+        return Err(Error::Invalid("Enter a positive whole number."));
+    }
+    value.parse().map_err(|_| {
+        Error::Invalid("Laravel’s queue cannot accept more than 65,535 simultaneous checks.")
+    })
+}
+
 /// Failures delivered to the desktop without discarding the last good snapshot.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -153,6 +164,7 @@ type Snapshot = Result<Catalog, Error>;
 enum Request {
     Execute(Command, oneshot::Sender<Snapshot>),
     Inspect(i64, oneshot::Sender<Result<Vec<Preview>, Error>>),
+    CheckLimit(Option<String>, oneshot::Sender<Result<i64, Error>>),
 }
 
 fn respond(reply: oneshot::Sender<Snapshot>, result: Snapshot, wake: &Notify) {
@@ -215,6 +227,9 @@ impl Backend {
                             Request::Inspect(_, reply) => {
                                 let _ = reply.send(Err(error));
                             }
+                            Request::CheckLimit(_, reply) => {
+                                let _ = reply.send(Err(error));
+                            }
                         }
                     }
                     return;
@@ -255,6 +270,12 @@ impl Backend {
                         let result = app.scope(async || catalog::inspect(id).await).await;
                         let _ = reply.send(result);
                     }
+                    Request::CheckLimit(change, reply) => {
+                        let result = app
+                            .scope(async || catalog::check_limit(change.as_deref()).await)
+                            .await;
+                        let _ = reply.send(result);
+                    }
                 }
             }
         });
@@ -291,6 +312,14 @@ impl Backend {
     /// Read at least one stored candidate without opening the media folder.
     pub fn inspect(&self, id: i64) -> impl Future<Output = Result<Vec<Preview>, Error>> + use<> {
         self.request(move |reply| Request::Inspect(id, reply))
+    }
+
+    /// Read the local check limit, optionally saving a new value for the next worker.
+    pub fn check_limit(
+        &self,
+        change: Option<String>,
+    ) -> impl Future<Output = Result<i64, Error>> + use<> {
+        self.request(move |reply| Request::CheckLimit(change, reply))
     }
 
     fn request<T: 'static, F: FnOnce(oneshot::Sender<Result<T, Error>>) -> Request>(

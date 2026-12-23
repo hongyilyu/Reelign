@@ -9,7 +9,7 @@ use gpui::{
 use library::Library;
 use reelign_app::Backend;
 
-actions!(reelign, [Quit, Tab, BackTab]);
+actions!(reelign, [Quit, Tab, BackTab, OpenSettings]);
 
 fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if let Some(status) = reelign_app::worker_mode()? {
@@ -18,13 +18,14 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     let backend = Backend::start()?;
     gpui_platform::application().run(move |cx: &mut App| {
-        let quit = if cfg!(target_os = "macos") {
-            "cmd-q"
+        let (quit, settings) = if cfg!(target_os = "macos") {
+            ("cmd-q", "cmd-,")
         } else {
-            "ctrl-q"
+            ("ctrl-q", "ctrl-,")
         };
         cx.bind_keys([
             KeyBinding::new(quit, Quit, None),
+            KeyBinding::new(settings, OpenSettings, None),
             KeyBinding::new("tab", Tab, None),
             KeyBinding::new("shift-tab", BackTab, None),
         ]);

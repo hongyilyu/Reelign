@@ -49,6 +49,10 @@ Use Tab and Shift+Tab to move between files, Enter to inspect, arrow or page key
 
 **Cancel all** stops unfinished checks until you choose **Resume** or check those items again. Quitting without canceling lets the app resume automatically on the next launch. An interrupted edition starts again. Completed editions remain available offline.
 
+Open **Settings** from the launch screen or library with **Ctrl+,** on Linux or **⌘,** on macOS. Type a positive whole number under **Videos checked at a time** and choose **Save** or press Enter. Escape discards the edit. Reelign remembers the count locally and uses it for the next batch. To change an active batch, save the new count, then choose **Cancel all** and **Resume**.
+
+The default is one video at a time. Checks run on this computer. More simultaneous checks use more CPU and memory and can increase network traffic when reading from a mounted share. Optional library searches still run one at a time. If Laravel’s queue cannot represent a count, Settings explains why and keeps your previous choice.
+
 A failed scan leaves the previous catalog intact. If a successful rescan cannot find a file, its entry becomes **Unavailable**. This also applies if a previously detected subtitle disappears, even before the first check. If a video changes size or modification time, Reelign protects any saved check by marking the edition unavailable. With no saved results, audio information or cues, a rescan picks up the change automatically. This covers a copy that finishes after the first scan. Stored cues remain inspectable and unavailable editions stay out of progress and new checks. Restore the original files and rescan to reconnect. After intentionally deleting or replacing files, reconnect any other offline shares in the folder and rescan first. Then open **Folders** and confirm **Remove unavailable** for that folder. This discards entries and checks except those with a pending save, saved copy or undo history for a current copy. Verify interrupted operations and undo saved copies before removing those entries. Rescan to import replacements.
 
 When selecting nested folders together, the parent covers its subfolders. Reelign rejects a new folder that overlaps a saved one. A stalled mount can delay folder changes. You can still cancel checks during a scan.
@@ -95,9 +99,10 @@ The [Linux source tests](crates/reelign-app/src/services/tests/library.rs) use t
 ```sh
 cargo build --locked -p reelign-ui
 REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib interrupted_worker -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib supervised_worker -- --ignored
 ```
 
-The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed.
+The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed. This manual command defaults to one check. Add `--concurrency COUNT` to specify a different count.
 
 ## What Reelign will do
 

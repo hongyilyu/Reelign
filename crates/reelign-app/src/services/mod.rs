@@ -274,6 +274,7 @@ impl Cooldown {
 pub(crate) struct LibrarySources {
     sources: Remote<Option<Sources>>,
     revision: config::Revision,
+    discovery: tokio::sync::Mutex<()>,
 }
 
 impl LibrarySources {
@@ -286,7 +287,11 @@ impl LibrarySources {
                 Ok(None)
             }
         });
-        Self { sources, revision }
+        Self {
+            sources,
+            revision,
+            discovery: Default::default(),
+        }
     }
 
     pub async fn search(
@@ -319,6 +324,9 @@ impl LibrarySources {
             report.resume_library();
         }
         report.revision = self.revision;
+        // A worker shares one session. Let each search record any provider cooldown
+        // before the next video checks it, while local probing and decoding overlap.
+        let _guard = self.discovery.lock().await;
         sources
             .discover(path, Some(lookup), languages, report)
             .await
