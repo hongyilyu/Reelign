@@ -2,8 +2,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{Doubt, Outcome, Verdict};
-
 /// Independent subtitle requests. Tags are hints, never proof of language or script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Target {
@@ -85,15 +83,27 @@ impl Target {
         }
     }
 
-    /// How closely a tag matches this request, best first. `None` rules the file out.
-    pub(super) fn rank(self, hint: &Hint) -> Option<u8> {
-        let preferred = if self == Self::PreferSimplified {
+    /// The language a single file stands for when it answers this request.
+    pub(super) fn preferred(self) -> Self {
+        if self == Self::PreferSimplified {
             Self::Simplified
         } else {
             self
-        };
+        }
+    }
+
+    pub(super) fn asian_script(self) -> bool {
+        use Target::*;
+        matches!(
+            self,
+            Simplified | Traditional | Bilingual | PreferSimplified | Japanese | Korean
+        )
+    }
+
+    /// How closely a tag matches this request, best first. `None` rules the file out.
+    pub(super) fn rank(self, hint: &Hint) -> Option<u8> {
         match hint {
-            Hint::Tagged(tag) if *tag == preferred => Some(0),
+            Hint::Tagged(tag) if *tag == self.preferred() => Some(0),
             Hint::Tagged(Self::Bilingual) if self == Self::PreferSimplified => Some(1),
             Hint::Unknown => Some(2),
             Hint::Chinese => matches!(
@@ -105,24 +115,13 @@ impl Target {
         }
     }
 
-    pub(super) fn outcome(self, hints: &[(Hint, String)]) -> Outcome {
-        let candidate = hints
+    /// The closest match among the discovered tracks.
+    pub(super) fn closest(self, hints: &[(Hint, String)]) -> Option<&str> {
+        hints
             .iter()
-            .filter_map(|hint| Some((self.rank(&hint.0)?, hint)))
+            .filter_map(|(hint, name)| Some((self.rank(hint)?, name)))
             .min_by_key(|(rank, _)| *rank)
-            .map(|(_, hint)| hint);
-        Outcome {
-            target: self,
-            verdict: if candidate.is_some() {
-                Verdict::Review(Doubt::Timing)
-            } else {
-                Verdict::Missing
-            },
-            detail: candidate.map_or_else(
-                || "No matching subtitle".into(),
-                |(_, name)| format!("Verify language and timing · {name}"),
-            ),
-        }
+            .map(|(_, name)| name.as_str())
     }
 }
 
@@ -299,7 +298,7 @@ pub(super) fn language_hint(suffix: &str) -> Hint {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hint, Target::*, Verdict, hint};
+    use super::{Hint, Target::*, hint};
     use std::path::Path;
 
     #[test]
@@ -343,17 +342,12 @@ mod tests {
             (Hint::Forced, "forced".into()),
             (Hint::Other, "dutch".into()),
         ];
-        assert_eq!(English.outcome(&hints).verdict, Verdict::Missing);
-        assert_ne!(Bilingual.outcome(&hints).verdict, Verdict::Missing);
-        assert!(PreferSimplified.outcome(&hints).detail.contains("both"));
+        assert_eq!(English.closest(&hints), None);
+        assert_eq!(Bilingual.closest(&hints), Some("both"));
+        assert_eq!(PreferSimplified.closest(&hints), Some("both"));
         hints.push((Hint::Tagged(Simplified), "preferred".into()));
-        assert!(
-            PreferSimplified
-                .outcome(&hints)
-                .detail
-                .contains("preferred")
-        );
-        hints.push((Hint::Unknown, "uncertain".into()));
-        assert_ne!(Traditional.outcome(&hints).verdict, Verdict::Missing);
+        assert_eq!(PreferSimplified.closest(&hints), Some("preferred"));
+        hints.push((Hint::Chinese, "unclear script".into()));
+        assert_eq!(Traditional.closest(&hints), Some("unclear script"));
     }
 }

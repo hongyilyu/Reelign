@@ -25,7 +25,7 @@ use super::{
     Line, Outcome, Preview, Target, Verdict, inputs, path,
     publication::{Proposal, Revision},
     targets,
-    verdict::judge,
+    verdict::{assign_languages, judge},
 };
 use crate::{
     Alignment, Comparison, Evidence, Origin,
@@ -318,7 +318,6 @@ impl CheckEdition {
                     results,
                     previews,
                     speech,
-                    ..
                 }) = evidence
                 else {
                     // A decoder failure can leave usable downloads, but no new check.
@@ -482,21 +481,8 @@ pub(super) struct Checked {
     plex_edition: Option<String>,
     audio: String,
     speech: Vec<u8>,
-    results: Vec<Outcome>,
+    pub(super) results: Vec<Outcome>,
     pub(super) previews: Vec<Preview>,
-    /// Language of each preview, in the same order.
-    tags: Vec<targets::Hint>,
-}
-
-impl Checked {
-    fn decide(&mut self, video: &Path, identified: bool) {
-        for result in &mut self.results {
-            if result.verdict != Verdict::Missing {
-                result.verdict =
-                    judge(video, result.target, &self.previews, &self.tags, identified);
-            }
-        }
-    }
 }
 
 pub(super) struct Report {
@@ -575,10 +561,11 @@ async fn compare(
     let search = search.run(&languages, retry).await;
     let analysis = video::analyze_if_needed(video, &search).await;
     let selected = targets.to_vec();
+    let lookup = source.lookup.clone();
     let mut report = tokio::task::spawn_blocking(move || match analysis {
         Ok(mut batch) => {
             batch.attach(search);
-            summarize(batch, audio, &selected, stamp)
+            summarize(batch, audio, &selected, stamp, lookup.as_ref())
         }
         Err(error) if !search.attempts.is_empty() => Ok(Report {
             revision: None,
@@ -597,24 +584,8 @@ async fn compare(
     }
     // Older cues can survive a decoder failure and multiple partial retries.
     // Only bind an entirely successful comparison to its own input bytes.
-    if report.error.is_none()
-        && let Some(lookup) = &source.lookup
-        && let Some(checked) = &mut report.evidence
-    {
-        for preview in &mut checked.previews {
-            if preview.proposal.can_save()
-                && (!Name::parse(&path(preview.origin.clone())).matches_episode(lookup.episode)
-                    || !targets
-                        .iter()
-                        .any(|target| preview.supports_target(&source.video, *target)))
-            {
-                preview.proposal = Proposal::Inspect;
-            }
-        }
+    if report.error.is_none() && source.lookup.is_some() {
         report.revision = Some(serde_json::to_string(&revision).map_err(|e| e.to_string())?);
-    }
-    if let Some(checked) = &mut report.evidence {
-        checked.decide(&source.video, source.lookup.is_some());
     }
     Ok(report)
 }
@@ -635,23 +606,26 @@ pub(super) fn summarize(
     audio: String,
     targets: &[Target],
     stamp: Vec<u8>,
+    identity: Option<&Lookup>,
 ) -> Result<Report, String> {
     let speech = batch.speech_levels();
     let mut previews = vec![];
     let mut tags = vec![];
-    let mut hints = vec![];
+    let mut names = vec![];
     let source_summary = batch.searched().then(|| batch.source_summary());
     let incomplete = batch.report.attempts.iter().any(|a| a.result.is_err());
     let mut error = None;
     for file in batch.candidates {
         let tag = targets::hint(&batch.reference, &file.path);
         tags.push(tag);
+        let readable = file.result.is_ok() && file.origin != Origin::Download;
         let name = file
             .path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        names.push(readable.then(|| name.clone()));
         let mut source = match file.origin {
             Origin::Embedded(_) => format!("Embedded · {name}"),
             Origin::File => file.path.display().to_string(),
@@ -680,9 +654,6 @@ pub(super) fn summarize(
             }
         };
         let forced = tag == targets::Hint::Forced;
-        if file.origin != Origin::Download {
-            hints.push((tag, name));
-        }
         let alignment = assessment.alignment();
         let timing = match alignment {
             Alignment::Unchanged => "No shift proposed".into(),
@@ -763,6 +734,24 @@ pub(super) fn summarize(
             cues,
         });
     }
+    if let Some(lookup) = identity {
+        for preview in &mut previews {
+            if preview.proposal.can_save()
+                && (!Name::parse(&path(preview.origin.clone())).matches_episode(lookup.episode)
+                    || !targets
+                        .iter()
+                        .any(|target| preview.supports_target(&batch.reference, *target)))
+            {
+                preview.proposal = Proposal::Inspect;
+            }
+        }
+    }
+    assign_languages(&mut tags, &previews, targets);
+    let mut hints: Vec<_> = tags
+        .iter()
+        .zip(names)
+        .filter_map(|(tag, name)| Some((*tag, name?)))
+        .collect();
     // Identical text can carry different language tags at each source.
     for attempt in &batch.report.attempts {
         if let Ok(services::Outcome::Track(track)) = &attempt.result {
@@ -776,7 +765,28 @@ pub(super) fn summarize(
     }
     let mut results: Vec<_> = targets
         .iter()
-        .map(|target| target.outcome(&hints))
+        .map(|&target| {
+            let Some(name) = target.closest(&hints) else {
+                return Outcome {
+                    target,
+                    verdict: Verdict::Missing,
+                    files: vec![],
+                    name_taken: false,
+                    detail: "No matching subtitle".into(),
+                };
+            };
+            let video = &batch.reference;
+            let (verdict, files) = judge(video, target, &previews, &tags, identity.is_some());
+            Outcome {
+                target,
+                verdict,
+                files,
+                name_taken: previews
+                    .iter()
+                    .any(|file| file.occupies_destination(video, target)),
+                detail: format!("Verify language and timing · {name}"),
+            }
+        })
         .collect();
     if incomplete {
         error.get_or_insert_with(|| "Subtitle search incomplete. Check source details.".into());
@@ -824,7 +834,6 @@ pub(super) fn summarize(
             speech,
             results,
             previews,
-            tags,
         }),
     })
 }

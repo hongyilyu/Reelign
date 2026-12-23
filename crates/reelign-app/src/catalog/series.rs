@@ -76,102 +76,25 @@ fn numbered(words: &[String]) -> Option<(&[String], usize)> {
         index(ROMAN).filter(|&n| n > 1)
     }?;
     let base = &rest[..rest.len() - usize::from(labeled)];
-    (number > 0 && !base.is_empty()).then_some((base, number))
+    // "Apollo 13" carries a name, not a place in a series.
+    ((1..=10).contains(&number) && !base.is_empty()).then_some((base, number))
 }
 
-/// Remove "Collection" and similar words. Report whether there were any.
-fn box_set(name: &str) -> (&str, bool) {
-    const LABELS: &[&str] = &[
-        "collection",
-        "trilogy",
-        "duology",
-        "quadrilogy",
-        "tetralogy",
-        "anthology",
-        "saga",
-        "boxset",
-        "box set",
-    ];
-    let lower = name.to_ascii_lowercase();
-    let start = LABELS
-        .iter()
-        .filter_map(|label| {
-            let at = lower.find(label)?;
-            let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
-            (boundary(lower[..at].chars().next_back())
-                && boundary(lower[at + label.len()..].chars().next()))
-            .then_some(at)
-        })
-        .min();
-    start.map_or((name, false), |at| (name[..at].trim(), true))
+/// "Tin Harbour Trilogy" holds one series whatever its films are called.
+fn trilogy(folder: &str) -> Option<&str> {
+    const LABELS: &[&str] = &["trilogy", "duology", "quadrilogy", "tetralogy", "saga"];
+    let (name, label) = folder.trim_end().rsplit_once(char::is_whitespace)?;
+    LABELS
+        .contains(&label.to_ascii_lowercase().as_str())
+        .then_some(name.trim_end())
 }
 
-/// Folders that sort films, such as "Horror", "4K", "2010s" or "A-F".
-fn sorts_films(words: &[String]) -> bool {
-    words.iter().all(|word| {
-        word.chars().count() == 1
-            || word
-                .trim_end_matches('s')
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-            || matches!(
-                word.as_str(),
-                "film"
-                    | "films"
-                    | "movie"
-                    | "movies"
-                    | "video"
-                    | "videos"
-                    | "media"
-                    | "library"
-                    | "download"
-                    | "downloads"
-                    | "incoming"
-                    | "other"
-                    | "misc"
-                    | "new"
-                    | "old"
-                    | "my"
-                    | "the"
-                    | "main"
-                    | "full"
-                    | "best"
-                    | "kids"
-                    | "family"
-                    | "anime"
-                    | "foreign"
-                    | "classic"
-                    | "classics"
-                    | "criterion"
-                    | "horror"
-                    | "comedy"
-                    | "drama"
-                    | "action"
-                    | "thriller"
-                    | "documentary"
-                    | "documentaries"
-                    | "animation"
-                    | "animated"
-                    | "sci"
-                    | "fi"
-                    | "scifi"
-                    | "4k"
-                    | "uhd"
-                    | "hd"
-                    | "sd"
-                    | "dvd"
-                    | "bluray"
-                    | "blu"
-                    | "ray"
-                    | "remux"
-                    | "disney"
-                    | "pixar"
-                    | "studio"
-                    | "ghibli"
-                    | "marvel"
-                    | "christmas"
-            )
-    })
+/// Collections also gather a director's or a studio's films.
+fn collection(folder: &str) -> Option<&str> {
+    let (name, label) = folder.trim_end().rsplit_once(char::is_whitespace)?;
+    label
+        .eq_ignore_ascii_case("collection")
+        .then_some(name.trim_end())
 }
 
 impl Film {
@@ -227,7 +150,16 @@ impl Groups {
             .iter()
             .map(|&i| (&films[i].words, films[i].year))
             .collect();
-        if distinct.len() > 1 {
+        // The name identifies a series, wherever its films are filed.
+        let key = scan::series_key(&name);
+        let known = self
+            .found
+            .iter_mut()
+            .find(|(n, ..)| scan::series_key(n) == key);
+        if let Some((_, _, films)) = known {
+            self.taken.extend(&list);
+            films.extend(list);
+        } else if distinct.len() > 1 {
             self.taken.extend(&list);
             self.found.push((name, evidence, list));
         }
@@ -254,17 +186,24 @@ pub(super) fn group(items: &mut [Item], roots: &[LibraryRoot], separate: &HashSe
         }
     }
     for ((_, folder), list) in shelves {
-        let (name, labeled) = box_set(folder);
-        let key = words(name);
-        let named_after = |&i: &usize| films[i].words.windows(key.len()).any(|part| part == key);
-        if !sorts_films(&key) && (labeled || list.iter().any(named_after)) {
+        let has = |name: &str| {
+            let name = words(name);
+            let films = list.iter().map(|&i| &films[i].words);
+            let found = films.filter(|title| title.windows(name.len().max(1)).any(|w| w == name));
+            found.count()
+        };
+        // A plain folder such as "War" is a series only if every title carries its name.
+        let name = trilogy(folder)
+            .or_else(|| collection(folder).filter(|name| has(name) > 0))
+            .or_else(|| (has(folder) == list.len()).then_some(folder));
+        if let Some(name) = name {
             groups.add(name.to_owned(), Shared::Folder, &films, list);
         }
     }
 
     for (base, mut list) in follow_ups(&films) {
-        list.retain(|i| !groups.taken.contains(i));
         let first = list.iter().filter_map(|&i| films[i].year).min();
+        list.retain(|i| !groups.taken.contains(i));
         // A remake shares the title. The follow-ups belong to the latest version before them.
         let original = films
             .iter()
@@ -349,13 +288,13 @@ fn follow_ups(films: &[Film]) -> Vec<(Vec<String>, Vec<usize>)> {
         }
     }
     for (base, list) in extended {
-        // "Up in the Air" does not continue "Up". One short word needs two follow-ups.
+        // "Up in the Air" does not continue "Up", and "Last Night in Soho" does not
+        // continue "Last Night". Without a number, it takes two words and two follow-ups.
         let strong = base
             .iter()
             .filter(|w| !matches!(w.as_str(), "the" | "a" | "an"))
             .count();
-        let length: usize = base.iter().map(|word| word.len()).sum();
-        if strong > 1 || (list.len() > 1 && length > 3) {
+        if strong > 1 && list.len() > 1 {
             stated.entry(base.to_vec()).or_default().extend(list);
         }
     }

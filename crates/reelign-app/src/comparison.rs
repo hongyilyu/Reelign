@@ -460,7 +460,11 @@ impl Comparison {
             let label = track.label(attempt.source);
             let path = self.reference.with_extension(format!(
                 "{}.{}.{}.{}",
-                track.language,
+                if track.bilingual {
+                    "zh.en"
+                } else {
+                    &track.language
+                },
                 attempt.source.label(),
                 track.id,
                 track.extension

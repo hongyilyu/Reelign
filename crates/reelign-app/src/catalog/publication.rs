@@ -458,7 +458,7 @@ pub(super) async fn publish(fix: Fix, plex: Option<&dyn Plex>) -> Result<(), Err
     if let Err(error) = attempt(&plan, &mut record).await {
         if save == Save::BesideVideo
             && matches!(&error, Error::Folder(e)
-            if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::Unsupported))
+            if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::Unsupported))
         {
             plan.revision
                 .verify(&plan.root, &plan.video, &plan.source)?;
@@ -513,6 +513,30 @@ async fn attempt(plan: &Plan, record: &mut Record) -> Result<(), Error> {
     Ok(())
 }
 
+/// Saved copies are not candidates, so a deleted one would settle its title forever.
+pub(super) async fn release_deleted(root: i64) -> Result<(), Error> {
+    for row in db::query!(
+        "SELECT p.id, p.destination FROM publications p JOIN editions e ON e.id = p.edition_id
+        WHERE e.root_id = {root} AND e.unavailable = 0
+        AND p.state = 'saved' AND p.local = 0 AND p.previous IS NULL"
+    )
+    .select()
+    .await?
+    {
+        let copy = path(row.try_get("destination")?);
+        if fs::symlink_metadata(copy).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+            let id = row.try_get::<i64>("id")?;
+            db::query!(
+                "UPDATE publications SET state='undone', detail='The copy was removed outside Reelign.'
+                WHERE id={id} AND state='saved'"
+            )
+            .update()
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn retry_refresh(id: i64, plex: Option<&dyn Plex>) -> Result<(), Error> {
     refresh::request(
         id,
@@ -530,9 +554,9 @@ async fn install(plan: &Plan, record: &mut Record) -> Result<(), Error> {
     if let Some(old) = &old {
         dir.verify(old, &name)?;
     } else if dir.exists(&name)? {
-        return Err(Error::Invalid(
-            "This name is already in use. Export a local copy instead.",
-        ));
+        return Err(
+            io::Error::new(io::ErrorKind::AlreadyExists, "This name is already in use.").into(),
+        );
     }
     let identity = dir.stage(record, &plan.bytes)?;
     let id = record.id;

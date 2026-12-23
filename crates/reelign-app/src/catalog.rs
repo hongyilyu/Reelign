@@ -188,13 +188,16 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
         Command::Reopen(questions) => {
             let mut tx = db::begin().await?;
             for Question {
-                edition, target, ..
+                edition,
+                generation,
+                target,
             } in questions
             {
                 let target = target.map(|t| serde_json::to_string(&t)).transpose()?;
                 db::query!(
                     tx,
-                    "DELETE FROM left_as_is WHERE edition_id = {edition} AND target IS {target}"
+                    "DELETE FROM left_as_is WHERE edition_id = {edition}
+                    AND generation = {generation} AND target IS {target}"
                 )
                 .delete()
                 .await?;
@@ -283,6 +286,11 @@ async fn add_folders(paths: Vec<PathBuf>) -> Result<(), Error> {
     let mut failures = vec![];
     let mut selected = BTreeSet::new();
     for path in paths {
+        // A saved folder is scanned as it is, even if a link has replaced it.
+        if saved.iter().any(|root| root.path == path) {
+            selected.insert(path);
+            continue;
+        }
         match tokio::fs::canonicalize(&path).await {
             Ok(root) => {
                 selected.insert(root);
@@ -464,7 +472,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
         .await?;
     }
     tx.commit().await?;
-    Ok(())
+    publication::release_deleted(root_id).await
 }
 
 async fn snapshot() -> Snapshot {

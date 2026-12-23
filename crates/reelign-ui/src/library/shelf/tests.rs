@@ -11,6 +11,8 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
         results: vec![Outcome {
             target: Target::English,
             verdict,
+            files: vec![0],
+            name_taken: false,
             detail: String::new(),
         }],
         error: None,
@@ -58,11 +60,7 @@ fn part(name: &str, position: usize, item: Item) -> Item {
 }
 
 fn late(ms: i64) -> Verdict {
-    Verdict::Fix {
-        candidate: 0,
-        change: Change::Shift(-ms),
-        name_taken: false,
-    }
+    Verdict::Fix(Change::Shift(-ms))
 }
 
 fn shelf(items: Vec<Item>) -> Shelf {
@@ -130,7 +128,7 @@ fn films_in_a_series_are_decided_one_at_a_time() {
 }
 
 #[test]
-fn a_summary_names_whole_seasons_and_series() {
+fn a_summary_names_shows_and_series_once() {
     let shelf = shelf(vec![
         episode(1, "Harbor", 2, 1, late(2_400)),
         episode(2, "Harbor", 2, 2, late(2_400)),
@@ -142,7 +140,7 @@ fn a_summary_names_whole_seasons_and_series() {
     ]);
     assert_eq!(
         shelf.describe(shelf.decisions.iter()),
-        "An episode of City Desk, Harbor season 2, 2 Lantern Street films and Salt Flats"
+        "An episode of City Desk, 2 episodes of Harbor, 2 Lantern Street films and Salt Flats"
     );
 }
 
@@ -196,4 +194,61 @@ fn numbers_read_naturally() {
     assert_eq!(seconds(1_250), "1.25 seconds");
     assert_eq!(plural(1, "title"), "1 title");
     assert_eq!(list(&["a".into(), "b".into(), "c".into()]), "a, b and c");
+}
+
+#[test]
+fn two_languages_of_one_film_are_separate_decisions() {
+    let mut moon = film(1, "Moon (2009)", late(2_400));
+    moon.editions[0].results.push(Outcome {
+        target: Target::French,
+        verdict: late(900),
+        files: vec![1],
+        name_taken: false,
+        detail: String::new(),
+    });
+    let shelf = Shelf::new(Catalog {
+        items: vec![moon, film(2, "Salt Flats (1998)", late(500))],
+        targets: vec![Target::English, Target::French],
+        ..Catalog::default()
+    });
+    for (index, decision) in shelf.decisions.iter().enumerate() {
+        let subject = shelf.subject(decision.cases[0]);
+        assert_eq!(shelf.decision_for(subject), Some(index));
+    }
+    assert_eq!(shelf.brief(&shelf.decisions[1]), "French 0.9 s late");
+    // One title, whatever the number of its problems.
+    assert_eq!(
+        shelf.describe(shelf.decisions.iter()),
+        "Moon and Salt Flats"
+    );
+}
+
+#[test]
+fn a_title_opens_the_copy_that_has_a_problem() {
+    let mut item = film(1, "Moon (2009)", Verdict::InSync);
+    item.editions.push(edition(2, late(1_800)));
+    assert_eq!(subject(&item), (2, Some(Target::English)));
+    let shelf = shelf(vec![item]);
+    assert_eq!(shelf.decision_for((2, Some(Target::English))), Some(0));
+}
+
+#[test]
+fn a_result_from_an_outdated_check_offers_no_fix() {
+    let mut item = film(1, "Moon (2009)", late(1_800));
+    let case = |shelf: &Shelf| shelf.decisions[0].cases[0];
+    let current = shelf(vec![item.clone()]);
+    assert!(current.fix(case(&current), None, 0).is_some());
+    item.editions[0].current = false;
+    let stale = shelf(vec![item]);
+    assert!(stale.fix(case(&stale), None, 0).is_none());
+}
+
+#[test]
+fn a_new_copy_of_a_checked_title_still_counts_as_unchecked() {
+    let mut item = film(1, "Moon (2009)", Verdict::Missing);
+    item.editions.push(edition(2, Verdict::InSync));
+    item.editions[1].state = EditionState::Idle;
+    let shelf = shelf(vec![item]);
+    assert_eq!(shelf.titles_in(&[EditionState::Idle]), 1);
+    assert_eq!(shelf.unchecked(), [2]);
 }

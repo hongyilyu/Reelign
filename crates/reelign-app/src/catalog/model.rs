@@ -209,6 +209,16 @@ pub enum Problem {
     Result(Target, Verdict),
 }
 
+impl Problem {
+    /// Affected language. A failed check or save concerns the whole file.
+    pub fn target(self) -> Option<Target> {
+        match self {
+            Self::Result(target, _) => Some(target),
+            Self::Blocked | Self::Unconfirmed(_) => None,
+        }
+    }
+}
+
 impl Edition {
     /// Problems in the order they should be handled, excluding settled ones.
     pub fn problems(&self) -> impl Iterator<Item = Problem> {
@@ -238,6 +248,11 @@ impl Edition {
             .chain(results)
     }
 
+    /// Result of the last check for this target.
+    pub fn outcome(&self, target: Target) -> Option<&Outcome> {
+        self.results.iter().find(|r| r.target == target)
+    }
+
     /// Permission to save this candidate, while its check is current.
     pub fn approval(&self, candidate: usize) -> Option<Approval> {
         self.current.then_some(Approval {
@@ -264,6 +279,10 @@ pub struct Outcome {
     pub target: Target,
     /// Conclusion for this target.
     pub verdict: Verdict,
+    /// Positions of the previews behind the verdict, best first.
+    pub files: Vec<usize>,
+    /// A file of the user's already has the name a player looks for.
+    pub name_taken: bool,
     /// Evidence or reason for the result.
     pub detail: String,
 }
@@ -274,14 +293,7 @@ pub enum Verdict {
     /// A track the player can already use follows the speech.
     InSync,
     /// Exactly one local file fits after a single change.
-    Fix {
-        /// Position in the stored previews.
-        candidate: usize,
-        /// What the change does to the file.
-        change: Change,
-        /// A file of the user's already has the name a player looks for.
-        name_taken: bool,
-    },
+    Fix(Change),
     /// The candidates leave a decision to the reviewer.
     Review(Doubt),
     /// Search completed without a candidate.

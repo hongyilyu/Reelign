@@ -5,25 +5,30 @@ mod view;
 
 use gpui::{Context, Pixels, Task, Window};
 use reelign_app::{
-    Command, EditionState, Fix, Inspection, Problem, Publication, Question, SaveState, Target,
+    Command, EditionState, Fix, Inspection, Publication, Question, SaveState, Target,
 };
 
-use super::{Library, map::Entry, shelf::Key};
+use super::{
+    Library,
+    map::Entry,
+    shelf::{Key, Subject},
+};
 pub(super) use view::alert;
 
 pub(super) const PANEL_PADDING: f32 = 30.;
 
-/// What the side panel shows. A title is identified by one of its files.
+/// What the side panel shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Panel {
     Row(Key),
-    Title(i64),
+    Title(Subject),
 }
 
 /// Stored timing evidence for the open title.
 pub(super) struct Evidence {
     edition: i64,
-    generation: i64,
+    /// Check the evidence came from. `None` while one was still running.
+    checked: Option<i64>,
     state: Loaded,
     /// File picked by the user when several fit.
     picked: Option<usize>,
@@ -64,7 +69,6 @@ impl Library {
         if !self.find.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
-        self.last = None;
         self.error = None;
         self.panel = panel;
         self.evidence = None;
@@ -81,13 +85,13 @@ impl Library {
         self.reveal();
     }
 
-    fn decision_panel(&self, index: usize) -> Option<Panel> {
+    pub(super) fn decision_panel(&self, index: usize) -> Option<Panel> {
         let decision = self.shelf.decisions.get(index)?;
-        Some(Panel::Title(self.shelf.edition(decision.cases[0]).id))
+        Some(Panel::Title(self.shelf.subject(decision.cases[0])))
     }
 
     /// Bring the open title's row into view.
-    fn reveal(&self) {
+    pub(super) fn reveal(&self) {
         let Some(&edition) = self.chosen.first() else {
             return;
         };
@@ -119,33 +123,37 @@ impl Library {
                     .map(|e| e.id)
                     .collect()
             }),
-            Some(Panel::Title(id)) => match self.shelf.decision_for(*id) {
+            Some(Panel::Title(subject)) => match self.shelf.decision_for(*subject) {
                 Some(index) => self.shelf.decisions[index]
                     .cases
                     .iter()
                     .map(|&case| self.shelf.edition(case).id)
                     .collect(),
-                None => self.shelf.find(*id).map_or_else(Vec::new, |(item, _)| {
-                    item.editions.iter().map(|e| e.id).collect()
-                }),
+                None => self
+                    .shelf
+                    .find(subject.0)
+                    .map_or_else(Vec::new, |(item, _)| {
+                        item.editions.iter().map(|e| e.id).collect()
+                    }),
             },
         };
         if self.chosen.is_empty() {
             self.panel = None;
         }
-        let Some(Panel::Title(id)) = self.panel else {
+        let Some(Panel::Title((id, _))) = self.panel else {
             self.evidence = None;
             return;
         };
         let Some((_, edition)) = self.shelf.find(id) else {
             return;
         };
-        let (generation, readable) = (edition.generation, edition.has_preview);
         let checking = matches!(edition.state, EditionState::Queued | EditionState::Checking);
+        let checked = (!checking).then_some(edition.generation);
+        let readable = edition.has_preview;
         if self
             .evidence
             .as_ref()
-            .is_some_and(|e| e.edition == id && (e.generation == generation || checking))
+            .is_some_and(|e| e.edition == id && (checking || e.checked == checked))
         {
             return;
         }
@@ -173,7 +181,7 @@ impl Library {
         };
         self.evidence = Some(Evidence {
             edition: id,
-            generation,
+            checked,
             state,
             picked: None,
             shift: 0,
@@ -183,13 +191,12 @@ impl Library {
     }
 
     /// Save the fix of every case in these decisions.
-    pub(super) fn save(&mut self, decisions: &[usize], shift: i64, cx: &mut Context<Self>) {
+    pub(super) fn save(&mut self, decisions: &[usize], cx: &mut Context<Self>) {
         let cases = decisions
             .iter()
-            .filter_map(|&i| self.shelf.decisions.get(i))
-            .flat_map(|d| &d.cases);
+            .flat_map(|&i| &self.shelf.decisions[i].cases);
         let fixes: Vec<_> = cases
-            .filter_map(|&case| Some((self.shelf.edition(case).id, self.shelf.fix(case, shift)?)))
+            .filter_map(|&case| Some((self.shelf.edition(case).id, self.shelf.fix(case, None, 0)?)))
             .collect();
         self.publish(fixes, cx);
     }
@@ -209,29 +216,14 @@ impl Library {
         self.send(Command::Publish(fixes), cx);
     }
 
-    fn leave(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(decision) = self.shelf.decisions.get(index) else {
-            return;
-        };
-        let questions: Vec<_> = decision
-            .cases
-            .iter()
-            .filter_map(|&case| {
-                let edition = self.shelf.edition(case);
-                match case.problem {
-                    Problem::Result(target, _) => Some(edition.question(Some(target))),
-                    Problem::Blocked => Some(edition.question(None)),
-                    Problem::Unconfirmed(_) => None,
-                }
-            })
-            .collect();
+    fn leave(&mut self, questions: Vec<Question>, cx: &mut Context<Self>) {
         self.begin(Answer::Left(questions.clone()));
         self.send(Command::Leave(questions), cx);
     }
 
     fn begin(&mut self, answer: Answer) {
         let position = match self.panel {
-            Some(Panel::Title(id)) => self.shelf.decision_for(id),
+            Some(Panel::Title(subject)) => self.shelf.decision_for(subject),
             _ => None,
         };
         self.last = None;
@@ -243,26 +235,28 @@ impl Library {
         let Some(Step { answer, position }) = self.step.take() else {
             return;
         };
-        let answer = match answer {
-            Answer::Saved(mut saved) => {
-                saved.retain(|&(id, target)| self.copy(id, target).is_some());
-                if saved.is_empty() {
-                    return;
-                }
-                Answer::Saved(saved)
-            }
-            Answer::Left(_) if self.error.is_some() => return,
-            other => other,
-        };
+        let stands = self.stands(&answer);
         self.last = Some(answer);
-        if let Some(position) = position {
-            let next = self
+        if let Some(position) = position.filter(|_| stands) {
+            self.panel = self
                 .decision_panel(position)
                 .or_else(|| self.decision_panel(0));
             self.evidence = None;
-            self.panel = next;
             self.settle_panel(cx);
             self.reveal();
+        }
+    }
+
+    /// Whether the snapshot still shows this answer. Failed and undone ones leave no trace.
+    fn stands(&self, answer: &Answer) -> bool {
+        match answer {
+            Answer::Saved(saved) => saved.iter().any(|&(id, t)| self.copy(id, t).is_some()),
+            Answer::Left(questions) => questions.iter().any(|q| {
+                self.shelf.find(q.edition).is_some_and(|(_, edition)| {
+                    edition.generation == q.generation && edition.left.contains(&q.target)
+                })
+            }),
+            Answer::Split(series) => self.shelf.row(&Key::Series(series.clone())).is_none(),
         }
     }
 
@@ -275,39 +269,34 @@ impl Library {
     }
 
     fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(answer) = self.last.take() else {
-            return;
-        };
-        let (command, edition) = match answer {
-            Answer::Saved(saved) => {
-                let ids = saved
-                    .iter()
-                    .filter_map(|&(id, t)| self.copy(id, t).map(|copy| copy.id))
-                    .collect();
-                (Command::Undo(ids), saved.first().map(|s| s.0))
+        let (command, subject) = match &self.last {
+            None => return,
+            Some(Answer::Saved(saved)) => {
+                let copies = saved.iter().filter_map(|&(id, t)| self.copy(id, t));
+                let ids = copies.map(|copy| copy.id).collect();
+                let first = saved.first().map(|&(id, target)| (id, Some(target)));
+                (Command::Undo(ids), first)
             }
-            Answer::Left(questions) => {
-                let edition = questions.first().map(|q| q.edition);
-                (Command::Reopen(questions), edition)
+            Some(Answer::Left(questions)) => {
+                let first = questions.first().map(|q| (q.edition, q.target));
+                (Command::Reopen(questions.clone()), first)
             }
-            Answer::Split(series) => {
-                let together = true;
+            Some(Answer::Split(series)) => {
+                let (series, together) = (series.clone(), true);
                 (Command::GroupFilms { series, together }, None)
             }
         };
         if self.panel.is_some() {
-            self.show(edition.map(Panel::Title), window, cx);
+            self.show(subject.map(Panel::Title), window, cx);
         }
         self.send(command, cx);
     }
 
     pub(super) fn check_again(&mut self, decisions: &[usize], cx: &mut Context<Self>) {
-        let editions = decisions
+        let cases = decisions
             .iter()
-            .filter_map(|&i| self.shelf.decisions.get(i))
-            .flat_map(|d| &d.cases)
-            .map(|&case| self.shelf.edition(case).id)
-            .collect();
+            .flat_map(|&i| &self.shelf.decisions[i].cases);
+        let editions = cases.map(|&case| self.shelf.edition(case).id).collect();
         self.recheck(editions, cx);
     }
 

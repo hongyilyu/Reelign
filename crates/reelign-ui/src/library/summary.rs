@@ -1,5 +1,7 @@
 //! The library in a few sentences, with one action for each kind of problem.
 
+use std::collections::HashSet;
+
 use gpui::{AnyElement, Context, Div, FontWeight, Role, Stateful, div, prelude::*, px, rgb};
 
 use super::{
@@ -82,14 +84,19 @@ impl Library {
     }
 
     fn topic(&self, topic: Topic, decisions: &[&Decision], cx: &Context<Self>) -> Div {
-        let titles = decisions.iter().map(|d| self.shelf.titles(d)).sum();
+        let items: HashSet<_> = decisions
+            .iter()
+            .flat_map(|d| d.cases.iter().map(|case| case.item))
+            .collect();
+        let titles = items.len();
         let what = topic.headline(titles);
         let names = self.shelf.describe(decisions.iter().copied());
-        let chosen = |d: &&Decision| {
-            d.cases
-                .iter()
-                .any(|&case| self.chosen.contains(&self.shelf.edition(case).id))
+        let current = match self.panel {
+            Some(Panel::Title(subject)) => self.shelf.decision_for(subject),
+            _ => None,
         };
+        let current = current.map(|i| &self.shelf.decisions[i]);
+        let chosen = |d: &&Decision| current.is_some_and(|current| std::ptr::eq(*d, current));
         let open = self.open == Some(topic) || decisions.iter().any(chosen);
         let action = self.topic_action(topic, titles, cx);
         line()
@@ -163,7 +170,7 @@ impl Library {
                     }))
             }
             Topic::Shift | Topic::Speed | Topic::Copy => {
-                self.folder_action(button, cx, move |view, _, cx| view.save(&of(view), 0, cx))
+                self.folder_action(button, cx, move |view, _, cx| view.save(&of(view), cx))
             }
             Topic::Missing | Topic::Blocked => self.action(button, cx, move |view, _, cx| {
                 view.check_again(&of(view), cx)
@@ -174,11 +181,12 @@ impl Library {
     fn decision_row(&self, decision: &Decision, chosen: bool, cx: &Context<Self>) -> Stateful<Div> {
         let title = self.shelf.title(decision);
         let brief = self.shelf.brief(decision);
-        let edition = self.shelf.edition(decision.cases[0]).id;
-        choice(("decision", edition as usize), title, brief)
+        let subject = self.shelf.subject(decision.cases[0]);
+        let id = format!("decision-{subject:?}");
+        choice(gpui::SharedString::from(id), title, brief)
             .when(chosen, |el| el.bg(rgb(HOVER)))
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.show(Some(Panel::Title(edition)), window, cx);
+                view.show(Some(Panel::Title(subject)), window, cx);
             }))
     }
 }

@@ -19,7 +19,7 @@ use comparison::Screen;
 use details::Page;
 use find::Find;
 use gpui::{
-    Context, Div, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState,
+    ClickEvent, Context, Div, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState,
     PathPromptOptions, Pixels, Role, Stateful, Task, Window, div, prelude::*, px, rgb,
 };
 use map::Entry;
@@ -329,12 +329,16 @@ impl Library {
         if self.busy() {
             button.opacity(0.5).tab_stop(false)
         } else {
-            button
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    run(view, window, cx);
-                    cx.notify();
-                }))
+            button.cursor_pointer().on_click(cx.listener(
+                move |view, event: &ClickEvent, window, cx| {
+                    // The panel moves on after an answer. The second half of a
+                    // double click must not answer the next decision too.
+                    if event.click_count() < 2 {
+                        run(view, window, cx);
+                        cx.notify();
+                    }
+                },
+            ))
         }
     }
 
@@ -444,6 +448,10 @@ impl Library {
     fn overview(&mut self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> Div {
         let width = window.viewport_size().width;
         let side = self.side(cx);
+        // The smallest windows have no room for both.
+        if narrow && side.is_some() && window.viewport_size().height < px(COMPACT) {
+            return div().flex_1().min_h_0().children(side);
+        }
         let main = div()
             .flex_1()
             .min_w_0()
@@ -513,20 +521,28 @@ impl Library {
             }
             return;
         }
-        // Arrow keys step through the decisions while one is open.
-        if let (Page::Overview, Some(Panel::Title(id))) = (&self.page, &self.panel)
-            && matches!(key, "up" | "down")
-            && let Some(at) = self.shelf.decision_for(*id)
-        {
-            let next = if key == "up" {
-                at.checked_sub(1)
-            } else {
-                Some(at + 1)
+        if let (Page::Overview, Some(Panel::Title(open))) = (&self.page, &self.panel) {
+            // Up and down step through the decisions, left and right through every title.
+            let next = match key {
+                "up" | "down" => self.shelf.decision_for(*open).and_then(|at| {
+                    let next = if key == "up" {
+                        at.checked_sub(1)?
+                    } else {
+                        at + 1
+                    };
+                    self.decision_panel(next)
+                }),
+                "left" | "right" => self.shelf.beside(open.0, key == "right").map(Panel::Title),
+                _ => None,
             };
-            if let Some(next) = next.filter(|&n| n < self.shelf.decisions.len()) {
-                self.show_decision(next, window, cx);
+            if next.is_some() {
+                self.show(next, window, cx);
+                self.reveal();
+                return;
             }
-            return;
+            if matches!(key, "up" | "down" | "left" | "right") {
+                return;
+            }
         }
         let rows = match &self.page {
             Page::Inspect { rows, .. } => rows,
@@ -546,6 +562,8 @@ impl Library {
     }
 }
 
+const COMPACT: f32 = 430.;
+
 fn panel_width(window: Pixels) -> Pixels {
     if window < px(720.) {
         window
@@ -559,7 +577,7 @@ fn panel_width(window: Pixels) -> Pixels {
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
-        let compact = size.height < px(430.);
+        let compact = size.height < px(COMPACT);
         let narrow = size.width < px(720.);
         let panel = panel_width(size.width);
         let body = div()

@@ -80,8 +80,8 @@ fn a_series_folder_groups_unrelated_titles_and_a_sorting_folder_does_not() {
         grouped([
             "Tin Harbour Trilogy/The Salt Road (2008)/The Salt Road (2008).mkv",
             "Tin Harbour Trilogy/North of Nowhere (2015).mkv",
-            "Criterion Collection/Ikiru (1952).mkv",
-            "Criterion Collection/Moon (2009).mkv",
+            "Spielberg Collection/Jurassic Park (1993)/Jurassic Park (1993).mkv",
+            "Spielberg Collection/Jaws (1975)/Jaws (1975).mkv",
             "A-F/Heat (1995).mkv",
             "A-F/Brazil (1985).mkv",
             "2010s/Whiplash (2014).mkv",
@@ -121,8 +121,12 @@ fn a_shared_first_word_or_a_number_alone_is_not_a_series() {
         "Blade Runner (1982).mkv",
         "Frozen (2013).mkv",
         "Frozen River (2008).mkv",
-        "Once (2007).mkv",
-        "Once Upon a Time in America (1984).mkv",
+        "Black (2005).mkv",
+        "Black Swan (2010).mkv",
+        "Black Panther (2018).mkv",
+        "Last Night (2010).mkv",
+        "Last Night in Soho (2021).mkv",
+        "Apollo 11 (2019).mkv",
         "Apollo 13 (1995).mkv",
         "District 9 (2009).mkv",
         "Malcolm X (1992).mkv",
@@ -133,6 +137,35 @@ fn a_shared_first_word_or_a_number_alone_is_not_a_series() {
         "It Follows (2014).mkv",
     ];
     assert_eq!(grouped(films), films.map(|_| None));
+}
+
+#[test]
+fn a_genre_folder_is_not_a_series_when_one_title_contains_its_name() {
+    let films = [
+        "War/War Horse (2011).mkv",
+        "War/Dunkirk (2017).mkv",
+        "War/Das Boot (1981).mkv",
+    ];
+    assert_eq!(grouped(films), films.map(|_| None));
+}
+
+#[test]
+fn films_of_one_series_join_across_folders() {
+    let mut items = library(&[
+        "Lantern Street Collection/Lantern Street (1994).mkv",
+        "Lantern Street Collection/Lantern Street 2 (1997).mkv",
+        "New/Lantern Street 3 (2001).mkv",
+    ]);
+    let roots = [LibraryRoot {
+        id: 1,
+        path: "/films".into(),
+    }];
+    group(&mut items, &roots, &HashSet::new());
+    let positions: Vec<_> = items
+        .iter()
+        .filter_map(|i| Some(i.series.as_ref()?.position))
+        .collect();
+    assert_eq!(positions, [1, 2, 3]);
 }
 
 #[test]

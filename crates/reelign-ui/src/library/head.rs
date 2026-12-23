@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use gpui::{Context, Div, FontWeight, Role, Stateful, div, prelude::*, px, relative, rgb};
-use reelign_app::{Command, Target};
+use reelign_app::{Command, EditionState, Target};
 
 use super::{
     Library, Pace, View,
@@ -20,14 +20,11 @@ impl Library {
         let shelf = &self.shelf;
         let count = shelf.count;
         let catalog = &shelf.catalog;
-        let unchecked = shelf.unchecked();
+        let unchecked = shelf.titles_in(&[EditionState::Idle]);
         let mut action = None;
         let mut asks = false;
         let mut also = None;
-        let (headline, text) = if self.scanning() {
-            let found = self.backend.videos_found();
-            (plural(found, "video"), "Still looking.".to_owned())
-        } else if catalog.active || catalog.paused {
+        let (headline, text) = if catalog.active || catalog.paused {
             let label = if catalog.active { "Pause" } else { "Resume" };
             let resume = catalog.paused && !catalog.active;
             action = Some(self.action(quiet(NEXT, label), cx, move |view, _, cx| {
@@ -43,9 +40,10 @@ impl Library {
             let text = if resume {
                 "Paused.".into()
             } else {
-                let left = self
-                    .pace
-                    .and_then(|pace| time_left(pace, count.done(), count.total));
+                let left = self.pace.and_then(|pace| {
+                    let left = shelf.titles_in(&[EditionState::Queued, EditionState::Checking]);
+                    time_left(pace, count.done(), left)
+                });
                 format!(
                     "{}You can close Reelign and it carries on next time.",
                     left.map_or_else(String::new, |left| format!("{left} "))
@@ -59,6 +57,9 @@ impl Library {
                 ),
                 text,
             )
+        } else if self.scanning() {
+            let found = self.backend.videos_found();
+            (plural(found, "video"), "Still looking.".to_owned())
         } else if count.needs_user() > 0 {
             if !panel {
                 action = Some(
@@ -69,7 +70,7 @@ impl Library {
                         })),
                 );
             }
-            also = (!unchecked.is_empty()).then(|| format!("Check {} more", number(count.waiting)));
+            also = (unchecked > 0).then(|| format!("Check {} more", number(unchecked)));
             (
                 format!(
                     "{} of {} need{} you",
@@ -82,10 +83,10 @@ impl Library {
                     plural(shelf.decisions.len(), "decision")
                 ),
             )
-        } else if !unchecked.is_empty() {
+        } else if unchecked > 0 {
             asks = true;
-            action = Some(self.check_button(cx));
-            let kinds = if count.waiting == count.total {
+            action = self.languages.is_none().then(|| self.check_button(cx));
+            let kinds = if unchecked == count.total {
                 format!("{}. ", self.kinds())
             } else {
                 String::new()
@@ -96,10 +97,10 @@ impl Library {
                 .map(|t| t.label().to_owned())
                 .collect();
             (
-                if count.waiting == count.total {
+                if unchecked == count.total {
                     plural(count.total, "title")
                 } else {
-                    format!("{} to check", plural(count.waiting, "new title"))
+                    format!("{} to check", plural(unchecked, "new title"))
                 },
                 format!("{kinds}Check them for {} subtitles?", list(&languages)),
             )
@@ -115,11 +116,11 @@ impl Library {
             )
         } else {
             (
-                "Everything is in sync".into(),
+                "Nothing needs you".into(),
                 format!("{} checked.", plural(count.total, "title")),
             )
         };
-        let running = !self.scanning() && catalog.active;
+        let running = catalog.active;
         div()
             .flex_shrink_0()
             .px(px(if narrow { 20. } else { 32. }))
@@ -372,10 +373,10 @@ impl Library {
     }
 }
 
-fn time_left(pace: Pace, done: usize, total: usize) -> Option<String> {
+fn time_left(pace: Pace, done: usize, left: usize) -> Option<String> {
     let finished = done.checked_sub(pace.done).filter(|&n| n > 0)?;
     let elapsed = Instant::now().duration_since(pace.since).as_secs_f64();
-    estimate(elapsed / finished as f64 * (total - done) as f64)
+    estimate(elapsed / finished as f64 * left as f64)
 }
 
 fn estimate(seconds: f64) -> Option<String> {

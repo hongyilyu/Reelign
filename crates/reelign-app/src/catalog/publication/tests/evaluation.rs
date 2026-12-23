@@ -311,7 +311,7 @@ async fn evaluate(
             review: None,
         }),
     });
-    let report = worker::summarize(batch, "Synthetic".into(), &[Target::English], vec![])
+    let report = worker::summarize(batch, "Synthetic".into(), &[Target::English], vec![], None)
         .map_err(io::Error::other)?;
     let mut previews = report
         .evidence

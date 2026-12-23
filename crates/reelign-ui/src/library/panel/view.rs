@@ -1,5 +1,7 @@
 //! How the open row or title looks.
 
+use std::collections::BTreeSet;
+
 use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
 };
@@ -16,8 +18,8 @@ use crate::{
     library::{
         map::group_name,
         shelf::{
-            Decision, Key, Kind, Mark, brief, destination, item_name, mark, number, plural,
-            seconds, status,
+            Case, Decision, Key, Kind, Mark, brief_change, item_name, mark, number, plural,
+            seconds, status, subject,
         },
         summary::choice,
     },
@@ -28,13 +30,14 @@ use crate::{
 const ANSWER: &str = "answer";
 
 impl Library {
+    /// What there is to read scrolls. Controls stay below it, in view at any height.
     pub(in crate::library) fn side(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let content = match self.panel.as_ref()? {
-            Panel::Row(key) => self.row_panel(key, cx)?,
-            Panel::Title(id) => match self.shelf.decision_for(*id) {
-                Some(index) => self.decision(index, cx),
+        let (content, controls) = match self.panel.as_ref()? {
+            Panel::Row(key) => (self.row_panel(key, cx)?, div()),
+            Panel::Title(subject) => match self.shelf.decision_for(*subject) {
+                Some(index) => self.decision(&self.shelf.decisions[index], subject.0, cx),
                 None => {
-                    let (item, edition) = self.shelf.find(*id)?;
+                    let (item, edition) = self.shelf.find(subject.0)?;
                     self.settled(item, edition, cx)
                 }
             },
@@ -44,63 +47,70 @@ impl Library {
             .on_click(cx.listener(|view, _, window, cx| view.show(None, window, cx)));
         Some(
             div()
-                .id("panel")
+                .relative()
                 .size_full()
-                .overflow_y_scroll()
+                .flex()
+                .flex_col()
                 .bg(rgb(PAPER))
-                .px(px(PANEL_PADDING))
-                .pt(px(18.))
-                .pb_8()
+                .py(px(18.))
                 .child(
                     div()
-                        .relative()
-                        .child(content)
-                        .child(close.absolute().top(px(-7.)).right(px(-11.))),
+                        .id("panel")
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(PANEL_PADDING))
+                        .child(content),
                 )
-                .children(self.error.as_ref().map(|error| alert(error).mt_4()))
-                .children(self.taken_back(cx).map(|undo| undo.mt_5()))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(PANEL_PADDING))
+                        .child(controls)
+                        .children(self.error.as_ref().map(|error| alert(error).mt_4()))
+                        .children(self.taken_back(cx).map(|undo| undo.mt_5())),
+                )
+                .child(close.absolute().top(px(11.)).right(px(PANEL_PADDING - 11.)))
                 .into_any_element(),
         )
     }
 
     /// Says what the last answer did, with a way back.
     pub(in crate::library) fn taken_back(&self, cx: &Context<Self>) -> Option<Div> {
-        let name = |id: i64| {
-            self.shelf
-                .find(id)
-                .map_or_else(String::new, |(item, _)| item_name(item))
-        };
-        let titles = |mut ids: Vec<i64>| {
-            ids.dedup();
-            match ids.as_slice() {
-                [only] => name(*only),
-                many => plural(many.len(), "title"),
+        let answer = self.last.as_ref().filter(|answer| self.stands(answer))?;
+        let titles = |ids: &mut dyn Iterator<Item = i64>| {
+            let names: BTreeSet<_> = ids
+                .filter_map(|id| Some(item_name(self.shelf.find(id)?.0)))
+                .collect();
+            match names.first() {
+                Some(only) if names.len() == 1 => only.clone(),
+                _ => plural(names.len(), "title"),
             }
         };
-        let answer = self.last.as_ref()?;
-        let exported = match answer {
-            Answer::Saved(saved) => saved
-                .iter()
-                .filter_map(|&(id, target)| self.copy(id, target))
-                .find(|copy| copy.state == SaveState::Exported)
-                .map(|copy| copy.path.clone()),
-            _ => None,
-        };
+        let mut exported = None;
         let text = match answer {
-            Answer::Saved(saved) if exported.is_some() => format!(
-                "Saved {} in Reelign’s exports folder.",
-                match saved.len() {
-                    1 => "a fixed copy".into(),
-                    n => format!("{} fixed copies", number(n)),
-                }
-            ),
             Answer::Saved(saved) => {
-                format!("Fixed {}.", titles(saved.iter().map(|s| s.0).collect()))
+                let copies = || {
+                    let copy = |&(id, target): &(i64, Target)| Some((id, self.copy(id, target)?));
+                    saved.iter().filter_map(copy)
+                };
+                let mut exports = copies().filter(|(_, c)| c.state == SaveState::Exported);
+                exported = exports.next().map(|(_, copy)| copy.path.clone());
+                let away = usize::from(exported.is_some()) + exports.count();
+                let mut text = format!("Fixed {}.", titles(&mut copies().map(|(id, _)| id)));
+                match away {
+                    0 => {}
+                    1 => text.push_str(" The copy is in Reelign’s exports folder."),
+                    n if n == copies().count() => {
+                        text.push_str(" The copies are in Reelign’s exports folder.");
+                    }
+                    n => text.push_str(&format!(" {} are in Reelign’s exports folder.", number(n))),
+                }
+                text
             }
             Answer::Left(left) => {
                 format!(
                     "Left {} as is.",
-                    titles(left.iter().map(|q| q.edition).collect())
+                    titles(&mut left.iter().map(|q| q.edition))
                 )
             }
             Answer::Split(name) => format!("{name} is now listed as separate films."),
@@ -160,7 +170,7 @@ impl Library {
                     count if count.total == 0 => "not found".into(),
                     count if count.waiting + count.checking > 0 => "to check".into(),
                     _ if group.len() == 1 => status(&items[group[0]]),
-                    _ => "in sync".into(),
+                    _ => "settled".into(),
                 },
                 1 => decision
                     .clone()
@@ -171,8 +181,8 @@ impl Library {
             let target = decision
                 .clone()
                 .next()
-                .map(|d| self.shelf.edition(d.cases[0]).id)
-                .or_else(|| Some(items[*group.first()?].editions.first()?.id));
+                .map(|d| self.shelf.subject(d.cases[0]))
+                .or_else(|| Some(subject(&items[*group.first()?])));
             choice(("part", index), name, state).on_click(cx.listener(
                 move |view, _, window, cx| {
                     view.show(target.map(Panel::Title), window, cx);
@@ -241,50 +251,63 @@ impl Library {
         )
     }
 
-    fn decision(&self, index: usize, cx: &Context<Self>) -> Div {
-        let decision = &self.shelf.decisions[index];
-        let case = decision.cases[0];
+    fn decision(&self, decision: &Decision, open: i64, cx: &Context<Self>) -> (Div, Div) {
+        // The picture belongs to the open file, so the rest of the panel does too.
+        let shown = |&&case: &&Case| self.shelf.edition(case).id == open;
+        let case = decision.cases.iter().find(shown).copied();
+        let case = case.unwrap_or(decision.cases[0]);
         let (item, edition) = (self.shelf.item(case), self.shelf.edition(case));
-        let scope = self.scope(decision, item);
+        let language = self.shelf.language(decision).map(|l| format!("{l}."));
+        let scope = join(&language.unwrap_or_default(), &self.scope(decision, item));
         let sentence = self.shelf.sentence(decision);
         let mut content = heading(self.shelf.title(decision), join(&scope, &sentence));
-        if item.editions.len() > 1 {
+        if item.editions.len() > 1 && decision.cases.len() == 1 {
             content = content.child(soft(file_name(edition)).text_sm());
         }
-        let files = match self.evidence.as_ref().map(|e| &e.state) {
-            Some(Loaded::Ready(inspection)) => inspection.files.as_slice(),
-            _ => &[],
-        };
-        let shown = self.shown(edition, case.problem, files);
-        if let (Some(evidence), Some(file)) = (&self.evidence, shown.and_then(|i| files.get(i)))
-            && let Loaded::Ready(inspection) = &evidence.state
-        {
-            let draggable = self.can_adjust(case.problem);
-            content = content
-                .child(
-                    picture(file, &inspection.speech, evidence.shift)
-                        .when(draggable, |lanes| lanes.child(self.handle(cx))),
-                )
-                .child(sample(file, evidence.shift));
-        } else if matches!(
-            self.evidence.as_ref().map(|e| &e.state),
-            Some(Loaded::Loading { .. })
-        ) {
-            content = content.child(soft("Loading the timing…").mt_4());
+        let candidates = case
+            .problem
+            .target()
+            .and_then(|target| edition.outcome(target))
+            .map_or(&[][..], |outcome| &outcome.files);
+        let evidence = self.evidence.as_ref();
+        let picked = evidence.and_then(|e| e.picked);
+        let shift = evidence.map_or(0, |e| e.shift);
+        let fixes: Vec<_> = decision
+            .cases
+            .iter()
+            .filter_map(|&case| {
+                let fix = self.shelf.fix(case, picked, shift)?;
+                Some((self.shelf.edition(case).id, fix))
+            })
+            .collect();
+        match evidence.map(|e| &e.state) {
+            Some(Loaded::Ready(inspection)) => {
+                let shown = picked.or_else(|| candidates.first().copied());
+                if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
+                    content = content
+                        .child(
+                            picture(file, &inspection.speech, shift)
+                                .when(!fixes.is_empty(), |lanes| lanes.child(self.handle(cx))),
+                        )
+                        .child(sample(file, shift));
+                }
+                if candidates.len() > 1 && !fixes.is_empty() {
+                    content = content.child(file_choice(&inspection.files, candidates, shown, cx));
+                }
+            }
+            Some(Loaded::Loading { .. }) => {
+                content = content.child(soft("Loading the timing…").mt_4());
+            }
+            _ => {}
         }
-        if let Problem::Result(target, Verdict::Review(Doubt::Choice)) = case.problem {
-            content = content.child(self.file_choice(edition, target, files, shown, cx));
-        }
-        if self.evidence.as_ref().is_some_and(|e| e.adjusting) {
-            content = content.child(self.adjustment(cx));
-        }
-        content
-            .child(self.buttons(index, decision, files, shown, cx))
-            .children(
-                self.outcome(decision, files, shown)
-                    .map(|text| soft(text).mt_3().text_sm()),
-            )
-            .child(self.links(edition, cx))
+        let adjusting = evidence.is_some_and(|e| e.adjusting);
+        let destination = self.destination(case, &fixes);
+        let controls = div()
+            .when(adjusting, |el| el.child(self.adjustment(cx)))
+            .child(self.buttons(decision, case, fixes, cx))
+            .children(destination.map(|text| soft(text).mt_3().text_sm()))
+            .child(self.links(edition, cx));
+        (content, controls)
     }
 
     fn scope(&self, decision: &Decision, item: &Item) -> String {
@@ -303,68 +326,6 @@ impl Library {
                 .map_or(0, |row| row.items().count());
             format!("Film {} of {films} in {}.", series.position, series.name)
         })
-    }
-
-    /// The candidate behind the current problem.
-    fn shown(&self, edition: &Edition, problem: Problem, files: &[Preview]) -> Option<usize> {
-        let first = |test: &dyn Fn(&Preview) -> bool| files.iter().position(test);
-        match problem {
-            Problem::Result(_, Verdict::Fix { candidate, .. }) => Some(candidate),
-            Problem::Result(target, Verdict::Review(Doubt::Choice)) => self
-                .evidence
-                .as_ref()
-                .and_then(|e| e.picked)
-                .or_else(|| fitting(edition, target, files).next()),
-            Problem::Result(_, Verdict::Review(Doubt::Cut)) => {
-                first(&|f| f.proposal == Proposal::Sections)
-            }
-            Problem::Result(_, Verdict::Review(_)) => first(&|f| !f.cues.is_empty()),
-            _ => None,
-        }
-    }
-
-    fn can_adjust(&self, problem: Problem) -> bool {
-        matches!(
-            problem,
-            Problem::Result(
-                _,
-                Verdict::Fix { .. } | Verdict::Review(Doubt::Choice | Doubt::Cut)
-            )
-        )
-    }
-
-    fn file_choice(
-        &self,
-        edition: &Edition,
-        target: Target,
-        files: &[Preview],
-        shown: Option<usize>,
-        cx: &Context<Self>,
-    ) -> Div {
-        div()
-            .mt_4()
-            .flex()
-            .flex_col()
-            .children(fitting(edition, target, files).map(|i| {
-                let selected = shown == Some(i);
-                let folder = std::path::Path::new(&files[i].source);
-                let name = folder.file_name().map_or_else(
-                    || files[i].source.clone(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                choice(("file", i), name, change(&files[i]))
-                    .aria_selected(selected)
-                    .when(selected, |el| {
-                        el.font_weight(FontWeight::SEMIBOLD).border_color(rgb(LINE))
-                    })
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if let Some(evidence) = &mut view.evidence {
-                            evidence.picked = Some(i);
-                            evidence.shift = 0;
-                            cx.notify();
-                        }
-                    }))
-            }))
     }
 
     /// An invisible strip over the picture that moves the subtitles sideways.
@@ -440,40 +401,34 @@ impl Library {
             .child(soft("Or drag the dark bars.").text_sm())
     }
 
+    /// Each button carries the answer it was drawn for. A newer check makes the backend refuse it.
     fn buttons(
         &self,
-        index: usize,
         decision: &Decision,
-        files: &[Preview],
-        shown: Option<usize>,
+        case: Case,
+        fixes: Vec<(i64, Fix)>,
         cx: &Context<Self>,
     ) -> Div {
-        let case = decision.cases[0];
-        let titles = self.shelf.titles(decision);
         let edition = self.shelf.edition(case);
-        let shift = self.evidence.as_ref().map_or(0, |e| e.shift);
         let row = div().mt_5().flex().flex_wrap().items_center().gap_1();
         let leave = |label| {
+            let questions: Vec<_> = decision
+                .cases
+                .iter()
+                .map(|&case| self.shelf.edition(case).question(case.problem.target()))
+                .collect();
             self.action(quiet("leave", label), cx, move |view, _, cx| {
-                view.leave(index, cx)
+                view.leave(questions.clone(), cx)
             })
         };
         let again = || {
+            let cases = decision.cases.iter();
+            let editions: Vec<_> = cases.map(|&case| self.shelf.edition(case).id).collect();
             self.action(primary(ANSWER, "Check again"), cx, move |view, _, cx| {
-                view.check_again(&[index], cx)
+                view.recheck(editions.clone(), cx)
             })
         };
-        let open = |button: Stateful<Div>| {
-            let path = edition.path.clone();
-            button
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    window.focus(&view.focus, cx);
-                    view.read_video(path.clone(), cx);
-                    cx.notify();
-                }))
-        };
-        let row = match case.problem {
+        let verdict = match case.problem {
             Problem::Unconfirmed(id) => {
                 let interrupted = edition
                     .publications
@@ -503,117 +458,69 @@ impl Library {
             Problem::Result(_, Verdict::Missing) => {
                 return row.child(again()).child(leave("Leave without"));
             }
-            Problem::Result(_, Verdict::Fix { change, .. }) => {
-                let verb = if change == Change::Copy && shift == 0 {
-                    "Copy"
-                } else {
-                    "Fix"
-                };
-                let label = if titles > 1 {
-                    format!("{verb} all {}", number(titles))
-                } else {
-                    verb.to_owned()
-                };
-                row.child(
-                    self.folder_action(primary(ANSWER, label), cx, move |view, _, cx| {
-                        view.save(&[index], shift, cx)
-                    }),
-                )
-            }
-            Problem::Result(target, Verdict::Review(Doubt::Choice | Doubt::Cut)) => {
-                let fix = shown.and_then(|i| {
-                    let file = files.get(i)?;
-                    Some(Fix {
-                        approval: file.approval?,
-                        target,
-                        save: self.save_as(edition, target, file, files),
-                        shift_ms: shift,
-                    })
-                });
-                let id = edition.id;
-                match fix {
-                    Some(fix) => row.child(self.folder_action(
-                        primary(
-                            ANSWER,
-                            if fix.save == Save::Export {
-                                "Save a fixed copy"
-                            } else {
-                                "Use this file"
-                            },
-                        ),
-                        cx,
-                        move |view, _, cx| view.publish(vec![(id, fix)], cx),
-                    )),
-                    None => row.child(open(primary(ANSWER, "Open video"))),
-                }
-            }
-            Problem::Result(..) => row.child(open(primary(ANSWER, "Open video"))),
+            Problem::Result(_, verdict) => verdict,
         };
-        row.child(leave("Leave as is")).when(
-            self.can_adjust(case.problem)
-                && !files.is_empty()
-                && self.evidence.as_ref().is_some_and(|e| !e.adjusting),
-            |row| {
-                row.child(
-                    quiet("adjust", "Adjust")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(evidence) = &mut view.evidence {
-                                evidence.adjusting = true;
-                                cx.notify();
-                            }
-                        })),
-                )
-            },
-        )
-    }
-
-    fn save_as(
-        &self,
-        edition: &Edition,
-        target: Target,
-        file: &Preview,
-        files: &[Preview],
-    ) -> Save {
-        if file.proposal == Proposal::Sections {
-            return Save::Export;
+        let savable = matches!(
+            verdict,
+            Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut)
+        );
+        if !savable {
+            let path = edition.path.clone();
+            let open = primary(ANSWER, "Open video")
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    window.focus(&view.focus, cx);
+                    view.read_video(path.clone(), cx);
+                    cx.notify();
+                }));
+            return row.child(open).child(leave("Leave as is"));
         }
-        destination(
-            files
-                .iter()
-                .any(|f| f.occupies_destination(&edition.path, target)),
+        // A file that came back after a scan missed it needs a new check before a save.
+        if fixes.is_empty() {
+            return row.child(again()).child(leave("Leave as is"));
+        }
+        let shift = fixes[0].1.shift_ms;
+        let label = match (verdict, fixes.len()) {
+            (Verdict::Review(Doubt::Choice), _) => "Use this file".into(),
+            (Verdict::Review(_), _) => "Save a fixed copy".into(),
+            (Verdict::Fix(Change::Copy), 1) if shift == 0 => "Copy".into(),
+            (Verdict::Fix(Change::Copy), n) if shift == 0 => format!("Copy all {}", number(n)),
+            (_, 1) => "Fix".into(),
+            (_, n) => format!("Fix all {}", number(n)),
+        };
+        let evidence = self.evidence.as_ref();
+        let adjustable =
+            evidence.is_some_and(|e| matches!(e.state, Loaded::Ready(_)) && !e.adjusting);
+        row.child(
+            self.folder_action(primary(ANSWER, label), cx, move |view, _, cx| {
+                view.publish(fixes.clone(), cx)
+            }),
         )
+        .child(leave("Leave as is"))
+        .when(adjustable, |row| {
+            row.child(
+                quiet("adjust", "Adjust")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(evidence) = &mut view.evidence {
+                            evidence.adjusting = true;
+                            cx.notify();
+                        }
+                    })),
+            )
+        })
     }
 
     /// Where the fix will go. The original always stays as it is.
-    fn outcome(
-        &self,
-        decision: &Decision,
-        files: &[Preview],
-        shown: Option<usize>,
-    ) -> Option<String> {
-        let case = decision.cases[0];
-        let edition = self.shelf.edition(case);
-        let (target, save) = match case.problem {
-            Problem::Result(target, Verdict::Fix { name_taken, .. }) => {
-                (target, destination(name_taken))
-            }
-            Problem::Result(target, Verdict::Review(Doubt::Choice | Doubt::Cut)) => {
-                let file = files.get(shown?)?;
-                file.approval?;
-                (target, self.save_as(edition, target, file, files))
-            }
-            _ => return None,
-        };
-        let many = self.shelf.titles(decision) > 1;
-        Some(match save {
-            Save::Export
-                if case.problem == Problem::Result(target, Verdict::Review(Doubt::Cut)) =>
-            {
+    fn destination(&self, case: Case, fixes: &[(i64, Fix)]) -> Option<String> {
+        let (_, fix) = fixes.first()?;
+        let many = fixes.len() > 1;
+        Some(match (fix.save, case.problem) {
+            (_, Problem::Result(_, Verdict::Review(Doubt::Cut))) => {
                 "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
                     .into()
             }
-            Save::Export => format!(
+            (Save::Export, _) => format!(
                 "Your own {} the name a player looks for, so the fixed {} to Reelign’s exports folder.",
                 if many {
                     "files already have"
@@ -625,8 +532,8 @@ impl Library {
             _ if many => "Saves a new file next to each video. Your files stay as they are.".into(),
             _ => format!(
                 "Saves {} next to the video. Your files stay as they are.",
-                target
-                    .sidecar_path(&edition.path)
+                fix.target
+                    .sidecar_path(&self.shelf.edition(case).path)
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
@@ -635,7 +542,7 @@ impl Library {
     }
 
     /// A title with nothing left to decide.
-    fn settled(&self, item: &Item, edition: &Edition, cx: &Context<Self>) -> Div {
+    fn settled(&self, item: &Item, edition: &Edition, cx: &Context<Self>) -> (Div, Div) {
         let state = mark(item);
         let text = match state {
             Mark::Waiting => "Not checked yet.".into(),
@@ -663,14 +570,14 @@ impl Library {
             .filter(|e| !e.unavailable)
             .map(|e| e.id)
             .collect();
-        content
-            .children(
-                item.editions
-                    .iter()
-                    .flat_map(|e| &e.publications)
-                    .filter(|p| p.state != SaveState::Undone)
-                    .map(|p| self.publication_row(p, cx).mt_4()),
-            )
+        let content = content.children(
+            item.editions
+                .iter()
+                .flat_map(|e| &e.publications)
+                .filter(|p| p.state != SaveState::Undone)
+                .map(|p| self.publication_row(p, cx).mt_4()),
+        );
+        let controls = div()
             .when(!editions.is_empty() && state != Mark::Checking, |el| {
                 let label = if state == Mark::Waiting {
                     "Check now"
@@ -683,7 +590,8 @@ impl Library {
                     move |view, _, cx| view.recheck(editions.clone(), cx),
                 )))
             })
-            .child(self.links(edition, cx))
+            .child(self.links(edition, cx));
+        (content, controls)
     }
 
     fn links(&self, edition: &Edition, cx: &Context<Self>) -> Div {
@@ -746,23 +654,36 @@ fn file_name(edition: &Edition) -> String {
         .into_owned()
 }
 
-fn fitting(edition: &Edition, target: Target, files: &[Preview]) -> impl Iterator<Item = usize> {
-    files
-        .iter()
-        .enumerate()
-        .filter(move |(_, f)| f.change().is_some() && f.supports_target(&edition.path, target))
-        .map(|(i, _)| i)
-}
-
-fn change(file: &Preview) -> String {
-    file.change().map_or_else(String::new, |change| {
-        brief(Problem::Result(
-            Target::English,
-            Verdict::Fix {
-                candidate: 0,
-                change,
-                name_taken: false,
-            },
-        ))
-    })
+fn file_choice(
+    files: &[Preview],
+    candidates: &[usize],
+    shown: Option<usize>,
+    cx: &Context<Library>,
+) -> Div {
+    div()
+        .mt_4()
+        .flex()
+        .flex_col()
+        .children(candidates.iter().filter_map(|&i| {
+            let file = files.get(i)?;
+            let selected = shown == Some(i);
+            let name = std::path::Path::new(&file.source).file_name().map_or_else(
+                || file.source.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            let state = file.change().map_or_else(String::new, brief_change);
+            let row = choice(("file", i), name, state)
+                .aria_selected(selected)
+                .when(selected, |el| {
+                    el.font_weight(FontWeight::SEMIBOLD).border_color(rgb(LINE))
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if let Some(evidence) = &mut view.evidence {
+                        evidence.picked = Some(i);
+                        evidence.shift = 0;
+                        cx.notify();
+                    }
+                }));
+            Some(row)
+        }))
 }

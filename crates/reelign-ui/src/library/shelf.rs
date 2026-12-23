@@ -1,10 +1,10 @@
 //! What the library looks like to the user: rows of titles and the decisions they need.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reelign_app::{
     Catalog, Change, Doubt, Edition, EditionState, Fix, Item, ItemStatus, Problem, Save, SaveState,
-    Verdict,
+    Target, Verdict,
 };
 
 /// A film series keeps its films apart. A show treats a season as one release.
@@ -124,6 +124,9 @@ pub(super) struct Case {
     pub problem: Problem,
 }
 
+/// One file, and the language a decision about it concerns. It outlives a snapshot.
+pub(super) type Subject = (i64, Option<Target>);
+
 /// Cases one answer settles. Episodes of a season with the same problem share a decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Decision {
@@ -150,7 +153,7 @@ impl Topic {
             Problem::Blocked => Self::Blocked,
             Problem::Result(_, Verdict::Missing) => Self::Missing,
             Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Self::Look,
-            Problem::Result(_, Verdict::Fix { change, .. }) => match change {
+            Problem::Result(_, Verdict::Fix(change)) => match change {
                 Change::Shift(_) => Self::Shift,
                 Change::Speed { .. } => Self::Speed,
                 Change::Copy => Self::Copy,
@@ -248,26 +251,10 @@ impl Shelf {
         match (a.problem, b.problem) {
             (Problem::Blocked, Problem::Blocked) => self.edition(a).error == self.edition(b).error,
             (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => x == y,
-            (
-                Problem::Result(
-                    x,
-                    Verdict::Fix {
-                        change: one,
-                        name_taken: taken,
-                        ..
-                    },
-                ),
-                Problem::Result(
-                    y,
-                    Verdict::Fix {
-                        change: two,
-                        name_taken,
-                        ..
-                    },
-                ),
-            ) => {
+            (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
+                let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
                 x == y
-                    && taken == name_taken
+                    && taken(a) == taken(b)
                     && match (one, two) {
                         (Change::Copy, Change::Copy) => true,
                         (Change::Shift(a), Change::Shift(b)) => {
@@ -292,11 +279,27 @@ impl Shelf {
         &self.item(case).editions[case.edition]
     }
 
-    /// The first decision that involves this file.
-    pub fn decision_for(&self, edition: i64) -> Option<usize> {
-        self.decisions
-            .iter()
-            .position(|d| d.cases.iter().any(|&case| self.edition(case).id == edition))
+    pub fn subject(&self, case: Case) -> Subject {
+        (self.edition(case).id, case.problem.target())
+    }
+
+    /// The decision about this subject, or else the first one about the same file.
+    pub fn decision_for(&self, subject: Subject) -> Option<usize> {
+        let about = |test: &dyn Fn(Subject) -> bool| {
+            let cases = |d: &Decision| d.cases.iter().any(|&case| test(self.subject(case)));
+            self.decisions.iter().position(cases)
+        };
+        about(&|s| s == subject).or_else(|| about(&|s| s.0 == subject.0))
+    }
+
+    /// The title before or after this file's title, in the order of the rows.
+    pub fn beside(&self, edition: i64, after: bool) -> Option<Subject> {
+        let order: Vec<_> = self.rows.iter().flat_map(Row::items).collect();
+        let items = &self.catalog.items;
+        let holds = |&i: &usize| items[i].editions.iter().any(|e| e.id == edition);
+        let at = order.iter().position(holds)?;
+        let next = if after { at + 1 } else { at.checked_sub(1)? };
+        order.get(next).map(|&i| subject(&items[i]))
     }
 
     pub fn find(&self, edition: i64) -> Option<(&Item, &Edition)> {
@@ -319,6 +322,12 @@ impl Shelf {
     pub fn title(&self, decision: &Decision) -> String {
         let item = self.item(decision.cases[0]);
         match item.episode {
+            None if self.titles(decision) > 1 => {
+                format!(
+                    "{} without an episode number",
+                    plural(self.titles(decision), "file")
+                )
+            }
             Some(episode) if self.titles(decision) > 1 => {
                 format!(
                     "{}, {}",
@@ -330,9 +339,18 @@ impl Shelf {
         }
     }
 
+    /// Language of the problem, when more than one was requested.
+    pub fn language(&self, decision: &Decision) -> Option<&'static str> {
+        let target = decision.cases[0].problem.target()?;
+        (self.catalog.targets.len() > 1).then(|| target.label())
+    }
+
     /// Two or three words for lists.
     pub fn brief(&self, decision: &Decision) -> String {
-        let what = brief(decision.cases[0].problem);
+        let mut what = brief(decision.cases[0].problem);
+        if let Some(language) = self.language(decision) {
+            what = format!("{language} {what}");
+        }
         match self.titles(decision) {
             1 => what,
             n => format!("{}, {what}", plural(n, "episode")),
@@ -342,38 +360,23 @@ impl Shelf {
     pub fn sentence(&self, decision: &Decision) -> String {
         let case = decision.cases[0];
         let shifts = decision.cases.iter().filter_map(|case| match case.problem {
-            Problem::Result(
-                _,
-                Verdict::Fix {
-                    change: Change::Shift(ms),
-                    ..
-                },
-            ) => Some(ms),
+            Problem::Result(_, Verdict::Fix(Change::Shift(ms))) => Some(ms),
             _ => None,
         });
         let varied = shifts.clone().min() != shifts.max();
         match case.problem {
-            Problem::Result(
-                _,
-                Verdict::Fix {
-                    change: Change::Shift(ms),
-                    ..
-                },
-            ) => format!(
-                "Subtitles appear {}{} {}.",
-                if varied { "about " } else { "" },
-                seconds(rounded(ms)),
-                if ms < 0 { "late" } else { "early" }
-            ),
             Problem::Result(_, verdict) => match verdict {
-                Verdict::Fix {
-                    change: Change::Speed { scale_ppm, .. },
-                    ..
-                } => format!(
+                Verdict::Fix(Change::Shift(ms)) => format!(
+                    "Subtitles appear {}{} {}.",
+                    if varied { "about " } else { "" },
+                    seconds(rounded(ms)),
+                    if ms < 0 { "late" } else { "early" }
+                ),
+                Verdict::Fix(Change::Speed { scale_ppm, .. }) => format!(
                     "Subtitles run {} and drift further off.",
                     if scale_ppm > 1_000_000 { "fast" } else { "slow" }
                 ),
-                Verdict::Fix { .. } => {
+                Verdict::Fix(Change::Copy) => {
                     "A subtitle file in another folder already fits. Your player may not look there."
                         .into()
                 }
@@ -415,31 +418,35 @@ impl Shelf {
         }
     }
 
-    /// Everything needed to save a case's fix.
-    pub fn fix(&self, case: Case, shift_ms: i64) -> Option<Fix> {
-        let Problem::Result(
-            target,
-            Verdict::Fix {
-                candidate,
-                name_taken,
-                ..
-            },
-        ) = case.problem
-        else {
+    /// Everything needed to save a case. `picked` replaces the best file.
+    pub fn fix(&self, case: Case, picked: Option<usize>, shift_ms: i64) -> Option<Fix> {
+        let Problem::Result(target, verdict) = case.problem else {
             return None;
         };
+        let edition = self.edition(case);
+        let outcome = edition.outcome(target)?;
+        let save = match verdict {
+            Verdict::Fix(_) | Verdict::Review(Doubt::Choice) if !outcome.name_taken => {
+                Save::BesideVideo
+            }
+            Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut) => Save::Export,
+            _ => return None,
+        };
+        let file = picked.or_else(|| outcome.files.first().copied())?;
         Some(Fix {
-            approval: self.edition(case).approval(candidate)?,
+            approval: edition.approval(file)?,
             target,
-            save: destination(name_taken),
+            save,
             shift_ms,
         })
     }
 
-    /// "Harbor season 2, an episode of Meridian Line and 2 Lantern Street films"
+    /// "10 episodes of Harbor, an episode of Meridian Line and 2 Lantern Street films"
     pub fn describe<'a>(&self, decisions: impl Iterator<Item = &'a Decision>) -> String {
         let mut names: Vec<(Option<&str>, String, usize)> = vec![];
-        for decision in decisions {
+        let mut seen = HashSet::new();
+        // A title with two problems of one kind is still one title.
+        for decision in decisions.filter(|d| seen.insert(d.cases[0].item)) {
             let item = self.item(decision.cases[0]);
             let titles = self.titles(decision);
             let series = item.series.as_ref().map(|s| s.name.as_str());
@@ -449,22 +456,11 @@ impl Shelf {
                 continue;
             }
             let name = match item.episode {
-                Some(episode) if titles > 1 => {
-                    let season = |other: &Item| {
-                        other.title == item.title
-                            && other.episode.is_some_and(|e| e.season == episode.season)
-                    };
-                    if self.catalog.items.iter().filter(|i| season(i)).count() == titles {
-                        format!(
-                            "{} {}",
-                            item.title,
-                            season_name(episode.season).to_lowercase()
-                        )
-                    } else {
-                        format!("{} of {}", plural(titles, "episode"), item.title)
-                    }
+                Some(_) if titles > 1 => {
+                    format!("{} of {}", plural(titles, "episode"), item.title)
                 }
                 Some(_) => format!("an episode of {}", item.title),
+                None if titles > 1 => self.title(decision),
                 None => item.name().to_owned(),
             };
             names.push((series, name, 1));
@@ -480,6 +476,15 @@ impl Shelf {
             text.replace_range(..1, &first.to_uppercase());
         }
         text
+    }
+
+    /// Titles with an available file in one of these states. A title can have copies in several.
+    pub fn titles_in(&self, states: &[EditionState]) -> usize {
+        let any = |item: &&Item| {
+            let mut files = item.editions.iter().filter(|e| !e.unavailable);
+            files.any(|e| states.contains(&e.state))
+        };
+        self.catalog.items.iter().filter(any).count()
     }
 
     /// Files whose check has not been requested.
@@ -502,12 +507,13 @@ impl Shelf {
     }
 }
 
-pub(super) fn destination(name_taken: bool) -> Save {
-    if name_taken {
-        Save::Export
-    } else {
-        Save::BesideVideo
-    }
+/// What a click on a title opens: its first problem, or its first file.
+pub(super) fn subject(item: &Item) -> Subject {
+    let problem = item
+        .editions
+        .iter()
+        .find_map(|e| Some((e.id, e.problems().next()?.target())));
+    problem.unwrap_or_else(|| (item.editions.first().map_or(0, |e| e.id), None))
 }
 
 fn rows(items: &[Item]) -> Vec<Row> {
@@ -615,17 +621,7 @@ pub(super) fn brief(problem: Problem) -> String {
         Problem::Result(_, verdict) => match verdict {
             Verdict::InSync => "in sync".into(),
             Verdict::Missing => "no subtitles".into(),
-            Verdict::Fix { change, .. } => match change {
-                Change::Shift(ms) => {
-                    format!(
-                        "{} s {}",
-                        decimal(rounded(ms)),
-                        if ms < 0 { "late" } else { "early" }
-                    )
-                }
-                Change::Speed { .. } => "drifting".into(),
-                Change::Copy => "in another folder".into(),
-            },
+            Verdict::Fix(change) => brief_change(change),
             Verdict::Review(doubt) => match doubt {
                 Doubt::Choice => "several files fit",
                 Doubt::Cut => "different cut",
@@ -635,6 +631,18 @@ pub(super) fn brief(problem: Problem) -> String {
             }
             .into(),
         },
+    }
+}
+
+pub(super) fn brief_change(change: Change) -> String {
+    match change {
+        Change::Shift(ms) => format!(
+            "{} s {}",
+            decimal(rounded(ms)),
+            if ms < 0 { "late" } else { "early" }
+        ),
+        Change::Speed { .. } => "drifting".into(),
+        Change::Copy => "in another folder".into(),
     }
 }
 

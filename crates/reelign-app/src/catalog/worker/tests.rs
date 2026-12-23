@@ -266,6 +266,7 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
         "audio".into(),
         &[Target::English, Target::French],
         vec![],
+        None,
     )?;
     assert!(report.error.is_some());
     let saved: Report = serde_json::from_slice(&report.source_retry.ok_or("missing retry")?)?;
@@ -273,10 +274,7 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
     let evidence = report.evidence.ok_or("missing evidence")?;
     let results = &evidence.results;
     assert_eq!(results.len(), 1);
-    assert_eq!(
-        (results[0].target, results[0].verdict),
-        (Target::English, Verdict::Review(Doubt::Timing))
-    );
+    assert_eq!(results[0].target, Target::English);
     let previews = evidence.previews;
     assert_eq!(previews.len(), 2);
     assert_eq!(previews.iter().flat_map(|p| &p.cues).count(), 1);
@@ -529,7 +527,7 @@ fn listings_and_incomplete_sources_cannot_prove_a_missing_target()
         let empty = matches!(result, Ok(Remote::Empty));
         let mut batch = crate::Comparison::empty("Film.mp4".into());
         batch.report.record(Source::PlexSearch, "en", result);
-        let report = summarize(batch, "audio".into(), &[Target::English], vec![])?;
+        let report = summarize(batch, "audio".into(), &[Target::English], vec![], None)?;
         let evidence = report.evidence.ok_or("missing evidence")?;
         let outcomes = &evidence.results;
         assert_eq!(report.error.is_none(), empty);
@@ -557,7 +555,7 @@ fn listings_block_only_the_requested_languages_without_usable_text()
         batch
             .report
             .record(Source::PlexSearch, lang, Ok(Remote::Listings(1)));
-        let report = summarize(batch, "audio".into(), &[target], vec![])?;
+        let report = summarize(batch, "audio".into(), &[target], vec![], None)?;
         assert_eq!(report.error.is_some(), blocked);
         assert_eq!(report.source_retry.is_some(), blocked);
         let evidence = report.evidence.ok_or("missing evidence")?;

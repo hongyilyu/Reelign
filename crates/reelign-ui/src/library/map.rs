@@ -10,7 +10,7 @@ use reelign_app::Item;
 
 use super::{
     Library, Panel,
-    shelf::{Key, Kind, Mark, Row, item_name, mark, number, plural, season_name, status},
+    shelf::{Key, Kind, Mark, Row, item_name, mark, number, plural, season_name, status, subject},
 };
 use crate::theme::{INK, LINE, OUTLINE, SOFT, TODO, Tip, link, soft};
 
@@ -23,9 +23,9 @@ const FOUND_ROWS: usize = 40;
 pub(super) enum Entry {
     Heading(Kind),
     Row(Key),
-    /// Single films in sync, drawn as unnamed bars.
+    /// Single films that need nothing, drawn as unnamed bars.
     Films(Vec<usize>),
-    /// Rows left out, or shown on request.
+    /// Number of rows left out. None when the user asked for all of them.
     More(Kind, usize),
     Nothing,
 }
@@ -55,7 +55,7 @@ impl Library {
                 }
             }
         }
-        if entries.is_empty() {
+        if entries.is_empty() && !find.is_empty() {
             entries.push(Entry::Nothing);
         }
         entries
@@ -69,46 +69,34 @@ impl Library {
                 mark.needs_user() || mark == Mark::Checking
             })
         };
-        let quiet = rows.iter().filter(|row| !active(row)).count();
-        let limit = if kind == Kind::Film {
-            FOLD_FILMS
-        } else {
-            FOLD_ROWS
-        };
-        let folds = if kind == Kind::Film {
-            quiet
-        } else {
-            rows.len()
-        } > limit;
-        let folded = folds && !self.unfolded.contains(&kind);
-        // Leave a few rows of shows and series, so a finished library keeps its shape.
-        let mut spare = match (kind, folded) {
-            (Kind::Film, _) => 0,
-            (_, true) => 5usize.saturating_sub(rows.len() - quiet),
-            (_, false) => rows.len(),
-        };
-        let mut hidden = vec![];
-        for row in rows {
-            if active(&row) || spare > 0 {
-                spare = spare.saturating_sub(usize::from(!active(&row)));
-                entries.push(Entry::Row(row.key.clone()));
-            } else {
-                hidden.push(row);
-            }
-        }
-        if folded {
-            if !hidden.is_empty() {
-                entries.push(Entry::More(kind, hidden.len()));
+        if kind == Kind::Film {
+            let (needed, rest): (Vec<&&Row>, Vec<&&Row>) = rows.iter().partition(active);
+            entries.extend(needed.iter().map(|row| Entry::Row(row.key.clone())));
+            if !rest.is_empty() {
+                entries.push(Entry::Films(
+                    rest.iter().flat_map(|row| row.items()).collect(),
+                ));
             }
             return;
         }
-        if !hidden.is_empty() {
-            entries.push(Entry::Films(
-                hidden.iter().flat_map(|row| row.items()).collect(),
-            ));
+        let folds = rows.len() > FOLD_ROWS;
+        let folded = folds && !self.unfolded.contains(&kind);
+        // Leave a few rows, so a finished library keeps its shape.
+        let mut spare = if folded {
+            5usize.saturating_sub(rows.iter().filter(active).count())
+        } else {
+            rows.len()
+        };
+        let start = entries.len();
+        for row in rows {
+            let needed = active(&row);
+            if needed || spare > 0 {
+                spare -= usize::from(!needed);
+                entries.push(Entry::Row(row.key.clone()));
+            }
         }
         if folds {
-            entries.push(Entry::More(kind, 0));
+            entries.push(Entry::More(kind, rows.len() - (entries.len() - start)));
         }
     }
 
@@ -212,69 +200,59 @@ impl Library {
                 }),
             Entry::Films(films) => {
                 let count = self.shelf.tally(films.iter().copied());
-                let label = if count.waiting > 0 {
-                    format!("{} to check", number(count.waiting))
-                } else {
-                    format!("{} in sync", number(films.len()))
+                let label = match count.waiting {
+                    0 => format!("{} settled", number(count.fine)),
+                    n => format!("{} to check", number(n)),
                 };
+                let folds = films.len() > FOLD_FILMS;
+                let folded = folds && !self.unfolded.contains(&Kind::Film);
+                let marks = div()
+                    .flex()
+                    .flex_wrap()
+                    .when(!folded, |el| {
+                        let items = &self.shelf.catalog.items;
+                        el.children(films.iter().map(|&i| self.mark(&items[i], None, cx)))
+                    })
+                    .when(folds, |el| el.child(self.fold(Kind::Film, folded, cx)));
+                line.child(self.columns(stacked, soft(label), marks))
+            }
+            Entry::More(kind, hidden) => {
+                let label = match hidden {
+                    0 => String::new(),
+                    n => format!("{} more", number(*n)),
+                };
+                let fold = self.find.query().is_empty();
                 line.child(
                     self.columns(
                         stacked,
                         soft(label),
-                        div().flex().flex_wrap().children(
-                            films
-                                .iter()
-                                .map(|&i| self.mark(&self.shelf.catalog.items[i], None, cx)),
-                        ),
+                        div()
+                            .flex()
+                            .when(fold, |el| el.child(self.fold(*kind, *hidden > 0, cx))),
                     ),
                 )
-            }
-            Entry::More(kind, hidden) => {
-                let kind = *kind;
-                let find = !self.find.query().is_empty();
-                let done = self
-                    .shelf
-                    .rows
-                    .iter()
-                    .filter(|row| row.kind() == kind)
-                    .all(|row| {
-                        let count = self.shelf.tally(row.items());
-                        count.waiting == 0
-                    });
-                let label = match hidden {
-                    0 => String::new(),
-                    n if done && !find && kind == Kind::Film => format!("{} in sync", number(*n)),
-                    n if done && !find => format!("{} more in sync", number(*n)),
-                    n if kind == Kind::Film && !find => format!("{} to check", number(*n)),
-                    n => format!("{} more", number(*n)),
-                };
-                line.child(self.columns(
-                    stacked,
-                    soft(label),
-                    div().flex().when(!find, |el| {
-                        el.child(
-                            link(
-                                ("fold", kind as usize),
-                                if *hidden == 0 { "Hide" } else { "Show" },
-                            )
-                            .cursor_pointer()
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
-                                    if !view.unfolded.remove(&kind) {
-                                        view.unfolded.insert(kind);
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
-                ))
             }
             Entry::Row(key) => match self.shelf.row(key) {
                 Some(row) => line.child(self.row(index, row, stacked, cx)),
                 None => line,
             },
         }
+    }
+
+    fn fold(&self, kind: Kind, folded: bool, cx: &Context<Self>) -> Stateful<Div> {
+        link(
+            ("fold", kind as usize),
+            if folded { "Show" } else { "Hide" },
+        )
+        .cursor_pointer()
+        .on_click(cx.listener(move |view, _, _, cx| {
+            if folded {
+                view.unfolded.insert(kind);
+            } else {
+                view.unfolded.remove(&kind);
+            }
+            cx.notify();
+        }))
     }
 
     fn columns(&self, stacked: bool, name: impl IntoElement, marks: Div) -> Div {
@@ -313,6 +291,7 @@ impl Library {
             ),
         };
         let key = row.key.clone();
+        let opens = row.items().next().map(|i| subject(&items[i]));
         let mut name = div()
             .id(("row", index))
             .role(Role::Button)
@@ -341,7 +320,10 @@ impl Library {
             }))
             .on_click(cx.listener(move |view, _, window, cx| {
                 let panel = match &key {
-                    Key::Film(edition) => Panel::Title(*edition),
+                    Key::Film(_) => match opens {
+                        Some(subject) => Panel::Title(subject),
+                        None => return,
+                    },
                     key => Panel::Row(key.clone()),
                 };
                 let panel = (view.panel.as_ref() != Some(&panel)).then_some(panel);
@@ -379,7 +361,7 @@ impl Library {
 
     fn mark(&self, item: &Item, label: Option<SharedString>, cx: &Context<Self>) -> Stateful<Div> {
         let kind = mark(item);
-        let id = item.editions.first().map_or(0, |e| e.id);
+        let opens = subject(item);
         let chosen = self
             .chosen
             .iter()
@@ -403,7 +385,7 @@ impl Library {
             Mark::Gone => square.border_1().border_dashed().border_color(rgb(OUTLINE)),
         };
         div()
-            .id(("mark", id as usize))
+            .id(("mark", opens.0 as usize))
             .role(Role::Button)
             .aria_label(tip.clone())
             .flex()
@@ -440,7 +422,7 @@ impl Library {
             })
             .tooltip_show_delay(std::time::Duration::from_millis(80))
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.show(Some(Panel::Title(id)), window, cx);
+                view.show(Some(Panel::Title(opens)), window, cx);
             }))
     }
 

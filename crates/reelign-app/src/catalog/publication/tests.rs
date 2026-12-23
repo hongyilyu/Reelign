@@ -204,14 +204,15 @@ async fn edited_substituted_and_preexisting_outputs_stay_intact() -> Result<(), 
         let f = Fixture::new().await?;
         fs::write(&f.output, RETIMED)?;
         let approval = f.approve(Proposal::Offset).await?;
-        assert!(execute(save(approval)).await.is_err());
-        let blocked = execute(Command::List).await?.items[0].editions[0].publications[0].id;
-        assert!(execute(Command::Undo(vec![blocked])).await.is_err());
+        let state = |catalog: &crate::Catalog| catalog.items[0].editions[0].publications[0].state;
+        let exported = execute(save(approval)).await?;
+        assert_eq!(state(&exported), SaveState::Exported);
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
         fs::remove_file(&f.output)?;
         let approval = f.approve(Proposal::Offset).await?;
         std::os::unix::fs::symlink(&f.source, &f.output)?;
-        assert!(execute(save(approval)).await.is_err());
+        execute(save(approval)).await?;
+        assert_eq!(fs::read_to_string(&f.source)?, ORIGINAL);
         fs::remove_file(&f.output)?;
         let saved = execute(save(approval)).await?;
         let id = saved.items[0].editions[0].publications[0].id;
@@ -560,12 +561,8 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
         };
         execute(choose(Target::Simplified, Save::BesideVideo)).await?;
         let dest = f.video.with_extension("zh.srt");
-        assert!(
-            execute(choose(Target::Bilingual, Save::BesideVideo))
-                .await
-                .is_err()
-        );
-        let exports = execute(choose(Target::Bilingual, Save::Export)).await?;
+        // Both use the name `.zh.srt`, so the second copy goes to the exports folder.
+        let exports = execute(choose(Target::Bilingual, Save::BesideVideo)).await?;
         let local = &exports.items[0].editions[0].publications[0];
         assert_eq!(local.state, SaveState::Exported);
         assert_ne!(local.path, dest);
@@ -645,6 +642,25 @@ async fn an_adjusted_save_moves_every_line_and_rejects_times_before_the_start() 
 }
 
 #[tokio::test]
+async fn a_copy_deleted_outside_the_app_reopens_its_title_on_the_next_scan() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        execute(save(f.approve(Proposal::Offset).await?)).await?;
+        let state = async || {
+            let catalog = execute(Command::Rescan(f.folder)).await?;
+            Ok::<_, Error>(catalog.items[0].editions[0].publications[0].state)
+        };
+        assert_eq!(state().await?, SaveState::Saved);
+        fs::remove_file(&f.output)?;
+        assert_eq!(state().await?, SaveState::Undone);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn a_failed_save_leaves_the_rest_of_the_batch_in_place() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;
@@ -674,6 +690,8 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
         let missing = serde_json::to_string(&[crate::Outcome {
             target: Target::English,
             verdict: crate::Verdict::Missing,
+            files: vec![],
+            name_taken: false,
             detail: String::new(),
         }])?;
         f.approve(Proposal::Offset).await?;
