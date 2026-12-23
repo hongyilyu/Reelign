@@ -25,7 +25,7 @@ use gpui::{
 };
 use map::Entry;
 use panel::{Answer, Evidence, Panel, Step, alert};
-use reelign_app::{Backend, Catalog, Command, Target};
+use reelign_app::{Backend, Catalog, Command, Error, Target};
 use settings::Settings;
 use shelf::{Key, Kind, Shelf, Topic};
 
@@ -273,12 +273,20 @@ impl Library {
             let result = response.await;
             let _ = this.update(cx, |view, cx| {
                 let request = std::mem::take(&mut view.request);
+                let failed = match &result {
+                    Err(Error::Partial { failed, total, .. }) => failed == total,
+                    result => result.is_err(),
+                };
                 match result {
                     Ok(catalog) => view.receive(catalog, cx),
                     Err(err) => {
                         view.error = Some(err.to_string());
                         view.refresh_pending |= publication;
                     }
+                }
+                // Nothing came of the last answer, so there is nothing to take back.
+                if failed && !matches!(request, Request::Queued(_)) {
+                    view.step = None;
                 }
                 if let Request::Queued(command) = request {
                     view.send(command, cx);

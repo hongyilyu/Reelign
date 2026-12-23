@@ -31,6 +31,7 @@ fn library(paths: &[&str]) -> Vec<Item> {
                     current: false,
                     left: vec![],
                     needs: Default::default(),
+                    skipped: false,
                 }],
             }
         })
@@ -96,6 +97,10 @@ fn a_folder_that_only_sorts_films_is_not_a_series() {
         "Spielberg Collection/Jaws (1975)/Jaws (1975).mkv",
         "Marvel Collection/Iron Man (2008).mkv",
         "Marvel Collection/Captain Marvel (2019).mkv",
+        "Christmas Collection/A Christmas Carol (1999).mkv",
+        "Christmas Collection/White Christmas (2000).mkv",
+        "Solaris Collection/Solaris (1972).mkv",
+        "Solaris Collection/Solaris (2002).mkv",
         "Christmas/A Christmas Carol (2009).mkv",
         "Christmas/White Christmas (1954).mkv",
         "A/A Beautiful Mind (2001).mkv",
@@ -109,7 +114,7 @@ fn a_folder_that_only_sorts_films_is_not_a_series() {
         "2010s/Whiplash (2014).mkv",
         "2010s/Arrival (2016).mkv",
     ]);
-    assert_eq!(sorted, [const { None }; 16]);
+    assert_eq!(sorted, [const { None }; 20]);
 }
 
 #[test]

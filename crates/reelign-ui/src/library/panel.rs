@@ -26,7 +26,7 @@ pub(super) enum Panel {
 
 /// Stored timing evidence for the open title.
 pub(super) struct Evidence {
-    edition: i64,
+    about: Subject,
     /// Check the evidence came from. `None` while one was still running.
     checked: Option<i64>,
     state: Loaded,
@@ -137,11 +137,14 @@ impl Library {
                     .collect()
             }),
             Some(Panel::Title(subject)) => match self.shelf.decision_for(*subject) {
-                Some(index) => self.shelf.decisions[index]
-                    .cases
-                    .iter()
-                    .map(|&case| self.shelf.edition(case).id)
-                    .collect(),
+                Some(index) => {
+                    let cases = self.shelf.decisions[index].cases.iter();
+                    let shown: Vec<_> = cases.map(|&case| self.shelf.subject(case)).collect();
+                    // Name what is shown, which may be another problem of the same file.
+                    let same = shown.iter().find(|shown| shown.0 == subject.0);
+                    self.panel = same.map(|&same| Panel::Title(same));
+                    shown.iter().map(|shown| shown.0).collect()
+                }
                 None => self
                     .shelf
                     .find(subject.0)
@@ -153,10 +156,11 @@ impl Library {
         if self.chosen.is_empty() {
             self.panel = None;
         }
-        let Some(Panel::Title((id, _))) = self.panel else {
+        let Some(Panel::Title(about)) = self.panel else {
             self.evidence = None;
             return;
         };
+        let id = about.0;
         let Some((_, edition)) = self.shelf.find(id) else {
             return;
         };
@@ -167,7 +171,7 @@ impl Library {
         if self
             .evidence
             .as_ref()
-            .is_some_and(|e| e.edition == id && (!finished || e.checked == checked))
+            .is_some_and(|e| e.about == about && (!finished || e.checked == checked))
         {
             return;
         }
@@ -194,7 +198,7 @@ impl Library {
             Loaded::Nothing
         };
         self.evidence = Some(Evidence {
-            edition: id,
+            about,
             checked,
             state,
             picked: None,

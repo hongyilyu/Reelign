@@ -77,10 +77,17 @@ pub(super) fn assign_languages(tags: &mut [Hint], previews: &[Preview], targets:
     for (tag, file) in tags.iter_mut().zip(previews) {
         if matches!(tag, Hint::Unknown | Hint::Chinese) {
             let written = Script::of(file);
-            *tag = open
-                .iter()
-                .find(|t| t.rank(tag).is_some() && Script::expected(**t) == written)
-                .map_or(Hint::Other, |t| Hint::Tagged(t.preferred()));
+            let fits = |t: &&Target| t.rank(tag).is_some() && Script::expected(**t) == written;
+            let both = Hint::Tagged(Target::Bilingual);
+            *tag = match open.iter().find(fits) {
+                Some(target) => Hint::Tagged(target.preferred()),
+                None if written == Script::HanAndLatin
+                    && open.iter().any(|t| t.rank(&both).is_some()) =>
+                {
+                    both
+                }
+                None => Hint::Other,
+            };
         }
     }
 }
@@ -250,6 +257,11 @@ mod tests {
         assert_eq!(assigned("把门关上。", &bilingual), Hint::Other);
         assert_eq!(
             assigned("把门关上。\nClose the door.", &bilingual),
+            Hint::Tagged(Target::Bilingual)
+        );
+        // "Simplified or bilingual" takes it as second best.
+        assert_eq!(
+            assigned("把门关上。\nClose the door.", &[Target::PreferSimplified]),
             Hint::Tagged(Target::Bilingual)
         );
     }

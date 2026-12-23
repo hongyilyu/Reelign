@@ -24,6 +24,7 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
         current: true,
         left: vec![],
         needs: Needs::default(),
+        skipped: false,
     }
 }
 
@@ -311,8 +312,10 @@ fn a_new_copy_of_a_checked_title_still_counts_as_unchecked() {
     let mut item = shelf.catalog.items[0].clone();
     assert_eq!(mark(&item), Mark::Stuck);
     // Once its check is requested, the title counts as unfinished.
-    item.editions[1].state = EditionState::Queued;
-    assert_eq!(mark(&item), Mark::Waiting);
+    for state in [EditionState::Queued, EditionState::Paused] {
+        item.editions[1].state = state;
+        assert_eq!(mark(&item), Mark::Waiting);
+    }
 }
 
 #[test]
@@ -330,17 +333,17 @@ fn extras_of_different_shows_are_settled_separately() {
 
 #[test]
 fn a_question_about_subtitles_is_asked_once() {
-    let mut shelf = shelf(vec![
+    let shelf = shelf(vec![
         episode(1, "Harbor", 1, 1, Verdict::Missing),
         episode(2, "Harbor", 1, 2, Verdict::Missing),
         film(3, "Moon (2009)", Verdict::Missing),
     ]);
-    shelf.catalog.targets = vec![Target::English];
-    let ask = |shelf: &Shelf| -> Vec<_> {
+    let topics = |shelf: &Shelf| -> Vec<_> {
         let topic = |d: &Decision| (shelf.topic(d.cases[0]), d.cases.len());
         shelf.decisions.iter().map(topic).collect()
     };
-    assert_eq!(ask(&shelf), [(Topic::Ask, 2), (Topic::Ask, 1)]);
+    let (ask, missing) = (Topic::Ask(Target::English), Topic::Missing(Target::English));
+    assert_eq!(topics(&shelf), [(ask, 2), (ask, 1)]);
     // Yes for one episode leaves the question about the other.
     let yes = shelf.answered(&shelf.decisions[0].cases[..1], true);
     let no = shelf.answered(&shelf.decisions[1].cases, false);
@@ -348,57 +351,23 @@ fn a_question_about_subtitles_is_asked_once() {
     catalog.items[0].editions[0].needs = yes[0].1.clone();
     catalog.items[2].editions[0].needs = no[0].1.clone();
     let shelf = Shelf::new(catalog);
-    assert_eq!(ask(&shelf), [(Topic::Missing, 1), (Topic::Ask, 1)]);
-    let moon = &shelf.catalog.items[2];
-    assert_eq!(
-        (mark(moon), status(moon)),
-        (Mark::Skipped, "no subtitles needed".into())
-    );
-    assert_eq!((shelf.count.total, shelf.count.skipped), (2, 1));
+    assert_eq!(topics(&shelf), [(missing, 1), (ask, 1)]);
 }
 
 #[test]
-fn only_a_no_to_every_language_skips_a_title() {
+fn a_skipped_title_does_not_count() {
     let mut moon = film(1, "Moon (2009)", Verdict::Missing);
-    moon.editions[0].results.push(Outcome {
-        target: Target::French,
-        verdict: Verdict::Missing,
-        files: vec![],
-        name_taken: false,
-        detail: String::new(),
-    });
-    let mut catalog = Catalog {
-        items: vec![moon],
-        targets: vec![Target::English, Target::French],
-        ..Catalog::default()
-    };
-    let shelf = Shelf::new(catalog.clone());
-    let every: Vec<_> = shelf
-        .decisions
-        .iter()
-        .flat_map(|d| d.cases.clone())
-        .collect();
-    assert!(shelf.answered(&every, false)[0].1.nothing);
-    let french = shelf.answered(&shelf.decisions[1].cases, false);
-    assert!(!french[0].1.nothing);
-    catalog.items[0].editions[0].needs = french[0].1.clone();
-    let shelf = Shelf::new(catalog);
-    let open: Vec<_> = shelf
-        .decisions
-        .iter()
-        .map(|d| d.cases[0].problem.target())
-        .collect();
-    assert_eq!(open, [Some(Target::English)]);
-}
-
-#[test]
-fn a_skipped_title_is_not_waiting_for_a_check() {
-    let mut item = film(1, "Moon (2009)", Verdict::InSync);
-    item.editions[0].state = EditionState::Idle;
-    item.editions[0].needs.nothing = true;
-    let shelf = shelf(vec![item]);
-    assert_eq!(shelf.titles_in(&[EditionState::Idle]), 0);
-    assert!(shelf.unchecked().is_empty());
-    assert_eq!(shelf.count.waiting, 0);
+    moon.editions[0].skipped = true;
+    let mut salt = film(2, "Salt Flats (1998)", Verdict::InSync);
+    salt.editions[0].skipped = true;
+    salt.editions[0].state = EditionState::Queued;
+    let shelf = shelf(vec![moon, salt, film(3, "Dog (2018)", Verdict::InSync)]);
+    let (moon, salt) = (&shelf.catalog.items[0], &shelf.catalog.items[1]);
+    assert_eq!((mark(moon), mark(salt)), (Mark::Skipped, Mark::Skipped));
+    assert_eq!(status(moon), "no subtitles needed");
+    assert_eq!((shelf.count.total, shelf.count.skipped), (1, 2));
+    assert_eq!(shelf.wanted(Kind::Film).len(), 1);
+    assert_eq!(shelf.titles_in(&[EditionState::Queued]), 0);
+    assert!(shelf.unchecked().is_empty() && shelf.decisions.is_empty());
     assert_eq!(shelf.names(&[1].into()), "Moon (2009)");
 }

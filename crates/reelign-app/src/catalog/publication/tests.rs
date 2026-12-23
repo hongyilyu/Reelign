@@ -761,49 +761,56 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
 
 #[tokio::test]
 async fn an_answer_about_needing_subtitles_outlives_the_check() -> Result<(), Error> {
+    use Target::{English, French, Japanese};
     let data = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let f = Fixture::new().await?;
         let id = f.edition;
-        let need = |nothing, english: Option<bool>| {
-            let languages = english.map(|needed| (Target::English, needed));
-            let languages = languages.into_iter().collect();
+        let need = |nothing, languages: &[(Target, bool)]| {
+            let languages = languages.iter().copied().collect();
             Command::Need(vec![(id, crate::Needs { nothing, languages })])
         };
+        // Problems left, and whether the file is skipped.
         let run = async |command| {
             let edition = execute(command).await?.items[0].editions[0].clone();
-            Ok::<_, Error>((edition.problems().count(), edition.state))
+            Ok::<_, Error>((edition.problems().count(), edition.skipped))
         };
-        let missing = r#"[{"target":"English","verdict":"Missing","files":[],"name_taken":false,"detail":""}]"#;
-        let missing = async || {
+        let missing = async |targets: &[Target]| {
+            let outcome = |&target: &Target| crate::Outcome {
+                target,
+                verdict: crate::Verdict::Missing,
+                files: vec![],
+                name_taken: false,
+                detail: String::new(),
+            };
+            let results = targets.iter().map(outcome).collect::<Vec<_>>();
+            let results = serde_json::to_string(&results)?;
             f.approve(Proposal::Offset).await?;
-            db::query!("UPDATE editions SET results = {missing} WHERE id = {id}")
+            db::query!("UPDATE editions SET results = {results} WHERE id = {id}")
                 .update()
-                .await
+                .await?;
+            Ok::<_, Error>(())
         };
-        missing().await?;
-        assert_eq!(run(Command::List).await?, (1, EditionState::Checked));
-        for answer in [need(true, None), need(false, Some(false))] {
-            assert_eq!(run(answer).await?.0, 0);
-            missing().await?;
-            assert_eq!(run(Command::List).await?.0, 0);
+        missing(&[English]).await?;
+        assert_eq!(run(Command::List).await?, (1, false));
+        for answer in [need(true, &[]), need(false, &[(English, false)])] {
+            assert_eq!(run(answer).await?, (0, true));
+            missing(&[English]).await?;
+            assert_eq!(run(Command::List).await?, (0, true));
         }
-        // The video still lacks subtitles after a yes. The answer is there to read.
-        assert_eq!(run(need(false, Some(true))).await?.0, 1);
+        // The video still lacks subtitles after a yes.
+        assert_eq!(run(need(false, &[(English, true)])).await?, (1, false));
 
-        // A queued video that needs nothing leaves the queue and can come back.
-        let check = Command::Check {
-            editions: vec![id],
-            recheck: true,
-        };
-        assert_eq!(run(check).await?.1, EditionState::Queued);
-        let before = execute(Command::List).await?.items[0].editions[0].generation;
-        assert_eq!(run(need(true, None)).await?.1, EditionState::Idle);
-        let catalog = execute(need(false, None)).await?;
-        assert!(!catalog.active);
-        assert_eq!(catalog.items[0].editions[0].needs, crate::Needs::default());
-        assert!(catalog.items[0].editions[0].generation > before);
+        // A no covers its own language, whatever is requested later.
+        execute(Command::Targets(vec![English, French])).await?;
+        missing(&[English, French]).await?;
+        assert_eq!(run(need(false, &[(French, false)])).await?, (1, false));
+        let both = need(false, &[(English, false), (French, false)]);
+        assert_eq!(run(both).await?, (0, true));
+        assert_eq!(run(Command::Targets(vec![French])).await?, (0, true));
+        assert!(!run(Command::Targets(vec![French, Japanese])).await?.1);
+        assert!(run(need(true, &[])).await?.1);
         Ok(())
     })
     .await

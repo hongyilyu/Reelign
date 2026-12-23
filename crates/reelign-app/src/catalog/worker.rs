@@ -57,6 +57,7 @@ pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Res
     let expected = expected.map(NonZeroU16::get);
     let jobs = db::query!(
         "SELECT id, generation FROM editions WHERE state = 'queued' AND unavailable = 0
+         AND id NOT IN (SELECT id FROM skipped_editions)
          AND ({expected} IS NULL OR {expected} = (SELECT check_limit FROM preferences WHERE id = 1))
          ORDER BY id"
     )
@@ -71,7 +72,8 @@ pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Res
 async fn pending_requests() -> laravel::Result<Vec<CheckEdition>> {
     db::query!(
         "SELECT id, generation FROM editions
-        WHERE unavailable = 0 AND state IN ('queued','checking') ORDER BY id"
+        WHERE unavailable = 0 AND state IN ('queued','checking')
+        AND id NOT IN (SELECT id FROM skipped_editions) ORDER BY id"
     )
     .select_as::<CheckEdition>()
     .await
@@ -260,6 +262,7 @@ impl CheckEdition {
         let Some(row) = db::query!(
             "UPDATE editions SET state = 'checking', revision = NULL, worker_pid = {pid}
             WHERE id = {id} AND generation = {generation} AND state = 'queued' AND unavailable = 0
+            AND id NOT IN (SELECT id FROM skipped_editions)
             RETURNING path, fingerprint, title, season, episode, ambiguous, source_retry,
             (SELECT path FROM library_roots WHERE id = editions.root_id) AS root,
             previews IS NOT NULL AS previous, (SELECT targets FROM preferences) AS targets"

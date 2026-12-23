@@ -1,12 +1,10 @@
 //! How the open row or title looks.
 
-use std::collections::BTreeSet;
-
 use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
 };
 use reelign_app::{
-    Change, Command, Doubt, Edition, Fix, Item, Needs, Preview, Problem, Proposal, Save, SaveState,
+    Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SaveState,
     Shared, Verdict,
 };
 
@@ -18,8 +16,8 @@ use crate::{
     library::{
         map::group_name,
         shelf::{
-            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, list, mark, number,
-            plural, seconds, status, subject,
+            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number, plural,
+            seconds, status, subject,
         },
         summary::choice,
     },
@@ -296,12 +294,15 @@ impl Library {
             _ => {}
         }
         let adjusting = self.adjusting();
+        let asks = matches!(self.shelf.topic(case), Topic::Ask(_) | Topic::Missing(_));
         let destination = self.destination(case, &fixes);
         let controls = div()
             .when(adjusting, |el| el.child(self.adjustment(cx)))
             .child(self.buttons(decision, case, fixes, cx))
             .children(destination.map(|text| soft(text).mt_3().text_sm()))
-            .when(!adjusting, |el| el.child(self.links(edition, cx)));
+            .when(!adjusting, |el| {
+                el.child(self.links(item, edition, asks, cx))
+            });
         (content, controls)
     }
 
@@ -456,7 +457,7 @@ impl Library {
             Problem::Blocked => return row.child(again()).child(leave("Ignore")),
             Problem::Result(_, Verdict::Missing) => {
                 let answer = |button, needed| self.answer(button, &decision.cases, needed, cx);
-                if self.shelf.topic(case) == Topic::Ask {
+                if matches!(self.shelf.topic(case), Topic::Ask(_)) {
                     return row
                         .child(answer(primary(ANSWER, "Yes"), true))
                         .child(answer(quiet("no", "No"), false));
@@ -558,7 +559,7 @@ impl Library {
     /// A title with nothing left to decide.
     fn settled(&self, item: &Item, edition: &Edition, cx: &Context<Self>) -> (Div, Div) {
         let state = mark(item);
-        let mut text = match state {
+        let text = match state {
             Mark::Waiting => "Not checked yet.".into(),
             Mark::Checking => "Being checked now.".into(),
             Mark::Gone => {
@@ -566,17 +567,6 @@ impl Library {
             }
             _ => sentence_case(&status(item)),
         };
-        let answers = item.editions.iter().flat_map(|e| &e.needs.languages);
-        let unneeded: BTreeSet<_> = answers
-            .filter(|(_, needed)| !**needed)
-            .map(|(target, _)| target.label().to_owned())
-            .collect();
-        let declined = state == Mark::Skipped || !unneeded.is_empty();
-        // One of several languages. The others are in sync or settled.
-        if state == Mark::Fine && declined && self.shelf.catalog.targets.len() > 1 {
-            let names: Vec<_> = unneeded.into_iter().collect();
-            text.push_str(&format!(" {} not needed.", list(&names)));
-        }
         let mut content = heading(item_name(item), join(&self.place(item), &text));
         if let Some(evidence) = &self.evidence
             && let Loaded::Ready(inspection) = &evidence.state
@@ -591,7 +581,6 @@ impl Library {
         }
         let wanted = item.editions.iter().filter(|e| e.wanted());
         let editions: Vec<_> = wanted.map(|e| e.id).collect();
-        let files: Vec<_> = item.editions.iter().map(|e| e.id).collect();
         let content = content.children(
             item.editions
                 .iter()
@@ -599,42 +588,37 @@ impl Library {
                 .filter(|p| p.state != SaveState::Undone)
                 .map(|p| self.publication_row(p, cx).mt_4()),
         );
-        let buttons = div()
-            .mt_5()
-            .ml(px(-11.))
-            .flex()
+        let controls = div()
             .when(!editions.is_empty() && state != Mark::Checking, |el| {
                 let label = if state == Mark::Waiting {
                     "Check now"
                 } else {
                     "Check again"
                 };
-                el.child(
-                    self.action(quiet("check-title", label), cx, move |view, _, cx| {
-                        view.recheck(editions.clone(), cx)
-                    }),
-                )
+                el.child(div().mt_5().flex().ml(px(-11.)).child(self.action(
+                    quiet("check-title", label),
+                    cx,
+                    move |view, _, cx| view.recheck(editions.clone(), cx),
+                )))
             })
-            .when(declined, |el| {
-                let button = quiet("needed", "I need subtitles");
-                el.child(self.action(button, cx, move |view, _, cx| {
-                    let answers = files.iter().map(|&id| (id, Needs::default()));
-                    view.need("Subtitles needed for", answers.collect(), cx);
-                }))
-            });
-        let controls = div().child(buttons).child(self.links(edition, cx));
+            .child(self.links(item, edition, false, cx));
         (content, controls)
     }
 
-    fn links(&self, edition: &Edition, cx: &Context<Self>) -> Div {
+    fn links(&self, item: &Item, edition: &Edition, asks: bool, cx: &Context<Self>) -> Div {
         let id = edition.id;
-        div().mt_6().flex().child(
-            link("details", "Files and details")
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.open_details(id, window, cx);
-                })),
-        )
+        let details = link("details", "Files and details")
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.open_details(id, window, cx);
+            }));
+        div()
+            .mt_6()
+            .flex()
+            .flex_wrap()
+            .gap_x_4()
+            .child(details)
+            .children(self.change_need(item, asks, cx))
     }
 }
 

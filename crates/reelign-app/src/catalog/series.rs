@@ -151,10 +151,8 @@ struct Groups {
 impl Groups {
     fn add(&mut self, name: String, evidence: Shared, films: &[Film], mut list: Vec<usize>) {
         list.retain(|i| !self.taken.contains(i));
-        let distinct: HashSet<_> = list
-            .iter()
-            .map(|&i| (&films[i].words, films[i].year))
-            .collect();
+        // Remakes of one film are not a series.
+        let distinct: HashSet<_> = list.iter().map(|&i| &films[i].words).collect();
         // The name identifies a series, wherever its films are filed.
         let key = scan::series_key(&name);
         let known = self
@@ -191,19 +189,16 @@ pub(super) fn group(items: &mut [Item], roots: &[LibraryRoot], separate: &HashSe
         }
     }
     for ((_, _, folder), list) in shelves {
-        let named = |name: &str| {
-            let name = words(name);
-            let titles = list.iter().map(|&i| without_article(&films[i].words));
-            let named = titles
-                .filter(|title| !name.is_empty() && title.starts_with(without_article(&name)));
-            named.count()
-        };
+        let titles = || list.iter().map(|&i| without_article(&films[i].words));
+        let label = labeled(folder);
+        let name = label.map_or(folder.as_str(), |(name, _)| name);
+        let own = words(name);
+        let own = without_article(&own);
         // A plain folder such as "War" is a series only if every title starts with its name.
-        let name = labeled(folder)
-            .filter(|&(name, certain)| certain || named(name) > 0)
-            .map(|(name, _)| name)
-            .or_else(|| (named(folder) == list.len()).then_some(folder));
-        if let Some(name) = name {
+        // A collection also counts if it holds the film it is named after.
+        let series = !own.is_empty() && titles().all(|title| title.starts_with(own))
+            || label.is_some_and(|(_, certain)| certain || titles().any(|title| title == own));
+        if series {
             groups.add(name.to_owned(), Shared::Folder, &films, list);
         }
     }

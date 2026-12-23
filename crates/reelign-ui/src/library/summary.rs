@@ -1,12 +1,14 @@
 //! The library in a few sentences, with one action for each kind of problem.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
-use gpui::{AnyElement, Context, Div, FontWeight, Role, Stateful, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, Role, SharedString, Stateful, div, prelude::*, px, rgb,
+};
 
 use super::{
     Library, Panel,
-    shelf::{Decision, Kind, Topic, list, number, plural, skipping},
+    shelf::{Case, Decision, Kind, Topic, list, number, plural, skipping},
 };
 use crate::theme::{HOVER, INK, LINE, SOFT, TODO, quiet, soft};
 
@@ -26,12 +28,7 @@ impl Library {
                 (Kind::Series, "film series", "film series", Some("film")),
                 (Kind::Film, "film", "films", None),
             ] {
-                let rows: Vec<_> = self
-                    .shelf
-                    .rows
-                    .iter()
-                    .filter(|r| r.kind() == kind)
-                    .collect();
+                let rows = self.shelf.wanted(kind);
                 if rows.is_empty() {
                     continue;
                 }
@@ -41,46 +38,37 @@ impl Library {
                     if rows.len() == 1 { one } else { many }
                 );
                 if let Some(unit) = unit {
-                    let items = rows.iter().map(|row| row.items().count()).sum();
-                    what.push_str(&format!(", {}", plural(items, unit)));
+                    let titles = rows.iter().map(|(_, titles)| titles).sum();
+                    what.push_str(&format!(", {}", plural(titles, unit)));
                 }
-                let mut names: Vec<_> = rows.iter().take(4).map(|r| r.name.clone()).collect();
+                let mut names: Vec<_> = rows.iter().take(4).map(|r| r.0.name.clone()).collect();
                 if rows.len() > 4 {
                     names.truncate(3);
                     names.push(format!("{} more", number(rows.len() - 3)));
                 }
                 lines = lines.child(line().py(px(13.)).child(sentence(what, list(&names))));
             }
-            return lines.into_any_element();
-        }
-        for topic in [
-            Topic::Unconfirmed,
-            Topic::Shift,
-            Topic::Speed,
-            Topic::Copy,
-            Topic::Look,
-            Topic::Ask,
-            Topic::Missing,
-            Topic::Blocked,
-        ] {
-            let decisions: Vec<_> = self
-                .shelf
-                .decisions
-                .iter()
-                .filter(|d| self.shelf.topic(d.cases[0]) == topic)
-                .collect();
-            if !decisions.is_empty() {
-                lines = lines.child(self.topic(topic, &decisions, cx));
+        } else {
+            let mut topics = BTreeMap::<Topic, Vec<&Decision>>::new();
+            for decision in &self.shelf.decisions {
+                let topic = self.shelf.topic(decision.cases[0]);
+                topics.entry(topic).or_default().push(decision);
             }
+            lines = lines
+                .children(
+                    topics
+                        .iter()
+                        .map(|(topic, list)| self.topic(*topic, list, cx)),
+                )
+                .when(count.fine > 0, |el| {
+                    el.child(div().py(px(13.)).child(soft(format!(
+                        "{} {} in sync or settled",
+                        number(count.fine),
+                        if count.fine == 1 { "is" } else { "are" }
+                    ))))
+                });
         }
         lines
-            .when(count.fine > 0, |el| {
-                el.child(div().py(px(13.)).child(soft(format!(
-                    "{} {} in sync or settled",
-                    number(count.fine),
-                    if count.fine == 1 { "is" } else { "are" }
-                ))))
-            })
             .when(count.skipped > 0, |el| {
                 el.child(div().py(px(13.)).child(soft(skipping(count.skipped))))
             })
@@ -95,7 +83,7 @@ impl Library {
         let mut seen = HashSet::new();
         items.retain(|&item| seen.insert(item));
         let titles = items.len();
-        let what = topic.headline(titles);
+        let what = topic.headline(titles, self.shelf.language(decisions[0]));
         let names = self.shelf.describe(&items);
         let current = match self.panel {
             Some(Panel::Title(subject)) => self.shelf.decision_for(subject),
@@ -113,7 +101,7 @@ impl Library {
                     .gap_3()
                     .child(
                         sentence(what.clone(), names.clone())
-                            .id(("topic", topic as usize))
+                            .id(SharedString::from(format!("topic-{topic:?}")))
                             .focusable()
                             .tab_stop(true)
                             .role(Role::Button)
@@ -152,22 +140,31 @@ impl Library {
         cx: &Context<Self>,
     ) -> Div {
         let all = titles > 1;
+        let cases: Vec<_> = decisions.iter().flat_map(|d| d.cases.clone()).collect();
+        // Files that came back after a scan missed them need a new check before a save.
+        let fix =
+            |&case: &Case| Some((self.shelf.edition(case).id, self.shelf.fix(case, None, 0)?));
+        let fixes: Vec<_> = cases.iter().filter_map(fix).collect();
+        let stale = fixes.len() < cases.len();
         let label = match topic {
             Topic::Unconfirmed | Topic::Look => "Look",
+            Topic::Shift | Topic::Speed | Topic::Copy if stale => "Check again",
             Topic::Shift | Topic::Speed if all => "Fix all",
             Topic::Shift | Topic::Speed => "Fix",
             Topic::Copy if all => "Copy all",
             Topic::Copy => "Copy",
-            Topic::Ask => "Yes",
-            Topic::Missing | Topic::Blocked => "Check again",
+            Topic::Ask(_) => "Yes",
+            Topic::Missing(_) | Topic::Blocked => "Check again",
         };
         let strong = |button: Stateful<Div>| {
             let button = button.text_color(rgb(INK));
             button.font_weight(FontWeight::SEMIBOLD)
         };
-        let button = strong(quiet(("topic-action", topic as usize), label));
+        let button = strong(quiet(
+            SharedString::from(format!("answer-{topic:?}")),
+            label,
+        ));
         let row = div().flex().flex_shrink_0().mr(px(-12.));
-        let cases = decisions.iter().flat_map(|d| d.cases.iter().copied());
         let button = match topic {
             Topic::Unconfirmed | Topic::Look => {
                 let first = self.shelf.subject(decisions[0].cases[0]);
@@ -177,25 +174,20 @@ impl Library {
                         view.show(Some(Panel::Title(first)), window, cx);
                     }))
             }
-            Topic::Shift | Topic::Speed | Topic::Copy => {
-                let fixes: Vec<_> = cases
-                    .filter_map(|case| {
-                        Some((self.shelf.edition(case).id, self.shelf.fix(case, None, 0)?))
-                    })
-                    .collect();
+            Topic::Shift | Topic::Speed | Topic::Copy if !stale => {
                 self.folder_action(button, cx, move |view, _, cx| {
                     view.publish(fixes.clone(), cx)
                 })
             }
-            Topic::Ask => {
-                let cases: Vec<_> = cases.collect();
-                let no = strong(quiet("topic-no", "No"));
+            Topic::Ask(_) => {
+                let no = strong(quiet(SharedString::from(format!("no-{topic:?}")), "No"));
                 return row
                     .child(self.answer(button, &cases, true, cx))
                     .child(self.answer(no, &cases, false, cx));
             }
-            Topic::Missing | Topic::Blocked => {
-                let editions: Vec<_> = cases.map(|case| self.shelf.edition(case).id).collect();
+            _ => {
+                let editions = cases.iter().map(|&case| self.shelf.edition(case).id);
+                let editions: Vec<_> = editions.collect();
                 self.action(button, cx, move |view, _, cx| {
                     view.recheck(editions.clone(), cx)
                 })
@@ -209,7 +201,7 @@ impl Library {
         let brief = self.shelf.brief(decision);
         let subject = self.shelf.subject(decision.cases[0]);
         let id = format!("decision-{subject:?}");
-        choice(gpui::SharedString::from(id), title, brief)
+        choice(SharedString::from(id), title, brief)
             .when(chosen, |el| el.bg(rgb(HOVER)))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.show(Some(Panel::Title(subject)), window, cx);

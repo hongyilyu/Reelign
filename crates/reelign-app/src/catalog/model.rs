@@ -40,7 +40,7 @@ pub enum Command {
     Leave(Vec<Question>),
     /// Ask about these results again.
     Reopen(Vec<Question>),
-    /// Replace the user's answers for these files. A file that needs nothing leaves the queue.
+    /// Replace the user's answers for these files.
     Need(Vec<(i64, Needs)>),
     /// Show the films of this series separately, or together again.
     GroupFilms {
@@ -102,10 +102,22 @@ pub struct Question {
 /// What the user said about needing subtitles. It outlives the check that raised the question.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Needs {
-    /// No subtitles at all, so there is nothing to check or ask.
+    /// No subtitles in any language.
     pub nothing: bool,
     /// Answers about single languages.
     pub languages: BTreeMap<Target, bool>,
+}
+
+impl Needs {
+    /// The same answers without those that rule subtitles out.
+    pub fn reopened(&self) -> Self {
+        let mut languages = self.languages.clone();
+        languages.retain(|_, needed| *needed);
+        Self {
+            nothing: false,
+            languages,
+        }
+    }
 }
 
 /// A catalog snapshot. Large cue lists are fetched only on inspection.
@@ -202,8 +214,10 @@ pub struct Edition {
     pub current: bool,
     /// Results the user chose to leave as they are. `None` stands for a failed check.
     pub left: Vec<Option<Target>>,
-    /// Whether the user needs subtitles for this file.
+    /// What the user said about needing subtitles for this file.
     pub needs: Needs,
+    /// These answers rule out every requested language, so there is nothing to check or ask.
+    pub skipped: bool,
 }
 
 /// What an edition needs from the user.
@@ -230,7 +244,7 @@ impl Problem {
 impl Edition {
     /// Takes part in checks: the file is there and the user has not ruled out subtitles.
     pub fn wanted(&self) -> bool {
-        !self.unavailable && !self.needs.nothing
+        !self.unavailable && !self.skipped
     }
 
     /// Problems in the order they should be handled, excluding settled ones.

@@ -69,23 +69,19 @@ impl Mark {
 }
 
 pub(super) fn mark(item: &Item) -> Mark {
-    let mut states = item
-        .editions
-        .iter()
-        .filter(|e| !e.unavailable)
-        .map(|e| e.state)
-        .peekable();
-    if states.peek().is_none() {
+    if item.editions.iter().all(|e| e.unavailable) {
         return Mark::Gone;
     }
     // Results of one copy wait while another copy is in the current run.
-    match states
-        .filter(|s| matches!(s, EditionState::Checking | EditionState::Queued))
-        .min_by_key(|s| *s != EditionState::Checking)
-    {
+    let wanted = item.editions.iter().filter(|e| e.wanted());
+    match wanted.map(|e| e.state).min_by_key(|s| match s {
+        EditionState::Checking => 0,
+        EditionState::Queued | EditionState::Paused => 1,
+        _ => 2,
+    }) {
         Some(EditionState::Checking) => return Mark::Checking,
-        Some(_) => return Mark::Waiting,
-        None => {}
+        Some(EditionState::Queued | EditionState::Paused) => return Mark::Waiting,
+        _ => {}
     }
     let mut problems = item.editions.iter().flat_map(Edition::problems);
     match problems.next() {
@@ -163,15 +159,18 @@ pub(super) enum Topic {
     Speed,
     Copy,
     Look,
-    /// No subtitles, and the user has not said whether they need any.
-    Ask,
-    Missing,
+    /// No subtitles in this language, and the user has not said whether they need them.
+    Ask(Target),
+    Missing(Target),
     Blocked,
 }
 
 impl Topic {
-    pub fn headline(self, n: usize) -> String {
+    /// `language` is given when more than one was requested.
+    pub fn headline(self, n: usize, language: Option<&str>) -> String {
         let one = n == 1;
+        let subtitles =
+            language.map_or_else(|| "subtitles".into(), |name| format!("{name} subtitles"));
         let n = number(n);
         match self {
             Self::Unconfirmed => format!(
@@ -186,12 +185,14 @@ impl Topic {
                 if one { "fits" } else { "fit" }
             ),
             Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
-            Self::Ask => format!(
-                "{n} {} no subtitles. Do you need {}?",
+            Self::Ask(_) => format!(
+                "{n} {} no {subtitles}. Do you need {}?",
                 if one { "has" } else { "have" },
                 if one { "any" } else { "them" }
             ),
-            Self::Missing => format!("{n} still need{} subtitles", if one { "s" } else { "" }),
+            Self::Missing(_) => {
+                format!("{n} still need{} {subtitles}", if one { "s" } else { "" })
+            }
             Self::Blocked => format!("{n} couldn’t be checked"),
         }
     }
@@ -293,8 +294,8 @@ impl Shelf {
             Problem::Blocked => Topic::Blocked,
             Problem::Result(target, Verdict::Missing) => {
                 match self.edition(case).needs.languages.get(&target) {
-                    None => Topic::Ask,
-                    Some(_) => Topic::Missing,
+                    None => Topic::Ask(target),
+                    Some(_) => Topic::Missing(target),
                 }
             }
             Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Topic::Look,
@@ -317,8 +318,6 @@ impl Shelf {
             needs
                 .languages
                 .extend(case.problem.target().map(|t| (t, needed)));
-            let unneeded = |target| needs.languages.get(target) == Some(&false);
-            needs.nothing = self.catalog.targets.iter().all(unneeded);
         }
         answers.into_iter().collect()
     }
@@ -396,6 +395,14 @@ impl Shelf {
         (self.catalog.targets.len() > 1).then(|| target.label())
     }
 
+    /// Rows of this kind and how many of their titles take part in checks.
+    pub fn wanted(&self, kind: Kind) -> Vec<(&Row, usize)> {
+        let rows = self.rows.iter().filter(|row| row.kind() == kind);
+        rows.map(|row| (row, self.tally(row.items()).total))
+            .filter(|&(_, titles)| titles > 0)
+            .collect()
+    }
+
     /// Two or three words for lists.
     pub fn brief(&self, decision: &Decision) -> String {
         let mut what = brief(decision.cases[0].problem);
@@ -432,21 +439,23 @@ impl Shelf {
                         .into()
                 }
                 Verdict::Missing => {
-                    match (self.topic(case) == Topic::Ask, self.titles(decision) > 1) {
+                    let many = self.titles(decision) > 1;
+                    let ask = matches!(self.topic(case), Topic::Ask(_));
+                    let what = self.language(decision).map_or_else(String::new, |l| format!("{l} "));
+                    match (ask, many) {
                         (true, false) => {
-                            "No subtitle file matches this video. Do you need subtitles for it?"
+                            format!("No subtitle file matches this video. Do you need {what}subtitles for it?")
                         }
                         (true, true) => {
-                            "No subtitle files match these videos. Do you need subtitles for them?"
+                            format!("No subtitle files match these videos. Do you need {what}subtitles for them?")
                         }
                         (false, false) => {
-                            "No subtitle file matches this video yet. Put one next to it, then check again."
+                            "No subtitle file matches this video yet. Put one next to it, then check again.".into()
                         }
                         (false, true) => {
-                            "No subtitle files match these videos yet. Put one next to each, then check again."
+                            "No subtitle files match these videos yet. Put one next to each, then check again.".into()
                         }
                     }
-                    .into()
                 }
                 Verdict::Review(doubt) => match doubt {
                     Doubt::Choice => "More than one subtitle file fits. Pick the one you want.",

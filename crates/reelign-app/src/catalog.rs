@@ -207,18 +207,10 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
         Command::Need(answers) => {
             let mut tx = db::begin().await?;
             for (id, needs) in answers {
-                let nothing = needs.nothing;
-                let json = serde_json::to_string(&needs)?;
-                db::query!(
-                    tx,
-                    "UPDATE editions SET needs = {json},
-                    generation = generation + ({nothing} AND state IN ('queued','checking')),
-                    state = CASE WHEN {nothing} AND state IN ('queued','checking','paused')
-                        THEN 'idle' ELSE state END
-                    WHERE id = {id}"
-                )
-                .update()
-                .await?;
+                let needs = serde_json::to_string(&needs)?;
+                db::query!(tx, "UPDATE editions SET needs = {needs} WHERE id = {id}")
+                    .update()
+                    .await?;
             }
             tx.commit().await?;
         }
@@ -506,7 +498,8 @@ async fn snapshot() -> Snapshot {
         .ok_or(Error::Invalid("No subtitle preferences found."))?;
     catalog.targets = serde_json::from_str(&targets)?;
     let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, previews IS NOT NULL AS has_preview,
-        needs, generation, id IN (SELECT id FROM current_checks) AS current_check
+        needs, generation, id IN (SELECT id FROM current_checks) AS current_check,
+        id IN (SELECT id FROM skipped_editions) AS skipped
         FROM editions ORDER BY path").select().await?;
     let mut publications = publication::history(&mut tx).await?;
     let mut left = HashMap::<i64, Vec<Option<Target>>>::new();
@@ -573,8 +566,10 @@ async fn snapshot() -> Snapshot {
         if unavailable || state != "done" {
             results.retain(|r| r.verdict != Verdict::Missing);
         }
-        catalog.active |= !unavailable && matches!(state.as_str(), "queued" | "checking");
-        catalog.paused |= !unavailable && state == "paused";
+        let skipped = row.try_get::<bool>("skipped")?;
+        let wanted = !unavailable && !skipped;
+        catalog.active |= wanted && matches!(state.as_str(), "queued" | "checking");
+        catalog.paused |= wanted && state == "paused";
         item.editions.push(Edition {
             id,
             unavailable,
@@ -603,6 +598,7 @@ async fn snapshot() -> Snapshot {
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?
                 .unwrap_or_default(),
+            skipped,
         });
     }
     catalog.items = items.into_values().collect();

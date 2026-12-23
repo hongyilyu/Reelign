@@ -214,13 +214,7 @@ impl Library {
     }
 
     fn kinds(&self) -> String {
-        let count = |kind| {
-            self.shelf
-                .rows
-                .iter()
-                .filter(|row| row.kind() == kind && self.shelf.tally(row.items()).total > 0)
-                .count()
-        };
+        let count = |kind| self.shelf.wanted(kind).len();
         let name = |n: usize, one: &str, many: &str| {
             (n > 0).then(|| format!("{} {}", number(n), if n == 1 { one } else { many }))
         };

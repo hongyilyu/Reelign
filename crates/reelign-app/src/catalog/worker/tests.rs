@@ -218,6 +218,46 @@ async fn rebuilding_the_queue_is_idempotent_and_crashes_are_scoped() -> Result<(
 }
 
 #[tokio::test]
+async fn a_video_that_needs_no_subtitles_keeps_its_request_without_being_checked()
+-> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let first = queue_pair(media.path()).await?;
+        let need = |nothing| {
+            let languages = Default::default();
+            Command::Need(vec![(first, crate::Needs { nothing, languages })])
+        };
+        let jobs = async || {
+            prepare_worker(None).await?;
+            let query = db::query!("SELECT COUNT(*) FROM jobs");
+            Ok::<_, Error>((
+                query.scalar::<i64>().await?,
+                pending_requests().await?.len(),
+            ))
+        };
+        assert_eq!(jobs().await?, (Some(2), 2));
+        execute(need(true)).await?;
+        assert_eq!(jobs().await?, (Some(1), 1));
+        // Taking the answer back also brings back the check asked for before it.
+        assert!(execute(need(false)).await?.active);
+        assert_eq!(jobs().await?, (Some(2), 2));
+        // A paused run has nothing to resume once its videos are skipped.
+        execute(Command::Cancel).await?;
+        let rest = execute(Command::List).await?.items[1].editions[0].id;
+        assert!(execute(need(true)).await?.paused);
+        let needs = crate::Needs {
+            nothing: true,
+            ..Default::default()
+        };
+        assert!(!execute(Command::Need(vec![(rest, needs)])).await?.paused);
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn boot_invalidates_outdated_evidence_and_keeps_pending_requests() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let media = tempfile::tempdir()?;

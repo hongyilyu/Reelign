@@ -6,12 +6,12 @@ use gpui::{
     App, Bounds, Context, Div, PathBuilder, Pixels, Stateful, Toggled, Window, canvas, div, point,
     prelude::*, px, rgb,
 };
-use reelign_app::{Command, Needs};
+use reelign_app::{Command, Edition, Item, Needs};
 
 use super::{
     Library,
     panel::{Answer, Sent, alert},
-    shelf::{Case, plural},
+    shelf::{Case, list, plural},
 };
 use crate::theme::{INK, OUTLINE, PAPER, link, primary, quiet, soft, title};
 
@@ -23,7 +23,7 @@ impl Library {
             .on_click(cx.listener(|view, _, window, cx| {
                 view.show(None, window, cx);
                 let editions = view.shelf.editions();
-                let ticked = editions.filter(|e| e.needs.nothing).map(|e| e.id);
+                let ticked = editions.filter(|e| e.skipped).map(|e| e.id);
                 view.ticked = Some(ticked.collect());
                 view.rows.scroll_to(gpui::ListOffset::default());
             }))
@@ -100,17 +100,8 @@ impl Library {
         let answers: Vec<_> = self
             .shelf
             .editions()
-            .filter(|e| ticked.contains(&e.id) != e.needs.nothing)
-            .map(|e| {
-                let nothing = !e.needs.nothing;
-                (
-                    e.id,
-                    Needs {
-                        nothing,
-                        ..Needs::default()
-                    },
-                )
-            })
+            .filter(|e| ticked.contains(&e.id) != e.skipped)
+            .map(|e| (e.id, ruled(e, e.skipped)))
             .collect();
         let skips = answers.iter().filter(|(_, needs)| needs.nothing).count();
         let what = match skips {
@@ -142,6 +133,45 @@ impl Library {
         })
     }
 
+    /// Changes the answer for a whole title. `None` while the panel asks about it anyway.
+    pub(super) fn change_need(
+        &self,
+        item: &Item,
+        asks: bool,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let refused = |target| {
+            let mut files = item.editions.iter();
+            files.any(|e| e.needs.languages.get(target) == Some(&false))
+        };
+        let targets = self.shelf.catalog.targets.iter();
+        let languages: Vec<_> = targets
+            .filter(|target| refused(target))
+            .map(|target| target.label().to_owned())
+            .collect();
+        let skipped = item.editions.iter().any(|e| e.skipped);
+        let needed = skipped || !languages.is_empty();
+        if asks && !needed {
+            return None;
+        }
+        let (label, what) = match needed {
+            false => ("I don’t need subtitles".into(), "No subtitles needed for"),
+            true if skipped => ("I do need subtitles".into(), "Subtitles needed for"),
+            true => (
+                format!("I do need {} subtitles", list(&languages)),
+                "Subtitles needed for",
+            ),
+        };
+        let changed = |e: &Edition| {
+            let needs = ruled(e, needed);
+            (needs != e.needs).then_some((e.id, needs))
+        };
+        let answers: Vec<_> = item.editions.iter().filter_map(changed).collect();
+        Some(self.action(link("needs", label), cx, move |view, _, cx| {
+            view.need(what, answers.clone(), cx);
+        }))
+    }
+
     /// Store new answers and keep the earlier ones for Undo.
     pub(super) fn need(&mut self, what: &str, answers: Vec<(i64, Needs)>, cx: &mut Context<Self>) {
         let files: HashSet<_> = answers.iter().map(|&(id, _)| id).collect();
@@ -152,6 +182,17 @@ impl Library {
             after: answers.clone(),
         }));
         self.send(Command::Need(answers), cx);
+    }
+}
+
+/// The answers for this file once it needs subtitles, or none at all.
+fn ruled(edition: &Edition, needed: bool) -> Needs {
+    if needed {
+        return edition.needs.reopened();
+    }
+    Needs {
+        nothing: true,
+        ..edition.needs.clone()
     }
 }
 
