@@ -83,7 +83,7 @@ Keep authentication, path translation and Plex response types inside this module
 - A library root contains discovered editions. A movie or episode groups its editions. A series groups seasons and episodes. Match IDs and mapped paths before filename hints. Flag ambiguous identities.
 - A check belongs to one edition, chosen audio track and target. Record the file fingerprint, candidate identities, preference revision, algorithm version, evidence, outcome and any publication separately. Treat an old result as stale when a relevant input changes.
 - Scan once, then queue work per edition. Discover candidates and build the reference independently. Reuse the reference across candidates and targets. Rank only after the configured searches settle or report a failure. A retry reuses successful work.
-- Derive progress from current checks. For an item, active work takes precedence, followed by blocked work, then unfinished work. Otherwise the item is checked. Count each item once per group even when it has several editions or targets. Ignore stale completions from earlier runs.
+- Derive progress from current checks. For an item, active work takes precedence, followed by open problems, then unchecked files. Otherwise the item is checked. Count each item once per group even when it has several editions or targets. Ignore stale completions from earlier runs.
 - Let the user choose how many videos to check at once, starting with one. A queued or checking episode can also be searching, probing or ranking. A disconnected mount pauses affected work and preserves the catalog. Retry when the same mount returns.
 
 ### Example run

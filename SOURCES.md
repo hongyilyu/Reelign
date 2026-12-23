@@ -38,7 +38,7 @@ For the single-video screen, use up to 12 lowercase two-letter language codes or
 
 ## Library checks
 
-Leave `library` off for local-only queue processing. Set it to `true` to include configured services in **all queued checks**, including checks resumed on restart. A large batch can use many provider requests. Test one mapped video first. **Recheck** includes already completed editions. Use **Cancel all** before changing settings, then restart Reelign.
+Leave `library` off for local-only queue processing. Set it to `true` to include configured services in **all queued checks**, including checks resumed on restart. A large batch can use many provider requests. Test one mapped video first. **Check again** includes completed titles. Use **Pause** before changing settings, then restart Reelign.
 
 The library searches for the languages picked in the app. Each Chinese variant uses its own code. The bilingual target searches both variants and still requires evidence of a bilingual file. Plex selection checks apply only inside mapped folders. Direct providers cover all roots. A missing season, missing episode in a season folder or conflicting identity blocks an online check without sending a guessed title. Local candidates remain inspectable.
 

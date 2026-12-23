@@ -75,7 +75,7 @@ pub struct Library {
     /// Files the panel is about.
     chosen: Vec<i64>,
     /// Files whose tick for "needs no subtitles" was changed, while the map is a list to tick.
-    ticking: Option<HashSet<i64>>,
+    ticking: Option<HashMap<i64, bool>>,
     /// Problem listed in full in the summary.
     open: Option<Topic>,
     unfolded: HashSet<Kind>,
@@ -539,7 +539,7 @@ impl Library {
         if key == "escape" {
             if !matches!(self.page, Page::Overview) {
                 self.back(window, cx);
-            } else if self.panel.is_some() && !(searching && !self.find.query().is_empty()) {
+            } else if self.panel.is_some() && !searching {
                 self.show(None, window, cx);
             } else {
                 self.find.clear();

@@ -33,7 +33,7 @@ pub(super) struct Evidence {
     /// File picked by the user when several fit.
     picked: Option<usize>,
     /// Milliseconds the user added to the proposed times.
-    pub shift: i64,
+    shift: i64,
     adjusting: bool,
     /// Pointer position and shift at the start of a drag.
     drag: Option<(Pixels, i64)>,
@@ -90,6 +90,11 @@ impl Library {
             window.focus(focus, cx);
         }
         self.error = None;
+        self.turn_to(panel, cx);
+    }
+
+    /// Evidence belongs to one title, so it never outlives a change of panel.
+    fn turn_to(&mut self, panel: Option<Panel>, cx: &mut Context<Self>) {
         self.panel = panel;
         self.evidence = None;
         self.settle_panel(cx);
@@ -282,10 +287,8 @@ impl Library {
             Sent::Undo => {
                 // Back to where the answer was given, unless it is open already.
                 let open = open.map(Panel::Title);
-                if self.panel.is_some() && open.is_some() && self.panel != open {
-                    self.panel = open;
-                    self.evidence = None;
-                    self.settle_panel(cx);
+                if open.is_some() && self.panel != open {
+                    self.turn_to(open, cx);
                     self.reveal();
                 }
                 return;
@@ -307,11 +310,8 @@ impl Library {
         if let Some(position) = position
             && self.panel.as_ref().is_some_and(settled)
         {
-            self.panel = self
-                .decision_panel(position)
-                .or_else(|| self.decision_panel(0));
-            self.evidence = None;
-            self.settle_panel(cx);
+            let next = self.decision_panel(position);
+            self.turn_to(next.or_else(|| self.decision_panel(0)), cx);
             self.reveal();
         }
     }

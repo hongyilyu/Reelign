@@ -372,31 +372,29 @@ fn a_skipped_title_does_not_count() {
 }
 
 #[test]
-fn a_changed_tick_reverses_the_answer() {
+fn a_changed_tick_says_what_the_user_wants() {
     let mut catalog = Catalog {
         items: vec![
             film(1, "Moon (2009)", Verdict::Missing),
             film(2, "Salt Flats (1998)", Verdict::Missing),
             film(3, "Dog (2018)", Verdict::InSync),
         ],
-        targets: vec![Target::English],
+        targets: vec![Target::English, Target::French],
         ..Catalog::default()
     };
-    let english = |needed| Needs {
-        nothing: false,
-        languages: [(Target::English, needed)].into(),
-    };
-    catalog.items[0].editions[0].needs = english(true);
-    catalog.items[1].editions[0].needs = english(false);
-    catalog.items[1].editions[0].skipped = true;
+    // French was added after this no, so the film is not skipped any more.
+    catalog.items[1].editions[0].needs.languages = [(Target::English, false)].into();
     let shelf = Shelf::new(catalog);
-    // A new tick keeps the language answers. A cleared one says yes, so nobody is asked again.
-    let ticked = Needs {
+    let answers = shelf.ticked(&[(1, true), (2, false)].into());
+    let none = Needs {
         nothing: true,
-        ..english(true)
+        ..Needs::default()
     };
-    let answers = shelf.reversed(&[1, 2].into());
-    assert_eq!(answers, [(1, ticked), (2, english(true))]);
+    let all = Needs {
+        nothing: false,
+        languages: [(Target::English, true), (Target::French, true)].into(),
+    };
+    assert_eq!(answers, [(1, none), (2, all)]);
     assert_eq!(shelf.names(&[1].into()), "Moon (2009)");
     assert_eq!(shelf.names(&[1, 2].into()), "2 titles");
 }

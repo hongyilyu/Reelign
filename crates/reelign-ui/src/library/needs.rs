@@ -1,6 +1,6 @@
 //! Which titles need subtitles at all: a question when none are found, and ticks on the map.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     App, Bounds, Context, Div, PathBuilder, Pixels, Stateful, Toggled, Window, canvas, div, point,
@@ -22,7 +22,7 @@ impl Library {
             .cursor_pointer()
             .on_click(cx.listener(|view, _, window, cx| {
                 view.show(None, window, cx);
-                view.ticking = Some(HashSet::new());
+                view.ticking = Some(HashMap::new());
                 view.rows.scroll_to(gpui::ListOffset::default());
             }))
     }
@@ -30,7 +30,7 @@ impl Library {
     /// Takes the place of the headline while the map is a list to tick.
     pub(super) fn tick_head(
         &self,
-        changed: &HashSet<i64>,
+        changed: &HashMap<i64, bool>,
         narrow: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -82,7 +82,7 @@ impl Library {
         let clear = editions.iter().all(|e| ticked(e, changed));
         for edition in editions {
             if edition.skipped == clear {
-                changed.insert(edition.id);
+                changed.insert(edition.id, !clear);
             } else {
                 changed.remove(&edition.id);
             }
@@ -103,7 +103,7 @@ impl Library {
 
     fn store_ticks(&mut self, cx: &mut Context<Self>) {
         let changed = self.ticking.take().unwrap_or_default();
-        let answers = self.shelf.reversed(&changed);
+        let answers = self.shelf.ticked(&changed);
         let what = match answers.iter().filter(|(_, needs)| needs.nothing).count() {
             0 => "Subtitles needed for",
             n if n == answers.len() => "No subtitles needed for",
@@ -186,9 +186,9 @@ impl Library {
     }
 }
 
-/// A changed file has the opposite of its stored answer.
-fn ticked(edition: &Edition, changed: &HashSet<i64>) -> bool {
-    edition.skipped != changed.contains(&edition.id)
+/// A tick the user has not changed follows the stored answer.
+fn ticked(edition: &Edition, changed: &HashMap<i64, bool>) -> bool {
+    *changed.get(&edition.id).unwrap_or(&edition.skipped)
 }
 
 pub(super) fn tick_box(state: Toggled) -> Div {

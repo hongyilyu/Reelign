@@ -157,6 +157,15 @@ pub(super) struct Decision {
     pub cases: Vec<Case>,
 }
 
+impl Decision {
+    /// Its titles, each once.
+    pub fn items(&self) -> Vec<usize> {
+        let mut items: Vec<_> = self.cases.iter().map(|case| case.item).collect();
+        items.dedup();
+        items
+    }
+}
+
 /// Decisions of the same nature, in the order the summary lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Topic {
@@ -328,15 +337,16 @@ impl Shelf {
         answers.into_iter().collect()
     }
 
-    /// The opposite answers for these files: no subtitles at all, or all of them.
-    pub fn reversed(&self, files: &HashSet<i64>) -> Vec<(i64, Needs)> {
-        self.editions()
-            .filter(|e| files.contains(&e.id))
-            .map(|e| match e.skipped {
-                true => (e.id, e.needs.with(&self.catalog.targets)),
-                false => (e.id, e.needs.without_any()),
-            })
-            .collect()
+    /// Answers for files with a changed tick: no subtitles at all, or every requested language.
+    pub fn ticked(&self, changed: &HashMap<i64, bool>) -> Vec<(i64, Needs)> {
+        let answer = |e: &Edition| {
+            let needs = match changed.get(&e.id)? {
+                true => e.needs.without_any(),
+                false => e.needs.with(&self.catalog.targets),
+            };
+            Some((e.id, needs))
+        };
+        self.editions().filter_map(answer).collect()
     }
 
     /// Requested languages the user has ruled out for any of these files.
@@ -397,9 +407,7 @@ impl Shelf {
     }
 
     pub fn titles(&self, decision: &Decision) -> usize {
-        let mut items: Vec<_> = decision.cases.iter().map(|case| case.item).collect();
-        items.dedup();
-        items.len()
+        decision.items().len()
     }
 
     pub fn title(&self, decision: &Decision) -> String {

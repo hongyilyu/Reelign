@@ -39,6 +39,7 @@ impl Library {
             Panel::Title(subject) => match self.shelf.decision_for(*subject) {
                 Some(index) => {
                     let decision = &self.shelf.decisions[index];
+                    // A failed undo is already the sentence above.
                     error = error.filter(|error| **error != self.shelf.sentence(decision));
                     self.decision(decision, subject.0, tight, cx)
                 }
@@ -311,9 +312,8 @@ impl Library {
             .child(self.buttons(decision, case, fixes, cx))
             .children(destination.map(|text| soft(text).mt_3().text_sm()))
             .when(!tight, |el| {
-                let mut items: Vec<_> = decision.cases.iter().map(|case| case.item).collect();
-                items.dedup();
-                let items = items.iter().map(|&i| &self.shelf.catalog.items[i]);
+                let items = decision.items().into_iter();
+                let items = items.map(|i| &self.shelf.catalog.items[i]);
                 let editions: Vec<_> = items.flat_map(|item| &item.editions).collect();
                 el.child(self.links(edition, &editions, asks, cx))
             });
