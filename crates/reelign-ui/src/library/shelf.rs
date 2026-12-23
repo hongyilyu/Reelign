@@ -1,6 +1,6 @@
 //! What the library looks like to the user: rows of titles and the decisions they need.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use reelign_app::{
     Catalog, Change, Doubt, Edition, EditionState, Fix, Item, ItemStatus, Problem, Save, SaveState,
@@ -67,18 +67,29 @@ impl Mark {
 }
 
 pub(super) fn mark(item: &Item) -> Mark {
-    if item.editions.iter().all(|e| e.unavailable) {
+    let mut states = item
+        .editions
+        .iter()
+        .filter(|e| !e.unavailable)
+        .map(|e| e.state)
+        .peekable();
+    if states.peek().is_none() {
         return Mark::Gone;
     }
-    let status = item.status();
-    if status == ItemStatus::Checking {
-        return Mark::Checking;
+    // Results of one copy wait while another copy is in the current run.
+    match states
+        .filter(|s| matches!(s, EditionState::Checking | EditionState::Queued))
+        .min_by_key(|s| *s != EditionState::Checking)
+    {
+        Some(EditionState::Checking) => return Mark::Checking,
+        Some(_) => return Mark::Waiting,
+        None => {}
     }
     let mut problems = item.editions.iter().flat_map(Edition::problems);
     match problems.next() {
         Some(Problem::Blocked | Problem::Result(_, Verdict::Missing)) => Mark::Stuck,
         Some(_) => Mark::Decide,
-        None if status == ItemStatus::Waiting => Mark::Waiting,
+        None if item.status() == ItemStatus::Waiting => Mark::Waiting,
         None => Mark::Fine,
     }
 }
@@ -230,7 +241,7 @@ impl Shelf {
                             problem,
                         };
                         let shared = found[start..].iter_mut().find(|decision| {
-                            row.kind() == Kind::Show && self.alike(decision.cases[0], case)
+                            matches!(row.key, Key::Show(_)) && self.alike(decision.cases[0], case)
                         });
                         match shared {
                             Some(decision) => decision.cases.push(case),
@@ -292,13 +303,16 @@ impl Shelf {
         about(&|s| s == subject).or_else(|| about(&|s| s.0 == subject.0))
     }
 
-    /// The title before or after this file's title, in the order of the rows.
-    pub fn beside(&self, edition: i64, after: bool) -> Option<Subject> {
+    /// The title before or after this file's title in the order of the rows, or the first one.
+    pub fn beside(&self, edition: Option<i64>, after: bool) -> Option<Subject> {
         let order: Vec<_> = self.rows.iter().flat_map(Row::items).collect();
         let items = &self.catalog.items;
-        let holds = |&i: &usize| items[i].editions.iter().any(|e| e.id == edition);
-        let at = order.iter().position(holds)?;
-        let next = if after { at + 1 } else { at.checked_sub(1)? };
+        let holds = |&i: &usize| items[i].editions.iter().any(|e| Some(e.id) == edition);
+        let next = match order.iter().position(holds) {
+            Some(at) if after => at + 1,
+            Some(at) => at.checked_sub(1)?,
+            None => 0,
+        };
         order.get(next).map(|&i| subject(&items[i]))
     }
 
@@ -322,12 +336,6 @@ impl Shelf {
     pub fn title(&self, decision: &Decision) -> String {
         let item = self.item(decision.cases[0]);
         match item.episode {
-            None if self.titles(decision) > 1 => {
-                format!(
-                    "{} without an episode number",
-                    plural(self.titles(decision), "file")
-                )
-            }
             Some(episode) if self.titles(decision) > 1 => {
                 format!(
                     "{}, {}",
@@ -442,34 +450,33 @@ impl Shelf {
     }
 
     /// "10 episodes of Harbor, an episode of Meridian Line and 2 Lantern Street films"
-    pub fn describe<'a>(&self, decisions: impl Iterator<Item = &'a Decision>) -> String {
-        let mut names: Vec<(Option<&str>, String, usize)> = vec![];
-        let mut seen = HashSet::new();
-        // A title with two problems of one kind is still one title.
-        for decision in decisions.filter(|d| seen.insert(d.cases[0].item)) {
-            let item = self.item(decision.cases[0]);
-            let titles = self.titles(decision);
-            let series = item.series.as_ref().map(|s| s.name.as_str());
-            if let Some(entry) = names.iter_mut().find(|(s, ..)| s.is_some() && *s == series) {
-                entry.2 += 1;
-                entry.1 = format!("{} {} films", entry.2, series.unwrap_or_default());
-                continue;
-            }
-            let name = match item.episode {
-                Some(_) if titles > 1 => {
-                    format!("{} of {}", plural(titles, "episode"), item.title)
-                }
-                Some(_) => format!("an episode of {}", item.title),
-                None if titles > 1 => self.title(decision),
-                None => item.name().to_owned(),
+    pub fn describe(&self, items: &[usize]) -> String {
+        let mut groups: Vec<(&str, bool, usize)> = vec![];
+        for &i in items {
+            let item = &self.catalog.items[i];
+            let (name, show) = match (&item.episode, &item.series) {
+                (Some(_), _) => (item.title.as_str(), true),
+                (None, Some(series)) => (series.name.as_str(), false),
+                (None, None) => (item.name(), false),
             };
-            names.push((series, name, 1));
+            match groups.iter_mut().find(|g| (g.0, g.1) == (name, show)) {
+                Some(group) => group.2 += 1,
+                None => groups.push((name, show, 1)),
+            }
         }
-        let mut names: Vec<_> = names.into_iter().map(|(_, name, _)| name).collect();
-        if names.len() > 4 {
-            let more = names.len() - 3;
-            names.truncate(3);
-            names.push(format!("{} more", number(more)));
+        let more = groups.len().saturating_sub(4);
+        let shown = if more > 0 { 3 } else { groups.len() };
+        let mut names: Vec<_> = groups[..shown]
+            .iter()
+            .map(|&(name, show, n)| match (show, n) {
+                (true, 1) => format!("an episode of {name}"),
+                (true, n) => format!("{} of {name}", plural(n, "episode")),
+                (false, 1) => name.to_owned(),
+                (false, n) => format!("{} {name} films", number(n)),
+            })
+            .collect();
+        if more > 0 {
+            names.push(format!("{} more", number(groups.len() - shown)));
         }
         let mut text = list(&names);
         if let Some(first) = text.get(..1) {

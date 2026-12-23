@@ -514,11 +514,12 @@ async fn attempt(plan: &Plan, record: &mut Record) -> Result<(), Error> {
 }
 
 /// Saved copies are not candidates, so a deleted one would settle its title forever.
+/// A deleted replacement still has a backup that Undo can restore.
 pub(super) async fn release_deleted(root: i64) -> Result<(), Error> {
     for row in db::query!(
         "SELECT p.id, p.destination FROM publications p JOIN editions e ON e.id = p.edition_id
-        WHERE e.root_id = {root} AND e.unavailable = 0
-        AND p.state = 'saved' AND p.local = 0 AND p.previous IS NULL"
+        WHERE e.root_id = {root} AND e.unavailable = 0 AND p.state = 'saved'
+        AND NOT EXISTS (SELECT 1 FROM publications w WHERE w.previous = p.id AND w.state = 'writing')"
     )
     .select()
     .await?
@@ -527,7 +528,8 @@ pub(super) async fn release_deleted(root: i64) -> Result<(), Error> {
         if fs::symlink_metadata(copy).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             let id = row.try_get::<i64>("id")?;
             db::query!(
-                "UPDATE publications SET state='undone', detail='The copy was removed outside Reelign.'
+                "UPDATE publications SET detail='The copy was removed outside Reelign.',
+                state=CASE WHEN previous IS NULL THEN 'undone' ELSE 'unverified' END
                 WHERE id={id} AND state='saved'"
             )
             .update()

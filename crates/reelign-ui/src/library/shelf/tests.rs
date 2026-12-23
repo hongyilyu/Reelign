@@ -70,6 +70,18 @@ fn shelf(items: Vec<Item>) -> Shelf {
     })
 }
 
+/// Every item with a problem, once.
+fn all(shelf: &Shelf) -> Vec<usize> {
+    let mut items: Vec<_> = shelf
+        .decisions
+        .iter()
+        .flat_map(|d| &d.cases)
+        .map(|c| c.item)
+        .collect();
+    items.dedup();
+    items
+}
+
 fn titles(shelf: &Shelf) -> Vec<String> {
     shelf.decisions.iter().map(|d| shelf.title(d)).collect()
 }
@@ -139,7 +151,7 @@ fn a_summary_names_shows_and_series_once() {
         film(7, "Salt Flats (1998)", late(500)),
     ]);
     assert_eq!(
-        shelf.describe(shelf.decisions.iter()),
+        shelf.describe(&all(&shelf)),
         "An episode of City Desk, 2 episodes of Harbor, 2 Lantern Street films and Salt Flats"
     );
 }
@@ -217,10 +229,7 @@ fn two_languages_of_one_film_are_separate_decisions() {
     }
     assert_eq!(shelf.brief(&shelf.decisions[1]), "French 0.9 s late");
     // One title, whatever the number of its problems.
-    assert_eq!(
-        shelf.describe(shelf.decisions.iter()),
-        "Moon and Salt Flats"
-    );
+    assert_eq!(shelf.describe(&all(&shelf)), "Moon and Salt Flats");
 }
 
 #[test]
@@ -251,4 +260,22 @@ fn a_new_copy_of_a_checked_title_still_counts_as_unchecked() {
     let shelf = shelf(vec![item]);
     assert_eq!(shelf.titles_in(&[EditionState::Idle]), 1);
     assert_eq!(shelf.unchecked(), [2]);
+    let mut item = shelf.catalog.items[0].clone();
+    assert_eq!(mark(&item), Mark::Stuck);
+    // Once its check is requested, the title counts as unfinished.
+    item.editions[1].state = EditionState::Queued;
+    assert_eq!(mark(&item), Mark::Waiting);
+}
+
+#[test]
+fn extras_of_different_shows_are_settled_separately() {
+    let extras = [
+        (1, "TV/Harbor/Season 01/Bonus"),
+        (2, "TV/City Desk/Season 01/Bonus"),
+    ];
+    let items = extras.map(|(id, title)| Item {
+        unnumbered_season: Some(1),
+        ..film(id, title, Verdict::Missing)
+    });
+    assert_eq!(shelf(items.into()).decisions.len(), 2);
 }

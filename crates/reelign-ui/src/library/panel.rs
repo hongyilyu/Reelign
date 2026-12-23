@@ -47,14 +47,21 @@ enum Loaded {
 
 /// A decision that has been sent and waits for the next snapshot.
 pub(super) struct Step {
-    answer: Answer,
+    sent: Sent,
     /// Where to continue, when the user is working through the panel.
     position: Option<usize>,
 }
 
+enum Sent {
+    /// Files and languages. The snapshot tells which copies came out of it.
+    Saves(Vec<(i64, Target)>),
+    Answer(Answer),
+}
+
 /// The last answer, while it can be taken back in one click.
 pub(super) enum Answer {
-    Saved(Vec<(i64, Target)>),
+    /// Files and the copies saved for them.
+    Saved(Vec<(i64, i64)>),
     Left(Vec<Question>),
     Split(String),
 }
@@ -147,13 +154,14 @@ impl Library {
         let Some((_, edition)) = self.shelf.find(id) else {
             return;
         };
-        let checking = matches!(edition.state, EditionState::Queued | EditionState::Checking);
-        let checked = (!checking).then_some(edition.generation);
+        // A paused or queued check finishes under the generation it already has.
+        let finished = matches!(edition.state, EditionState::Checked | EditionState::Blocked);
+        let checked = finished.then_some(edition.generation);
         let readable = edition.has_preview;
         if self
             .evidence
             .as_ref()
-            .is_some_and(|e| e.edition == id && (checking || e.checked == checked))
+            .is_some_and(|e| e.edition == id && (!finished || e.checked == checked))
         {
             return;
         }
@@ -190,18 +198,7 @@ impl Library {
         });
     }
 
-    /// Save the fix of every case in these decisions.
-    pub(super) fn save(&mut self, decisions: &[usize], cx: &mut Context<Self>) {
-        let cases = decisions
-            .iter()
-            .flat_map(|&i| &self.shelf.decisions[i].cases);
-        let fixes: Vec<_> = cases
-            .filter_map(|&case| Some((self.shelf.edition(case).id, self.shelf.fix(case, None, 0)?)))
-            .collect();
-        self.publish(fixes, cx);
-    }
-
-    fn publish(&mut self, fixes: Vec<(i64, Fix)>, cx: &mut Context<Self>) {
+    pub(super) fn publish(&mut self, fixes: Vec<(i64, Fix)>, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
@@ -211,33 +208,44 @@ impl Library {
             return;
         }
         let saved = fixes.iter().map(|(id, fix)| (*id, fix.target)).collect();
-        self.begin(Answer::Saved(saved));
+        self.begin(Sent::Saves(saved));
         let fixes = fixes.into_iter().map(|(_, fix)| fix).collect();
         self.send(Command::Publish(fixes), cx);
     }
 
     fn leave(&mut self, questions: Vec<Question>, cx: &mut Context<Self>) {
-        self.begin(Answer::Left(questions.clone()));
+        self.begin(Sent::Answer(Answer::Left(questions.clone())));
         self.send(Command::Leave(questions), cx);
     }
 
-    fn begin(&mut self, answer: Answer) {
+    fn begin(&mut self, sent: Sent) {
         let position = match self.panel {
             Some(Panel::Title(subject)) => self.shelf.decision_for(subject),
             _ => None,
         };
-        self.last = None;
-        self.step = Some(Step { answer, position });
+        self.step = Some(Step { sent, position });
     }
 
     /// Continue once the snapshot shows what the last answer changed.
     pub(super) fn finish_step(&mut self, cx: &mut Context<Self>) {
-        let Some(Step { answer, position }) = self.step.take() else {
+        let Some(Step { sent, position }) = self.step.take() else {
             return;
         };
-        let stands = self.stands(&answer);
+        let answer = match sent {
+            Sent::Saves(saves) => Answer::Saved(
+                saves
+                    .into_iter()
+                    .filter_map(|(id, target)| Some((id, self.saved(id, target)?)))
+                    .collect(),
+            ),
+            Sent::Answer(answer) => answer,
+        };
+        // After a failure the previous answer can still be taken back.
+        if !self.stands(&answer) {
+            return;
+        }
         self.last = Some(answer);
-        if let Some(position) = position.filter(|_| stands) {
+        if let Some(position) = position {
             self.panel = self
                 .decision_panel(position)
                 .or_else(|| self.decision_panel(0));
@@ -247,10 +255,12 @@ impl Library {
         }
     }
 
-    /// Whether the snapshot still shows this answer. Failed and undone ones leave no trace.
+    /// Whether the snapshot shows this answer. Failed and undone ones leave no trace.
     fn stands(&self, answer: &Answer) -> bool {
         match answer {
-            Answer::Saved(saved) => saved.iter().any(|&(id, t)| self.copy(id, t).is_some()),
+            Answer::Saved(saved) => saved
+                .iter()
+                .any(|&(id, copy)| self.copy(id, copy).is_some()),
             Answer::Left(questions) => questions.iter().any(|q| {
                 self.shelf.find(q.edition).is_some_and(|(_, edition)| {
                     edition.generation == q.generation && edition.left.contains(&q.target)
@@ -260,22 +270,29 @@ impl Library {
         }
     }
 
-    /// The copy Reelign saved for this target, if it is still in place.
-    fn copy(&self, edition: i64, target: Target) -> Option<&Publication> {
+    /// Newest copy in place for this language.
+    fn saved(&self, edition: i64, target: Target) -> Option<i64> {
         let (_, edition) = self.shelf.find(edition)?;
-        edition.publications.iter().find(|p| {
-            p.target == target && matches!(p.state, SaveState::Saved | SaveState::Exported)
-        })
+        let mut copies = edition.publications.iter();
+        Some(copies.find(|p| p.target == target && in_place(p))?.id)
+    }
+
+    fn copy(&self, edition: i64, copy: i64) -> Option<&Publication> {
+        let (_, edition) = self.shelf.find(edition)?;
+        edition
+            .publications
+            .iter()
+            .find(|p| p.id == copy && in_place(p))
     }
 
     fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (command, subject) = match &self.last {
             None => return,
             Some(Answer::Saved(saved)) => {
-                let copies = saved.iter().filter_map(|&(id, t)| self.copy(id, t));
+                let copies = saved.iter().filter_map(|&(id, copy)| self.copy(id, copy));
+                let first = copies.clone().next().map(|copy| copy.target);
                 let ids = copies.map(|copy| copy.id).collect();
-                let first = saved.first().map(|&(id, target)| (id, Some(target)));
-                (Command::Undo(ids), first)
+                (Command::Undo(ids), Some((saved[0].0, first)))
             }
             Some(Answer::Left(questions)) => {
                 let first = questions.first().map(|q| (q.edition, q.target));
@@ -292,15 +309,7 @@ impl Library {
         self.send(command, cx);
     }
 
-    pub(super) fn check_again(&mut self, decisions: &[usize], cx: &mut Context<Self>) {
-        let cases = decisions
-            .iter()
-            .flat_map(|&i| &self.shelf.decisions[i].cases);
-        let editions = cases.map(|&case| self.shelf.edition(case).id).collect();
-        self.recheck(editions, cx);
-    }
-
-    fn recheck(&mut self, editions: Vec<i64>, cx: &mut Context<Self>) {
+    pub(super) fn recheck(&mut self, editions: Vec<i64>, cx: &mut Context<Self>) {
         self.send(
             Command::Check {
                 editions,
@@ -328,4 +337,8 @@ impl Library {
         evidence.shift = shift + (moved / 50.).round() as i64 * 50;
         cx.notify();
     }
+}
+
+fn in_place(copy: &Publication) -> bool {
+    matches!(copy.state, SaveState::Saved | SaveState::Exported)
 }

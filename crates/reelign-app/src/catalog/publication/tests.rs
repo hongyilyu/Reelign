@@ -655,6 +655,44 @@ async fn a_copy_deleted_outside_the_app_reopens_its_title_on_the_next_scan() -> 
         assert_eq!(state().await?, SaveState::Saved);
         fs::remove_file(&f.output)?;
         assert_eq!(state().await?, SaveState::Undone);
+
+        let approval = f.approve(Proposal::Offset).await?;
+        let export = Fix {
+            save: Save::Export,
+            ..reviewed(approval)
+        };
+        let exported = execute(Command::Publish(vec![export])).await?;
+        fs::remove_file(&exported.items[0].editions[0].publications[0].path)?;
+        assert_eq!(state().await?, SaveState::Undone);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_scan_during_an_interrupted_replacement_keeps_the_backup_recoverable() -> Result<(), Error>
+{
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let saved = execute(save(f.approve(Proposal::Unchanged).await?)).await?;
+        let old = saved.items[0].editions[0].publications[0].id;
+        let next = Fix {
+            save: Save::Replace(old),
+            ..reviewed(f.approve(Proposal::Offset).await?)
+        };
+        // Stop right after the old copy moved out of the way.
+        let plan = Plan::load(next, None).await?;
+        let record = plan.intent(next.save, None).await?;
+        let backup = record.hidden("backup");
+        let name = f.output.file_name().ok_or(Error::Invalid("no name"))?;
+        record
+            .dir()?
+            .move_owned(&Record::get(old).await?, name, backup.as_ref())?;
+        execute(Command::Rescan(f.folder)).await?;
+        execute(Command::Recover(record.id)).await?;
+        assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
         Ok(())
     })
     .await

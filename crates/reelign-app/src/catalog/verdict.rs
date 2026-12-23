@@ -42,16 +42,16 @@ pub(super) fn judge(
             fixes.push(i);
         }
     }
-    match (
-        fixes.as_slice(),
-        fixes.first().and_then(|&i| previews[i].change()),
-    ) {
-        (_, None) => {}
-        ([_], Some(_)) if !identified => return (Verdict::Review(Doubt::Identity), fixes),
-        ([_], Some(change)) => return (Verdict::Fix(change), fixes),
-        _ => return (Verdict::Review(Doubt::Choice), fixes),
-    }
     let sections = with(Proposal::Sections);
+    if !identified && !(fixes.is_empty() && sections.is_empty()) {
+        return (Verdict::Review(Doubt::Identity), files);
+    }
+    if fixes.len() > 1 {
+        return (Verdict::Review(Doubt::Choice), fixes);
+    }
+    if let Some(change) = fixes.first().and_then(|&i| previews[i].change()) {
+        return (Verdict::Fix(change), fixes);
+    }
     if !sections.is_empty() {
         return (Verdict::Review(Doubt::Cut), sections);
     }
@@ -76,24 +76,59 @@ pub(super) fn assign_languages(tags: &mut [Hint], previews: &[Preview], targets:
     let open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
     for (tag, file) in tags.iter_mut().zip(previews) {
         if matches!(tag, Hint::Unknown | Hint::Chinese) {
-            let script = asian_script(file);
+            let written = Script::of(file);
             *tag = open
                 .iter()
-                .find(|t| t.rank(tag).is_some() && t.asian_script() == script)
+                .find(|t| t.rank(tag).is_some() && Script::expected(**t) == written)
                 .map_or(Hint::Other, |t| Hint::Tagged(t.preferred()));
         }
     }
 }
 
-/// Chinese, Japanese and Korean text, including lines that repeat it in another language.
-fn asian_script(file: &Preview) -> bool {
-    let (mut asian, mut letters) = (0, 0);
-    for c in file.cues.iter().flat_map(|line| line.text.chars()) {
-        let wide = matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}');
-        asian += usize::from(wide);
-        letters += usize::from(c.is_alphabetic());
+/// What the characters alone say about a language.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Script {
+    Han,
+    /// Chinese with a translation on the same or the next line.
+    HanAndLatin,
+    Kana,
+    Hangul,
+    Other,
+}
+
+impl Script {
+    fn expected(target: Target) -> Self {
+        match target {
+            Target::Simplified | Target::Traditional | Target::PreferSimplified => Self::Han,
+            Target::Bilingual => Self::HanAndLatin,
+            Target::Japanese => Self::Kana,
+            Target::Korean => Self::Hangul,
+            _ => Self::Other,
+        }
     }
-    asian * 10 > letters
+
+    fn of(file: &Preview) -> Self {
+        let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
+        for c in file.cues.iter().flat_map(|line| line.text.chars()) {
+            match c {
+                '\u{3040}'..='\u{30ff}' => kana += 1,
+                '\u{3400}'..='\u{9fff}' => han += 1,
+                '\u{ac00}'..='\u{d7af}' => hangul += 1,
+                c if c.is_alphabetic() => other += 1,
+                _ => {}
+            }
+        }
+        // Names and signs in a second script are common. A tenth of the text is not.
+        let total = han + kana + hangul + other;
+        let much = |n: i32| n * 10 > total;
+        match () {
+            () if much(hangul) => Self::Hangul,
+            () if much(kana) => Self::Kana,
+            () if much(han) && other > han => Self::HanAndLatin,
+            () if much(han) => Self::Han,
+            () => Self::Other,
+        }
+    }
 }
 
 fn same_result(a: &Preview, b: &Preview) -> bool {
@@ -204,5 +239,12 @@ mod tests {
             Hint::Tagged(Target::Simplified)
         );
         assert_eq!(assigned("把门关上。", &[Target::English]), Hint::Other);
+        assert_eq!(assigned("문을 닫아.", &both), Hint::Other);
+        let bilingual = [Target::Bilingual];
+        assert_eq!(assigned("把门关上。", &bilingual), Hint::Other);
+        assert_eq!(
+            assigned("把门关上。\nClose the door.", &bilingual),
+            Hint::Tagged(Target::Bilingual)
+        );
     }
 }

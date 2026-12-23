@@ -92,14 +92,6 @@ impl Target {
         }
     }
 
-    pub(super) fn asian_script(self) -> bool {
-        use Target::*;
-        matches!(
-            self,
-            Simplified | Traditional | Bilingual | PreferSimplified | Japanese | Korean
-        )
-    }
-
     /// How closely a tag matches this request, best first. `None` rules the file out.
     pub(super) fn rank(self, hint: &Hint) -> Option<u8> {
         match hint {

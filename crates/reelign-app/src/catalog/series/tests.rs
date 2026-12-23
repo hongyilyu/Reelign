@@ -82,6 +82,8 @@ fn a_series_folder_groups_unrelated_titles_and_a_sorting_folder_does_not() {
             "Tin Harbour Trilogy/North of Nowhere (2015).mkv",
             "Spielberg Collection/Jurassic Park (1993)/Jurassic Park (1993).mkv",
             "Spielberg Collection/Jaws (1975)/Jaws (1975).mkv",
+            "Christmas Collection/White Christmas (1954).mkv",
+            "Christmas Collection/Elf (2003).mkv",
             "A-F/Heat (1995).mkv",
             "A-F/Brazil (1985).mkv",
             "2010s/Whiplash (2014).mkv",
@@ -90,6 +92,8 @@ fn a_series_folder_groups_unrelated_titles_and_a_sorting_folder_does_not() {
         [
             within("Tin Harbour", "The Salt Road"),
             within("Tin Harbour", "North of Nowhere"),
+            None,
+            None,
             None,
             None,
             None,
@@ -107,6 +111,14 @@ fn sequels_follow_the_latest_version_before_them() {
             "Dune (1984).mkv",
             "Dune (2021).mkv",
             "Dune Part Two (2024).mkv"
+        ]),
+        [None, within("Dune", "1"), within("Dune", "2")]
+    );
+    assert_eq!(
+        grouped([
+            "Dune (1984).mkv",
+            "Dune Collection/Dune (2021).mkv",
+            "Dune Collection/Dune Part Two (2024).mkv",
         ]),
         [None, within("Dune", "1"), within("Dune", "2")]
     );

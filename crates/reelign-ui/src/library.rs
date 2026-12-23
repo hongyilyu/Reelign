@@ -521,18 +521,21 @@ impl Library {
             }
             return;
         }
-        if let (Page::Overview, Some(Panel::Title(open))) = (&self.page, &self.panel) {
-            // Up and down step through the decisions, left and right through every title.
-            let next = match key {
-                "up" | "down" => self.shelf.decision_for(*open).and_then(|at| {
-                    let next = if key == "up" {
-                        at.checked_sub(1)?
-                    } else {
-                        at + 1
-                    };
-                    self.decision_panel(next)
-                }),
-                "left" | "right" => self.shelf.beside(open.0, key == "right").map(Panel::Title),
+        // Up and down step through the decisions, left and right through every title.
+        if matches!(self.page, Page::Overview) {
+            let open = match &self.panel {
+                Some(Panel::Title(subject)) => Some(*subject),
+                _ => None,
+            };
+            let next = match (key, open) {
+                ("up", Some(open)) => (self.shelf.decision_for(open))
+                    .and_then(|at| self.decision_panel(at.checked_sub(1)?)),
+                ("down", Some(open)) => {
+                    (self.shelf.decision_for(open)).and_then(|at| self.decision_panel(at + 1))
+                }
+                ("left" | "right", _) => {
+                    (self.shelf.beside(open.map(|s| s.0), key == "right")).map(Panel::Title)
+                }
                 _ => None,
             };
             if next.is_some() {
@@ -540,7 +543,7 @@ impl Library {
                 self.reveal();
                 return;
             }
-            if matches!(key, "up" | "down" | "left" | "right") {
+            if open.is_some() && matches!(key, "up" | "down") {
                 return;
             }
         }

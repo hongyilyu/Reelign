@@ -40,8 +40,8 @@ struct Film {
     year: Option<u16>,
     /// Words before a dash or colon, as in "Captain Pell - First Watch".
     head: Option<Vec<String>>,
-    /// Folder that holds this film's own folder or file, and its name.
-    shelf: Option<(PathBuf, String)>,
+    /// Library folder, and the path and name of the folder that holds this film.
+    shelf: Option<(i64, PathBuf, String)>,
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -78,6 +78,13 @@ fn numbered(words: &[String]) -> Option<(&[String], usize)> {
     let base = &rest[..rest.len() - usize::from(labeled)];
     // "Apollo 13" carries a name, not a place in a series.
     ((1..=10).contains(&number) && !base.is_empty()).then_some((base, number))
+}
+
+fn without_article(words: &[String]) -> &[String] {
+    match words {
+        [first, rest @ ..] if matches!(first.as_str(), "the" | "a" | "an") => rest,
+        _ => words,
+    }
 }
 
 /// "Tin Harbour Trilogy" holds one series whatever its films are called.
@@ -126,9 +133,10 @@ impl Film {
                 .filter(|head| title.starts_with(head) && head.len() < title.len()),
             words: title,
             year: film.year(),
-            shelf: folder
-                .file_name()
-                .map(|name| (folder.to_owned(), name.to_string_lossy().into_owned())),
+            shelf: folder.file_name().map(|name| {
+                let name = name.to_string_lossy().into_owned();
+                (edition.root_id, folder.to_owned(), name)
+            }),
         })
     }
 
@@ -181,21 +189,21 @@ pub(super) fn group(items: &mut [Item], roots: &[LibraryRoot], separate: &HashSe
 
     let mut shelves = BTreeMap::<_, Vec<usize>>::new();
     for (i, film) in films.iter().enumerate() {
-        if let Some((path, name)) = &film.shelf {
-            shelves.entry((path, name)).or_default().push(i);
+        if let Some(shelf) = &film.shelf {
+            shelves.entry(shelf).or_default().push(i);
         }
     }
-    for ((_, folder), list) in shelves {
-        let has = |name: &str| {
+    for ((_, _, folder), list) in shelves {
+        let named = |name: &str| {
             let name = words(name);
-            let films = list.iter().map(|&i| &films[i].words);
-            let found = films.filter(|title| title.windows(name.len().max(1)).any(|w| w == name));
-            found.count()
+            let titles = list.iter().map(|&i| without_article(&films[i].words));
+            let named = titles.filter(|title| title.starts_with(without_article(&name)));
+            named.count()
         };
-        // A plain folder such as "War" is a series only if every title carries its name.
+        // A plain folder such as "War" is a series only if every title starts with its name.
         let name = trilogy(folder)
-            .or_else(|| collection(folder).filter(|name| has(name) > 0))
-            .or_else(|| (has(folder) == list.len()).then_some(folder));
+            .or_else(|| collection(folder).filter(|name| named(name) > 0))
+            .or_else(|| (named(folder) == list.len()).then_some(folder));
         if let Some(name) = name {
             groups.add(name.to_owned(), Shared::Folder, &films, list);
         }
@@ -203,16 +211,16 @@ pub(super) fn group(items: &mut [Item], roots: &[LibraryRoot], separate: &HashSe
 
     for (base, mut list) in follow_ups(&films) {
         let first = list.iter().filter_map(|&i| films[i].year).min();
-        list.retain(|i| !groups.taken.contains(i));
         // A remake shares the title. The follow-ups belong to the latest version before them.
         let original = films
             .iter()
             .enumerate()
-            .filter(|(i, film)| film.words == base && !groups.taken.contains(i))
+            .filter(|(_, film)| film.words == base)
             .filter(|(_, film)| film.year.zip(first).is_none_or(|(a, b)| a <= b))
-            .max_by_key(|(_, film)| film.year);
-        let source = original.map_or_else(|| list.first().copied(), |(i, _)| Some(i));
-        list.extend(original.map(|(i, _)| i));
+            .max_by_key(|(_, film)| film.year)
+            .map(|(i, _)| i);
+        let source = original.or_else(|| list.first().copied());
+        list.extend(original);
         let Some(source) = source else { continue };
         let name = title_words(&items[films[source].item])
             .take(base.len())

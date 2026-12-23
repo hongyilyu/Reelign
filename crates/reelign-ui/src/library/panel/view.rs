@@ -7,11 +7,11 @@ use gpui::{
 };
 use reelign_app::{
     Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SaveState,
-    Shared, Target, Verdict,
+    Shared, Verdict,
 };
 
 use super::{
-    Answer, Library, Loaded, PANEL_PADDING, Panel,
+    Answer, Library, Loaded, PANEL_PADDING, Panel, Sent,
     picture::{picture, sample},
 };
 use crate::{
@@ -90,7 +90,7 @@ impl Library {
         let text = match answer {
             Answer::Saved(saved) => {
                 let copies = || {
-                    let copy = |&(id, target): &(i64, Target)| Some((id, self.copy(id, target)?));
+                    let copy = |&(id, copy): &(i64, i64)| Some((id, self.copy(id, copy)?));
                     saved.iter().filter_map(copy)
                 };
                 let mut exports = copies().filter(|(_, c)| c.state == SaveState::Exported);
@@ -241,7 +241,7 @@ impl Library {
                                 move |view, window, cx| {
                                     let series = series.name.clone();
                                     view.show(None, window, cx);
-                                    view.begin(Answer::Split(series.clone()));
+                                    view.begin(Sent::Answer(Answer::Split(series.clone())));
                                     let together = false;
                                     view.send(Command::GroupFilms { series, together }, cx);
                                 },
@@ -475,8 +475,8 @@ impl Library {
                 }));
             return row.child(open).child(leave("Leave as is"));
         }
-        // A file that came back after a scan missed it needs a new check before a save.
-        if fixes.is_empty() {
+        // Files that came back after a scan missed them need a new check before a save.
+        if fixes.len() < decision.cases.len() {
             return row.child(again()).child(leave("Leave as is"));
         }
         let shift = fixes[0].1.shift_ms;

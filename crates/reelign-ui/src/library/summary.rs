@@ -84,13 +84,15 @@ impl Library {
     }
 
     fn topic(&self, topic: Topic, decisions: &[&Decision], cx: &Context<Self>) -> Div {
-        let items: HashSet<_> = decisions
+        let mut items: Vec<_> = decisions
             .iter()
             .flat_map(|d| d.cases.iter().map(|case| case.item))
             .collect();
+        let mut seen = HashSet::new();
+        items.retain(|&item| seen.insert(item));
         let titles = items.len();
         let what = topic.headline(titles);
-        let names = self.shelf.describe(decisions.iter().copied());
+        let names = self.shelf.describe(&items);
         let current = match self.panel {
             Some(Panel::Title(subject)) => self.shelf.decision_for(subject),
             _ => None,
@@ -98,7 +100,7 @@ impl Library {
         let current = current.map(|i| &self.shelf.decisions[i]);
         let chosen = |d: &&Decision| current.is_some_and(|current| std::ptr::eq(*d, current));
         let open = self.open == Some(topic) || decisions.iter().any(chosen);
-        let action = self.topic_action(topic, titles, cx);
+        let action = self.topic_action(topic, titles, decisions, cx);
         line()
             .child(
                 div()
@@ -138,7 +140,13 @@ impl Library {
             })
     }
 
-    fn topic_action(&self, topic: Topic, titles: usize, cx: &Context<Self>) -> Stateful<Div> {
+    fn topic_action(
+        &self,
+        topic: Topic,
+        titles: usize,
+        decisions: &[&Decision],
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let all = titles > 1;
         let label = match topic {
             Topic::Unconfirmed | Topic::Look => "Look",
@@ -152,29 +160,32 @@ impl Library {
             .mr(px(-12.))
             .text_color(rgb(INK))
             .font_weight(FontWeight::SEMIBOLD);
-        let of = move |view: &Self| -> Vec<usize> {
-            let decisions = view.shelf.decisions.iter().enumerate();
-            decisions
-                .filter(|(_, d)| Topic::of(d.cases[0].problem) == topic)
-                .map(|(i, _)| i)
-                .collect()
-        };
+        let cases = decisions.iter().flat_map(|d| d.cases.iter().copied());
         match topic {
             Topic::Unconfirmed | Topic::Look => {
+                let first = self.shelf.subject(decisions[0].cases[0]);
                 button
                     .cursor_pointer()
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        if let Some(&first) = of(view).first() {
-                            view.show_decision(first, window, cx);
-                        }
+                        view.show(Some(Panel::Title(first)), window, cx);
                     }))
             }
             Topic::Shift | Topic::Speed | Topic::Copy => {
-                self.folder_action(button, cx, move |view, _, cx| view.save(&of(view), cx))
+                let fixes: Vec<_> = cases
+                    .filter_map(|case| {
+                        Some((self.shelf.edition(case).id, self.shelf.fix(case, None, 0)?))
+                    })
+                    .collect();
+                self.folder_action(button, cx, move |view, _, cx| {
+                    view.publish(fixes.clone(), cx)
+                })
             }
-            Topic::Missing | Topic::Blocked => self.action(button, cx, move |view, _, cx| {
-                view.check_again(&of(view), cx)
-            }),
+            Topic::Missing | Topic::Blocked => {
+                let editions: Vec<_> = cases.map(|case| self.shelf.edition(case).id).collect();
+                self.action(button, cx, move |view, _, cx| {
+                    view.recheck(editions.clone(), cx)
+                })
+            }
         }
     }
 
