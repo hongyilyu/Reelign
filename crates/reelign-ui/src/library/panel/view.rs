@@ -131,9 +131,7 @@ impl Library {
                     )
                 })
                 .child(
-                    self.folder_action(link("undo", "Undo"), cx, |view, window, cx| {
-                        view.take_back(window, cx)
-                    }),
+                    self.folder_action(link("undo", "Undo"), cx, |view, _, cx| view.take_back(cx)),
                 ),
         )
     }
@@ -310,7 +308,11 @@ impl Library {
             .child(self.buttons(decision, case, fixes, cx))
             .children(destination.map(|text| soft(text).mt_3().text_sm()))
             .when(!adjusting, |el| {
-                el.child(self.links(item, edition, asks, cx))
+                let mut items: Vec<_> = decision.cases.iter().map(|case| case.item).collect();
+                items.dedup();
+                let items = items.iter().map(|&i| &self.shelf.catalog.items[i]);
+                let editions: Vec<_> = items.flat_map(|item| &item.editions).collect();
+                el.child(self.links(edition, &editions, asks, cx))
             });
         (content, controls)
     }
@@ -605,11 +607,16 @@ impl Library {
                     move |view, _, cx| view.recheck(editions.clone(), cx),
                 )))
             })
-            .child(self.links(item, edition, false, cx));
+            .child(self.links(
+                edition,
+                &item.editions.iter().collect::<Vec<_>>(),
+                false,
+                cx,
+            ));
         (content, controls)
     }
 
-    fn links(&self, item: &Item, edition: &Edition, asks: bool, cx: &Context<Self>) -> Div {
+    fn links(&self, edition: &Edition, all: &[&Edition], asks: bool, cx: &Context<Self>) -> Div {
         let id = edition.id;
         let details = link("details", "Files and details")
             .cursor_pointer()
@@ -622,7 +629,7 @@ impl Library {
             .flex_wrap()
             .gap_x_4()
             .child(details)
-            .children(self.change_need(item, asks, cx))
+            .children(self.change_need(all, asks, cx))
     }
 }
 

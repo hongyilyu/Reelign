@@ -779,6 +779,12 @@ async fn a_saved_copy_the_user_edited_can_be_left_as_it_is() -> Result<(), Error
         let left = execute(Command::Leave(vec![edition.question(None)])).await?;
         assert_eq!(left.items[0].editions[0].problems().count(), 0);
         assert_eq!(fs::read_to_string(&f.output)?, "my own words");
+        // An interrupted save still needs a look.
+        db::query!("UPDATE publications SET state = 'writing' WHERE id = {id}")
+            .update()
+            .await?;
+        let edition = execute(Command::List).await?.items[0].editions[0].clone();
+        assert_eq!(edition.problems().count(), 1);
         Ok(())
     })
     .await

@@ -211,6 +211,15 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                 db::query!(tx, "UPDATE editions SET needs = {needs} WHERE id = {id}")
                     .update()
                     .await?;
+                // The worker drops a claim of an older generation.
+                db::query!(
+                    tx,
+                    "UPDATE editions SET state = 'queued', generation = generation + 1
+                    WHERE id = {id} AND state = 'checking'
+                    AND id IN (SELECT id FROM skipped_editions)"
+                )
+                .update()
+                .await?;
             }
             tx.commit().await?;
         }

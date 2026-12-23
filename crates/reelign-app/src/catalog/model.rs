@@ -253,15 +253,19 @@ impl Edition {
     /// Problems in the order they should be handled, excluding settled ones.
     pub fn problems(&self) -> impl Iterator<Item = Problem> {
         let checked = self.wanted() && self.state == EditionState::Checked;
-        let blocked = self.wanted() && self.state == EditionState::Blocked;
+        let left = self.left.contains(&None);
+        let blocked = !left && self.wanted() && self.state == EditionState::Blocked;
         // One question about the whole file at a time.
         let whole = self
             .publications
             .iter()
-            .find(|p| matches!(p.state, SaveState::Interrupted | SaveState::Unverified))
+            .find(|p| match p.state {
+                SaveState::Interrupted => true,
+                SaveState::Unverified => !left,
+                _ => false,
+            })
             .map(|p| Problem::Unconfirmed(p.id))
-            .or(blocked.then_some(Problem::Blocked))
-            .filter(|_| !self.left.contains(&None));
+            .or(blocked.then_some(Problem::Blocked));
         let results = self
             .results
             .iter()

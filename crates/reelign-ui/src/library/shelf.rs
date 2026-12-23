@@ -328,10 +328,10 @@ impl Shelf {
         answers.into_iter().collect()
     }
 
-    /// Changed answers once exactly these files are ticked as needing no subtitles.
-    pub fn ticked(&self, files: &HashSet<i64>) -> Vec<(i64, Needs)> {
+    /// The opposite answers for these files: no subtitles at all, or all of them.
+    pub fn reversed(&self, files: &HashSet<i64>) -> Vec<(i64, Needs)> {
         self.editions()
-            .filter(|e| files.contains(&e.id) != e.skipped)
+            .filter(|e| files.contains(&e.id))
             .map(|e| match e.skipped {
                 true => (e.id, e.needs.with(&self.catalog.targets)),
                 false => (e.id, e.needs.without_any()),

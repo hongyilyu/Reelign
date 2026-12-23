@@ -22,19 +22,20 @@ impl Library {
             .cursor_pointer()
             .on_click(cx.listener(|view, _, window, cx| {
                 view.show(None, window, cx);
-                let editions = view.shelf.editions();
-                let ticked = editions.filter(|e| e.skipped).map(|e| e.id);
-                view.ticked = Some(ticked.collect());
+                view.ticking = Some(HashSet::new());
                 view.rows.scroll_to(gpui::ListOffset::default());
             }))
     }
 
     /// Takes the place of the headline while the map is a list to tick.
-    pub(super) fn tick_head(&self, ticked: &HashSet<i64>, narrow: bool, cx: &Context<Self>) -> Div {
-        let items = self.shelf.catalog.items.iter();
-        let count = items
-            .filter(|item| item.editions.iter().all(|e| ticked.contains(&e.id)))
-            .count();
+    pub(super) fn tick_head(
+        &self,
+        changed: &HashSet<i64>,
+        narrow: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let ticked = |item: &&Item| item.editions.iter().all(|e| ticked(e, changed));
+        let count = self.shelf.catalog.items.iter().filter(ticked).count();
         let text = if count == 0 {
             "Tick films, shows or single episodes. ".into()
         } else {
@@ -63,7 +64,7 @@ impl Library {
                         quiet("cancel-ticks", "Cancel")
                             .cursor_pointer()
                             .on_click(cx.listener(|view, _, _, cx| {
-                                view.ticked = None;
+                                view.ticking = None;
                                 cx.notify();
                             })),
                     ),
@@ -73,32 +74,36 @@ impl Library {
 
     /// Tick all of these files, or clear them if all of them were ticked.
     pub(super) fn tick(&mut self, files: &[i64], cx: &mut Context<Self>) {
-        let Some(ticked) = &mut self.ticked else {
+        let Some(changed) = &mut self.ticking else {
             return;
         };
-        if files.iter().all(|id| ticked.contains(id)) {
-            ticked.retain(|id| !files.contains(id));
-        } else {
-            ticked.extend(files);
+        let editions = self.shelf.editions().filter(|e| files.contains(&e.id));
+        let editions: Vec<_> = editions.collect();
+        let clear = editions.iter().all(|e| ticked(e, changed));
+        for edition in editions {
+            if edition.skipped == clear {
+                changed.insert(edition.id);
+            } else {
+                changed.remove(&edition.id);
+            }
         }
         cx.notify();
     }
 
     /// `None` when the map is not a list to tick.
-    pub(super) fn ticks(&self, files: &[i64]) -> Option<Toggled> {
-        let ticked = self.ticked.as_ref()?;
-        Some(
-            match files.iter().filter(|id| ticked.contains(id)).count() {
-                0 => Toggled::False,
-                n if n == files.len() => Toggled::True,
-                _ => Toggled::Mixed,
-            },
-        )
+    pub(super) fn ticks<'a>(&self, files: impl Iterator<Item = &'a Edition>) -> Option<Toggled> {
+        let changed = self.ticking.as_ref()?;
+        let (on, off): (Vec<_>, Vec<_>) = files.partition(|e| ticked(e, changed));
+        Some(match (on.is_empty(), off.is_empty()) {
+            (true, _) => Toggled::False,
+            (_, true) => Toggled::True,
+            _ => Toggled::Mixed,
+        })
     }
 
     fn store_ticks(&mut self, cx: &mut Context<Self>) {
-        let ticked = self.ticked.take().unwrap_or_default();
-        let answers = self.shelf.ticked(&ticked);
+        let changed = self.ticking.take().unwrap_or_default();
+        let answers = self.shelf.reversed(&changed);
         let what = match answers.iter().filter(|(_, needs)| needs.nothing).count() {
             0 => "Subtitles needed for",
             n if n == answers.len() => "No subtitles needed for",
@@ -130,19 +135,19 @@ impl Library {
         })
     }
 
-    /// Changes the answer for a whole title. `None` while the panel asks about it anyway.
+    /// Changes the answer for everything the panel is about. `None` while it asks anyway.
     pub(super) fn change_need(
         &self,
-        item: &Item,
+        editions: &[&Edition],
         asks: bool,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let targets = &self.shelf.catalog.targets;
         let refused = |e: &Edition, target: &Target| e.needs.languages.get(target) == Some(&false);
-        let skipped = item.editions.iter().any(|e| e.skipped);
+        let skipped = editions.iter().any(|e| e.skipped);
         let mut languages = targets.clone();
         if !skipped {
-            languages.retain(|target| item.editions.iter().any(|e| refused(e, target)));
+            languages.retain(|target| editions.iter().any(|e| refused(e, target)));
         }
         let needed = !languages.is_empty();
         if asks && !needed {
@@ -159,9 +164,9 @@ impl Library {
             ),
         };
         let what = what.to_owned();
-        let files = item.editions.iter();
+        let files = editions.iter();
         let answers: Vec<_> = if needed {
-            let changes = |e: &&Edition| e.skipped || languages.iter().any(|t| refused(e, t));
+            let changes = |e: &&&Edition| e.skipped || languages.iter().any(|t| refused(e, t));
             let files = files.filter(changes);
             files.map(|e| (e.id, e.needs.with(&languages))).collect()
         } else {
@@ -184,6 +189,11 @@ impl Library {
         }));
         self.send(Command::Need(answers), cx);
     }
+}
+
+/// A changed file has the opposite of its stored answer.
+fn ticked(edition: &Edition, changed: &HashSet<i64>) -> bool {
+    edition.skipped != changed.contains(&edition.id)
 }
 
 pub(super) fn tick_box(state: Toggled) -> Div {

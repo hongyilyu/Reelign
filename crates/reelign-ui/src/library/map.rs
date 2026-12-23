@@ -65,7 +65,7 @@ impl Library {
     /// Rows that need the user always show. The rest folds once there are many.
     fn section(&self, kind: Kind, rows: &[&Row], entries: &mut Vec<Entry>) {
         // Every title needs its name while they are being ticked.
-        if self.ticked.is_some() {
+        if self.ticking.is_some() {
             entries.extend(rows.iter().map(|row| Entry::Row(row.key.clone())));
             return;
         }
@@ -264,7 +264,7 @@ impl Library {
 
     fn columns(&self, stacked: bool, name: impl IntoElement, marks: Div) -> Div {
         // Names matter most while they are being ticked.
-        let width = if self.ticked.is_some() { 280. } else { 176. };
+        let width = if self.ticking.is_some() { 280. } else { 176. };
         div()
             .flex()
             .when(stacked, |el| el.flex_col().gap(px(3.)))
@@ -305,9 +305,9 @@ impl Library {
             Key::Film(_) => Panel::Title(subject(&items[row.groups[0].1[0]])),
             key => Panel::Row(key.clone()),
         };
-        let editions = row.items().flat_map(|i| &items[i].editions);
-        let files: Vec<_> = editions.map(|e| e.id).collect();
-        let tick = self.ticks(&files);
+        let editions = || row.items().flat_map(|i| &items[i].editions);
+        let files: Vec<_> = editions().map(|e| e.id).collect();
+        let tick = self.ticks(editions());
         let mut name = div()
             .id(("row", index))
             .role(Role::Button)
@@ -347,7 +347,7 @@ impl Library {
                 view.focus_entry(index, false, window, cx);
             }))
             .on_click(cx.listener(move |view, _, window, cx| {
-                if view.ticked.is_some() {
+                if view.ticking.is_some() {
                     return view.tick(&files, cx);
                 }
                 let panel = (view.panel.as_ref() != Some(&opens)).then(|| opens.clone());
@@ -406,7 +406,7 @@ impl Library {
             .flex_shrink_0()
             .rounded(px(3.));
         let files: Vec<_> = item.editions.iter().map(|e| e.id).collect();
-        let tick = self.ticks(&files);
+        let tick = self.ticks(item.editions.iter());
         let square = match kind {
             _ if tick == Some(Toggled::True) => square.bg(rgb(INK)),
             Mark::Fine | Mark::Skipped => square.bg(rgb(LINE)),
@@ -464,7 +464,7 @@ impl Library {
             })
             .tooltip_show_delay(std::time::Duration::from_millis(80))
             .on_click(cx.listener(move |view, _, window, cx| {
-                if view.ticked.is_some() {
+                if view.ticking.is_some() {
                     return view.tick(&files, cx);
                 }
                 view.show(Some(Panel::Title(opens)), window, cx);

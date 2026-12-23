@@ -58,6 +58,7 @@ pub(super) enum Sent {
     /// Files and languages. The snapshot tells which copies came out of it.
     Saves(Vec<(i64, Target)>),
     Answer(Answer),
+    Undo,
 }
 
 /// The last answer, while it can be taken back in one click.
@@ -273,15 +274,29 @@ impl Library {
                     .collect(),
             ),
             Sent::Answer(answer) => answer,
+            Sent::Undo => {
+                // Back to where the answer was given, unless it is open already.
+                let open = open.map(Panel::Title);
+                if self.panel.is_some() && open.is_some() && self.panel != open {
+                    self.panel = open;
+                    self.evidence = None;
+                    self.settle_panel(cx);
+                    self.reveal();
+                }
+                return;
+            }
         };
         // After a failure the previous answer can still be taken back.
         if !self.stands(&answer) {
             return;
         }
         self.last = Some((answer, open));
-        // An answer about other titles leaves the open one where it is.
+        // Only the title that was answered moves on, and only once nothing is left to ask about it.
         let settled = |panel: &Panel| match panel {
-            Panel::Title(open) => self.shelf.position(|subject| subject == *open).is_none(),
+            Panel::Title(now) => {
+                open.is_some_and(|open| open.0 == now.0)
+                    && self.shelf.position(|subject| subject == *now).is_none()
+            }
             Panel::Row(_) => false,
         };
         if let Some(position) = position
@@ -330,7 +345,7 @@ impl Library {
             .find(|p| p.id == copy && in_place(p))
     }
 
-    fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn take_back(&mut self, cx: &mut Context<Self>) {
         let Some((answer, open)) = &self.last else {
             return;
         };
@@ -346,11 +361,11 @@ impl Library {
                 together: true,
             },
         };
-        // Go back to where the answer was given.
-        let open = open.map(Panel::Title);
-        if self.panel.is_some() && open.is_some() && self.panel != open {
-            self.show(open, window, cx);
-        }
+        self.step = Some(Step {
+            sent: Sent::Undo,
+            open: *open,
+            position: None,
+        });
         self.send(command, cx);
     }
 

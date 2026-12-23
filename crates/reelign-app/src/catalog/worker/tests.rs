@@ -238,7 +238,14 @@ async fn a_video_that_needs_no_subtitles_keeps_its_request_without_being_checked
             ))
         };
         assert_eq!(jobs().await?, (Some(2), 2));
-        execute(need(true)).await?;
+        db::query!("UPDATE editions SET state = 'checking' WHERE id = {first}")
+            .update()
+            .await?;
+        let claimed = pending_requests().await?[0].generation;
+        let skipped = execute(need(true)).await?.items[0].editions[0].clone();
+        // A running check stops, since its claim is out of date.
+        assert_eq!(skipped.state, EditionState::Queued);
+        assert!(skipped.generation > claimed);
         assert_eq!(jobs().await?, (Some(1), 1));
         // Taking the answer back also brings back the check asked for before it.
         assert!(execute(need(false)).await?.active);

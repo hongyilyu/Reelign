@@ -74,8 +74,8 @@ pub struct Library {
     evidence: Option<Evidence>,
     /// Files the panel is about.
     chosen: Vec<i64>,
-    /// Files ticked as needing no subtitles, while the map is a list to tick.
-    ticked: Option<HashSet<i64>>,
+    /// Files whose tick for "needs no subtitles" was changed, while the map is a list to tick.
+    ticking: Option<HashSet<i64>>,
     /// Problem listed in full in the summary.
     open: Option<Topic>,
     unfolded: HashSet<Kind>,
@@ -121,7 +121,7 @@ impl Library {
             panel: None,
             evidence: None,
             chosen: vec![],
-            ticked: None,
+            ticking: None,
             open: None,
             unfolded: HashSet::new(),
             entries: vec![],
@@ -486,13 +486,13 @@ impl Library {
                     .mx_auto()
                     .flex()
                     .flex_col()
-                    .child(match &self.ticked {
-                        Some(ticked) => self.tick_head(ticked, narrow, cx),
+                    .child(match &self.ticking {
+                        Some(changed) => self.tick_head(changed, narrow, cx),
                         None => self.head(narrow, side.is_some(), cx),
                     })
                     .child(
                         if self.view == View::Map
-                            || self.ticked.is_some()
+                            || self.ticking.is_some()
                             || !self.find.query().is_empty()
                         {
                             self.map(narrow, narrow || (side.is_some() && width < px(1100.)), cx)
@@ -548,7 +548,7 @@ impl Library {
             return;
         }
         // Left and right reach the single marks of a row while they are being ticked.
-        if self.ticked.is_some() && matches!(key, "left" | "right") {
+        if self.ticking.is_some() && matches!(key, "left" | "right") {
             match key {
                 "right" => window.focus_next(cx),
                 _ => window.focus_prev(cx),
@@ -556,7 +556,7 @@ impl Library {
             return;
         }
         // Up and down step through the decisions, left and right through every title.
-        if matches!(self.page, Page::Overview) && self.ticked.is_none() {
+        if matches!(self.page, Page::Overview) && self.ticking.is_none() {
             let open = match &self.panel {
                 Some(Panel::Title(subject)) => Some(*subject),
                 _ => None,
