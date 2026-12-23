@@ -131,7 +131,15 @@ struct Disposition {
 impl Backend {
     /// Read container metadata without decoding the movie.
     pub fn open_video(&self, path: PathBuf) -> impl Future<Output = Result<Video, String>> + use<> {
-        self.background(probe(path))
+        self.background(async move {
+            // Keep the selected name and directory for symlinks and relative arguments.
+            let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+            let lookup = path.clone();
+            let candidates = spawn_blocking(move || discovery::nearby(&lookup))
+                .await
+                .map_err(|e| e.to_string())?;
+            probe(path, candidates).await
+        })
     }
 
     /// Detect speech once on the chosen stream and compare all selected SRTs to it.
@@ -141,23 +149,7 @@ impl Backend {
         video: Video,
         paths: Vec<PathBuf>,
     ) -> impl Future<Output = Result<Comparison, String>> + use<> {
-        self.background(async move {
-            let metadata = tokio::fs::metadata(&video.path)
-                .await
-                .map_err(|err| err.to_string())?;
-            if !metadata.is_file() {
-                return Err("Choose a local video file.".into());
-            }
-            let id = (metadata.dev(), metadata.ino());
-            let track = decode(&video).await?;
-            let extra = subtitles::read(&video).await;
-            // Blocking tasks cannot be aborted once started. Stop between files.
-            let stop = CancellationToken::new();
-            let _guard = stop.clone().drop_guard();
-            spawn_blocking(move || comparison::from_speech(video, id, paths, track, extra, stop))
-                .await
-                .map_err(|e| format!("Comparison stopped ({e})"))
-        })
+        self.background(analyze(video, paths))
     }
 
     fn background<T: Send + 'static, F: Future<Output = Result<T, String>> + Send + 'static>(
@@ -171,6 +163,24 @@ impl Backend {
                 .map_err(|e| format!("Media analysis stopped ({e})"))?
         }
     }
+}
+
+pub(crate) async fn analyze(video: Video, paths: Vec<PathBuf>) -> Result<Comparison, String> {
+    let metadata = tokio::fs::metadata(&video.path)
+        .await
+        .map_err(|err| err.to_string())?;
+    if !metadata.is_file() {
+        return Err("Choose a local video file.".into());
+    }
+    let id = (metadata.dev(), metadata.ino());
+    let track = decode(&video).await?;
+    let extra = subtitles::read(&video).await;
+    // Blocking tasks cannot be aborted once started. Stop between files.
+    let stop = CancellationToken::new();
+    let _guard = stop.clone().drop_guard();
+    spawn_blocking(move || comparison::from_speech(video, id, paths, track, extra, stop))
+        .await
+        .map_err(|e| format!("Comparison stopped ({e})"))
 }
 
 // Only allow local media containers, never playlists or network protocols.
@@ -190,9 +200,7 @@ fn media_command(tool: &str) -> Command {
     cmd
 }
 
-async fn probe(path: PathBuf) -> Result<Video, String> {
-    // Keep the selected name and directory for symlinks and relative arguments.
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+pub(crate) async fn probe(path: PathBuf, nearby: Vec<PathBuf>) -> Result<Video, String> {
     if !tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file()) {
         return Err("Choose a readable local video file.".into());
     }
@@ -238,10 +246,6 @@ async fn probe(path: PathBuf) -> Result<Video, String> {
         .iter()
         .position(|s| s.disposition.default != 0)
         .unwrap_or(0);
-    let lookup = path.clone();
-    let nearby = spawn_blocking(move || discovery::nearby(&lookup))
-        .await
-        .map_err(|e| e.to_string())?;
     let start_ms = format
         .start_time
         .and_then(|s| subtitles::milliseconds(&s))

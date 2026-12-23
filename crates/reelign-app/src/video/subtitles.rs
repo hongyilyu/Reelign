@@ -35,9 +35,7 @@ pub(super) async fn read(video: &Video) -> Embedded {
     if video.subtitles.is_empty() {
         return extra;
     }
-    let Ok(path) = tokio::fs::canonicalize(&video.path).await else {
-        return extra;
-    };
+    let path = tokio::fs::canonicalize(&video.path).await;
     let mut budget = COMPARISON_LIMIT;
     for stream in video.subtitles.iter().filter(|s| s.text_track()) {
         let lang = stream.tags.language().unwrap_or("und");
@@ -50,9 +48,16 @@ pub(super) async fn read(video: &Video) -> Embedded {
         let name = video
             .path
             .with_extension(format!("{lang}.track-{}.srt", stream.index));
+        let path = match &path {
+            Ok(path) => path,
+            Err(err) => {
+                extra.files.push((name, Err(err.to_string())));
+                continue;
+            }
+        };
         let mut cmd = media_command("ffmpeg");
         cmd.args(["-nostdin", "-xerror", "-i"])
-            .arg(&path)
+            .arg(path)
             .arg("-map")
             .arg(format!("0:{}", stream.index))
             .args(["-c:s", codec, "-f", "srt", "pipe:1"]);
@@ -64,10 +69,11 @@ pub(super) async fn read(video: &Video) -> Embedded {
     }
     // PGS stores pictures, but their presentation timestamps can provide a
     // second timing signal. Never extract images or claim they contain text.
-    if video
-        .subtitles
-        .iter()
-        .any(|s| s.codec_name.as_deref() == Some("hdmv_pgs_subtitle"))
+    if let Ok(path) = path
+        && video
+            .subtitles
+            .iter()
+            .any(|s| s.codec_name.as_deref() == Some("hdmv_pgs_subtitle"))
     {
         let mut cmd = media_command("ffprobe");
         cmd.arg("-select_streams")

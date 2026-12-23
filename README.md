@@ -16,7 +16,7 @@ cargo run --locked -p reelign-ui
 
 ### Sync subtitles to a video
 
-1. Select **Choose video** or pass a local movie or episode path to the executable. Reelign looks beside it and in nearby `Subs` and `Subtitles` folders for matching SRTs. It also checks embedded SubRip, MOV text and WebVTT tracks. It needs no library setup or synchronized SRT.
+1. Select **Choose video** or pass a local movie or episode path to the executable. Reelign looks beside it and in nearby `Subs` and `Subtitles` folders for matching SRTs. Both discovery modes skip hidden sidecars, including metadata files created by macOS. It also checks embedded SubRip, MOV text and WebVTT tracks. It needs no library setup or synchronized SRT.
 2. If there is one audio track and subtitles were found, analysis starts immediately. For multiple tracks, use **Next track** to select the dialogue, then **Check subtitles**. Use **Choose SRTs** when nothing matched, or **Add SRTs** to compare other releases with the same video.
 3. Select **Inspect** for a reliable match, **Review timing** for estimated section shifts or **Adjust timing** to set a delay yourself. A positive shift displays lines later. A negative shift displays them earlier.
 4. Check the proposed times and select **Save synced copy** or **Save reviewed copy**. Choose a new filename. Reelign preserves SRT text and line breaks and refuses to overwrite files. Nothing is saved automatically.
@@ -33,9 +33,23 @@ The automatic speech comparison covers shifts up to two minutes in either direct
 
 Use Tab and Shift+Tab to move between files, Enter to inspect, arrow or page keys to scroll and Escape to return or cancel analysis.
 
-### Remember folders
+### Browse a library
 
-Select **Library** to add a local folder or mounted share. Library-wide scans, online subtitle search, automatic saving and Plex integration are planned. Forgetting a folder removes only its catalog entry. The app stores these entries in SQLite at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS.
+1. Select **Library**, then **Add folders**. Select one or more local folders or mounted shares together. You can add more later in **Folders**. You can also pass a directory to the executable. Reelign scans subfolders and skips symlinks, hidden entries, common system and disc-layout folders, and videos named `sample`. Open **Folders** to rescan after adding or changing files.
+2. Open **Movies** to see each movie and its editions. Open **TV shows** to browse a series by season and episode. Filenames such as `Film (2025) Extended.mp4` and `Harbor.S02E03.1080p.mkv` give Reelign grouping hints. Seasons can span folders. Movies without a year group as editions only within one folder, since names such as `trailer` often repeat. A tag like `S2025E03` names a year-numbered season. An episode marked `E03` without a season hint appears under **No season number**, separate from specials and season one. A bare leading number counts as an episode only directly inside a season folder. Unnumbered files and numbered extras in its subfolders appear separately under **TV shows** → **No episode number**. The same episode in two folders counts once and lists both files as editions. If a folder and a filename disagree about the show, check the paths marked **Verify identity**. Two shows with identical names and no year or other distinguishing information can still be grouped together.
+3. Open **Targets** to select one or more tracks, then **Apply targets**. English is the default. **Chinese + English** requests one bilingual file. **Simplified or bilingual** prefers a Simplified Chinese tag with a bilingual fallback. Changing the selection resets library checks and keeps previously inspected cue data available.
+4. Select **Check remaining** at the library, series, season, movie or episode level. Select **Review**, **Missing** or **Blocked** to list affected titles. Select the filter again to clear it. **Retry blocked** retries failed reads. **Recheck** includes completed editions in the current selection and picks up new sidecars. Rescan after replacing a video or reconnecting a changed mount. Previous evidence stays available during retries. Only completed items count toward the **Review** and **Missing** filters.
+5. Open an edition and select **Inspect** to see the stored subtitle text and original and proposed times. **Next candidate** cycles through files and streams. **Open video** opens the single-video workflow for adjustments and explicit export. Timing estimates based on section shifts still need human review.
+
+**Cancel all** stops unfinished checks until you choose **Resume** or check those items again. Quitting without canceling lets the app resume automatically on the next launch. An interrupted edition starts again. Completed editions remain available offline.
+
+A failed scan leaves the previous catalog intact. If a successful rescan cannot find a file, its entry becomes **Unavailable**. This also applies if a previously detected subtitle disappears, even before the first check. If a video changes size or modification time, Reelign protects any saved check by marking the edition unavailable. With no saved results, audio information or cues, a rescan picks up the change automatically. This covers a copy that finishes after the first scan. Stored cues remain inspectable and unavailable editions stay out of progress and new checks. Restore the original files and rescan to reconnect. After intentionally deleting or replacing files, reconnect any other offline shares in the folder and rescan first. Then open **Folders** and confirm **Remove unavailable** for that folder. This discards those catalog entries and their checks. Rescan to import replacements.
+
+When selecting nested folders together, the parent covers its subfolders. Reelign rejects a new folder that overlaps a saved one. A stalled mount can delay folder changes. You can still cancel checks during a scan.
+
+Library checks use the default audio stream and the local sources supported by single-video comparison. Filename and stream tags are language hints. Every candidate match requires review. A missing result means no matching local candidate was found. The library never saves subtitles.
+
+Reelign stores folder paths, check requests, results and preview text in SQLite at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS. **Forget** removes that folder's catalog records and leaves its files in place.
 
 ### Development checks
 
@@ -60,7 +74,14 @@ To compare the five synthetic subtitle-only tracks with [FFsubsync](https://gith
 cargo test --locked -p reelign-app --test baselines -- --ignored --nocapture
 ```
 
-Run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` to check the SQLite queue without opening a window. The queue has no media jobs yet.
+The [Linux library test](crates/reelign-app/src/tests/library.rs) creates temporary media and an isolated catalog. It checks 30 episodes, three duplicate editions, two targets, cancellation, a killed worker, offline cue inspection and invalidation after a subtitle changes. It needs FFmpeg and the desktop executable.
+
+```sh
+cargo build --locked -p reelign-ui
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib interrupted_worker -- --ignored
+```
+
+The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed.
 
 ## What Reelign will do
 

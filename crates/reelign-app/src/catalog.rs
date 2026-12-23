@@ -1,53 +1,419 @@
+mod inputs;
+mod model;
+mod scan;
+mod targets;
+mod worker;
+
 use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
 };
 
 use laravel::db;
+use reelign_core::{EditionState, LibraryRoot};
 
-use super::{LibraryRoot, Snapshot};
+use super::{Error, Snapshot};
+pub use model::{Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Verdict};
+pub use targets::Target;
+pub(crate) use worker::{prepare_worker, supervise};
 
-/// Changes apply to the local catalog only, never to the media directory.
-#[derive(Debug)]
-pub enum Command {
-    /// Read saved paths even when their mounts are offline.
-    List,
-    /// Remember a readable directory once.
-    Add(PathBuf),
-    /// Forget a record by ID, leaving all files in place.
-    Forget(i64),
+// Increment when the interpretation of stored results or cue timing changes.
+const CHECK_VERSION: i64 = 2;
+
+pub(super) async fn refresh_version() -> laravel::Result<()> {
+    let mut tx = db::begin().await?;
+    if db::query!(
+        tx,
+        "UPDATE preferences SET check_version = {CHECK_VERSION}
+        WHERE check_version != {CHECK_VERSION}"
+    )
+    .update()
+    .await?
+        > 0
+    {
+        tx.query(
+            "UPDATE editions SET generation = generation + 1, error = NULL,
+            audio = NULL, results = NULL, previews = NULL,
+            state = CASE WHEN state IN ('queued','checking') THEN 'queued'
+                WHEN state = 'paused' THEN 'paused' ELSE 'idle' END",
+        )
+        .update()
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 pub(super) async fn execute(command: Command) -> Snapshot {
     match command {
         Command::List => {}
-        Command::Add(path) => {
-            let path = tokio::fs::canonicalize(path).await?;
-            let _ = tokio::fs::read_dir(&path).await?;
-            let bytes = path.as_os_str().as_bytes();
-            db::query!(
-                "INSERT INTO library_roots (path) VALUES ({bytes}) ON CONFLICT(path) DO NOTHING"
-            )
-            .insert()
-            .await?;
+        Command::Add(paths) => add_folders(paths).await?,
+        Command::Rescan(id) => {
+            let root = roots()
+                .await?
+                .into_iter()
+                .find(|root| root.id == id)
+                .ok_or(Error::Invalid("This folder is no longer in the library."))?;
+            reconcile(root.path).await?;
         }
         Command::Forget(id) => {
             db::query!("DELETE FROM library_roots WHERE id = {id}")
                 .delete()
                 .await?;
         }
+        Command::RemoveUnavailable(ids) => {
+            let mut tx = db::begin().await?;
+            for id in ids {
+                db::query!(
+                    tx,
+                    "DELETE FROM editions WHERE id = {id} AND unavailable = 1"
+                )
+                .delete()
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        Command::Targets(mut targets) => {
+            if targets.is_empty() {
+                return Err(Error::Invalid("Choose at least one target."));
+            }
+            targets.sort();
+            targets.dedup();
+            let json = serde_json::to_string(&targets)?;
+            let mut tx = db::begin().await?;
+            if db::query!(
+                tx,
+                "UPDATE preferences SET targets = {json}
+                WHERE targets != {json}"
+            )
+            .update()
+            .await?
+                > 0
+            {
+                tx.query(
+                    "UPDATE editions SET generation = generation + 1, state = 'idle',
+                    error = NULL, results = NULL",
+                )
+                .update()
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        Command::Check { editions, recheck } => {
+            let mut tx = db::begin().await?;
+            for id in editions {
+                db::query!(
+                    tx,
+                    "UPDATE editions SET state = 'queued', generation = generation + 1, error = NULL
+                    WHERE id = {id} AND unavailable = 0 AND state NOT IN ('queued', 'checking')
+                    AND (state != 'done' OR {recheck})"
+                )
+                .update()
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        Command::Cancel => {
+            db::query!(
+                "UPDATE editions SET state = 'paused', generation = generation + 1
+                WHERE state IN ('queued', 'checking')"
+            )
+            .update()
+            .await?;
+        }
+        Command::Resume => {
+            db::query!("UPDATE editions SET state = 'queued' WHERE state = 'paused'")
+                .update()
+                .await?;
+        }
     }
+    snapshot().await
+}
 
-    let rows = db::query!("SELECT id, path FROM library_roots ORDER BY id")
-        .select()
-        .await?;
-    rows.iter()
+fn path(bytes: Vec<u8>) -> PathBuf {
+    OsString::from_vec(bytes).into()
+}
+
+const ROOTS: &str = "SELECT id, path FROM library_roots ORDER BY id";
+
+async fn roots() -> Result<Vec<LibraryRoot>, Error> {
+    decode_roots(db::connection("sqlite")?.query(ROOTS).select().await?)
+}
+
+fn decode_roots(rows: Vec<db::Row>) -> Result<Vec<LibraryRoot>, Error> {
+    rows.into_iter()
         .map(|row| {
             Ok(LibraryRoot {
                 id: row.try_get("id")?,
-                path: OsString::from_vec(row.try_get("path")?).into(),
+                path: path(row.try_get("path")?),
             })
         })
         .collect()
+}
+
+async fn add_folders(paths: Vec<PathBuf>) -> Result<(), Error> {
+    let saved = roots().await?;
+    let mut failures = vec![];
+    let mut selected = BTreeSet::new();
+    for path in paths {
+        match tokio::fs::canonicalize(&path).await {
+            Ok(root) => {
+                selected.insert(root);
+            }
+            Err(err) => failures.push(format!("{} ({err})", path.display())),
+        }
+    }
+
+    // Parents sort before descendants. Scan each tree only once per selection.
+    let mut previous: Option<PathBuf> = None;
+    for root in selected {
+        if previous
+            .as_ref()
+            .is_some_and(|parent| root.starts_with(parent))
+        {
+            continue;
+        }
+        if let Some(other) = saved.iter().find(|other| {
+            root != other.path && (other.path.starts_with(&root) || root.starts_with(&other.path))
+        }) {
+            failures.push(format!(
+                "{} overlaps saved folder {}",
+                root.display(),
+                other.path.display()
+            ));
+            continue;
+        }
+        match reconcile(root.clone()).await {
+            Ok(()) => previous = Some(root),
+            Err(err) => failures.push(format!("{} ({err})", root.display())),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Scan(failures.join("\n")))
+    }
+}
+
+async fn reconcile(root: PathBuf) -> Result<(), Error> {
+    let bytes = root.as_os_str().as_bytes();
+    let saved = roots().await?;
+    let existing_id = saved.iter().find(|r| r.path == root).map(|r| r.id);
+    let mut others = saved
+        .into_iter()
+        .map(|r| r.path)
+        .filter(|p| p != &root)
+        .collect::<BTreeSet<_>>();
+    // A bind mount can alias only a subfolder. Compare live directory identities,
+    // including parents of catalogued files, without rewalking other media trees.
+    let mut preferred = std::collections::HashSet::new();
+    for row in db::query!(
+        "SELECT e.path, r.path = {bytes} AS own FROM editions e JOIN library_roots r ON r.id = e.root_id"
+    ).select().await? {
+        let mut parent = path(row.try_get("path")?);
+        parent.pop();
+        if row.try_get::<bool>("own")? {
+            while parent.starts_with(&root) && preferred.insert(parent.clone()) {
+                parent.pop();
+            }
+        } else {
+            others.insert(parent);
+        }
+    }
+    let scan_path = root.clone();
+    let inventory = tokio::task::spawn_blocking(move || {
+        let inventory = inputs::inventory(&scan_path, &preferred)?;
+        for other in others {
+            if inputs::identity(&other).is_ok_and(|id| inventory.directories.contains(&id)) {
+                return Err(Error::Scan(format!(
+                    "Already included through {}",
+                    other.display()
+                )));
+            }
+        }
+        Ok::<_, Error>(inventory)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let mut tx = db::begin().await?;
+    let root_id = match existing_id {
+        Some(id) => id,
+        None => db::query!(
+            tx,
+            "INSERT INTO library_roots (path) VALUES ({bytes}) RETURNING id"
+        )
+        .insert_returning_id()
+        .await?
+        .ok_or(Error::Invalid("Could not add the folder."))?,
+    };
+
+    let mut existing = HashMap::new();
+    for row in db::query!(
+        tx,
+        "SELECT id, path, fingerprint,
+         (results IS NOT NULL OR previews IS NOT NULL OR audio IS NOT NULL) AS has_evidence
+         FROM editions WHERE root_id = {root_id}"
+    )
+    .select()
+    .await?
+    {
+        existing.insert(
+            path(row.try_get("path")?),
+            (
+                row.try_get::<i64>("id")?,
+                row.try_get::<Vec<u8>>("fingerprint")?,
+                row.try_get::<bool>("has_evidence")?,
+            ),
+        );
+    }
+    for (file, stamp) in inventory.files {
+        let title = file.title;
+        let season = file.season.map(i64::from);
+        let episode = file.episode.map(i64::from);
+        let ambiguous = file.ambiguous;
+        if let Some((id, old, has_evidence)) = existing.get(&file.path) {
+            let changed = *old != stamp;
+            let policy = if *has_evidence {
+                inputs::VideoPolicy::RequireMatch
+            } else {
+                inputs::VideoPolicy::RefreshUnchecked
+            };
+            if changed && inputs::check_sources(old, &stamp, policy).is_err() {
+                continue;
+            }
+            let id = *id;
+            db::query!(
+                tx,
+                "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
+                ambiguous = {ambiguous}, unavailable = 0 WHERE id = {id} AND (unavailable = 1
+                OR title != {title} OR season IS NOT {season} OR episode IS NOT {episode}
+                OR ambiguous != {ambiguous})"
+            )
+            .update()
+            .await?;
+            if changed {
+                db::query!(
+                    tx,
+                    "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1,
+                    state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL
+                    WHERE id = {id}"
+                )
+                .update()
+                .await?;
+            }
+            existing.remove(&file.path);
+            continue;
+        }
+        let filename = file.path.as_os_str().as_bytes();
+        db::query!(
+            tx,
+            "INSERT INTO editions (root_id, path, title, season, episode, ambiguous, fingerprint)
+            VALUES ({root_id}, {filename}, {title}, {season}, {episode}, {ambiguous}, {stamp})"
+        )
+        .insert()
+        .await?;
+    }
+    // Absence is not proof of deletion. A nested share may be disconnected.
+    for (id, ..) in existing.into_values() {
+        db::query!(
+            tx,
+            "UPDATE editions SET unavailable = 1, generation = generation + (state IN ('queued','checking')),
+            state = CASE WHEN state = 'checking' THEN 'queued' ELSE state END
+            WHERE id = {id} AND unavailable = 0"
+        )
+        .update()
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn snapshot() -> Snapshot {
+    let mut tx = db::begin().await?;
+    let mut catalog = Catalog {
+        roots: decode_roots(tx.query(ROOTS).select().await?)?,
+        ..Catalog::default()
+    };
+    let targets = tx
+        .query("SELECT targets FROM preferences")
+        .scalar::<String>()
+        .await?
+        .ok_or(Error::Invalid("No subtitle preferences found."))?;
+    catalog.targets = serde_json::from_str(&targets)?;
+    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, previews IS NOT NULL AS has_preview
+        FROM editions ORDER BY path").select().await?;
+    tx.commit().await?;
+
+    let mut items = BTreeMap::new();
+    let mut titles = HashMap::new();
+    for row in rows {
+        let id = row.try_get::<i64>("id")?;
+        let title = row.try_get::<String>("title")?;
+        let season = row.try_get::<Option<u16>>("season")?;
+        let episode = row
+            .try_get::<Option<u16>>("episode")?
+            .map(|number| Episode { season, number });
+        let ambiguous = row.try_get::<bool>("ambiguous")?;
+        let filename = path(row.try_get("path")?);
+        let key = scan::series_key(&title);
+        let scope = scan::movie_scope(&title, episode, &filename);
+        let title = if ambiguous || episode.is_none() {
+            title
+        } else {
+            titles.entry(key.clone()).or_insert(title).clone()
+        };
+        let item = items
+            .entry((key, episode, scope, ambiguous.then_some(id)))
+            .or_insert_with(|| Item {
+                title,
+                episode,
+                unnumbered_season: season.filter(|_| episode.is_none()),
+                ambiguous,
+                editions: vec![],
+            });
+        let state = row.try_get::<String>("state")?;
+        let results = row
+            .try_get::<Option<String>>("results")?
+            .map(|json| serde_json::from_str::<Vec<Outcome>>(&json))
+            .transpose()?
+            .unwrap_or_default();
+        let unavailable = row.try_get::<bool>("unavailable")?;
+        catalog.active |= !unavailable && matches!(state.as_str(), "queued" | "checking");
+        catalog.paused |= !unavailable && state == "paused";
+        item.editions.push(Edition {
+            id,
+            unavailable,
+            path: filename,
+            root_id: row.try_get("root_id")?,
+            state: match state.as_str() {
+                "idle" => EditionState::Idle,
+                "checking" => EditionState::Checking,
+                "blocked" => EditionState::Blocked,
+                "queued" => EditionState::Queued,
+                "paused" => EditionState::Paused,
+                "done" => EditionState::Checked,
+                _ => return Err(Error::Invalid("Unknown edition state.")),
+            },
+            results,
+            has_preview: row.try_get("has_preview")?,
+            error: row.try_get("error")?,
+            audio: row.try_get("audio")?,
+        });
+    }
+    catalog.items = items.into_values().collect();
+    Ok(catalog)
+}
+
+pub(super) async fn inspect(id: i64) -> Result<Vec<Preview>, Error> {
+    let data = db::query!("SELECT previews FROM editions WHERE id = {id} AND previews IS NOT NULL")
+        .scalar::<Vec<u8>>()
+        .await?
+        .ok_or(Error::Invalid("This result is no longer available."))?;
+    let files: Vec<Preview> = serde_json::from_slice(&data)?;
+    if files.is_empty() {
+        return Err(Error::Invalid("This result is no longer available."));
+    }
+    Ok(files)
 }

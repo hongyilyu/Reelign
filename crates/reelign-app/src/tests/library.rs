@@ -1,0 +1,720 @@
+use std::{fs, path::Path};
+
+use super::*;
+
+fn show(root: &Path, source: &[u8]) -> io::Result<()> {
+    for season in 1..=3 {
+        let dir = root.join(format!("Harbor/Season {season}"));
+        fs::create_dir_all(&dir)?;
+        for e in 1..=10 {
+            let episode = format!("Harbor.S{season:02}E{e:02}");
+            fs::write(dir.join(format!("{episode}.1080p.mp4")), source)?;
+            if e == 1 {
+                fs::write(dir.join(format!("{episode}.2160p.mp4")), source)?;
+                for lang in ["en", "zh.en"] {
+                    fs::write(dir.join(format!("{episode}.{lang}.srt")), SRT)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+const SRT: &str = "1\n00:00:00,100 --> 00:00:00,750\nFirst line\n第二行\n";
+
+fn queue(catalog: &Catalog) -> Command {
+    Command::Check {
+        editions: catalog
+            .items
+            .iter()
+            .flat_map(|i| &i.editions)
+            .map(|e| e.id)
+            .collect(),
+        recheck: false,
+    }
+}
+
+fn counts(catalog: &Catalog) -> [usize; 4] {
+    use ItemStatus::*;
+    [Waiting, Checking, Checked, Blocked].map(|status| {
+        catalog
+            .items
+            .iter()
+            .filter(|i| i.status() == status)
+            .count()
+    })
+}
+
+#[test]
+fn catalog_tracks_editions_without_counting_them_as_episodes() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    show(media.path(), b"video")?;
+    let backend = Backend::start_in(data.path().into())?;
+    let catalog = backend.send(Command::Add(vec![media.path().into()]))?;
+    let root = catalog.roots[0].id;
+    assert_eq!(counts(&catalog), [30, 0, 0, 0]);
+    assert_eq!(
+        catalog
+            .items
+            .iter()
+            .map(|i| i.editions.len())
+            .sum::<usize>(),
+        33
+    );
+    assert_eq!(
+        catalog.items[0].episode,
+        Some(Episode {
+            season: Some(1),
+            number: 1
+        })
+    );
+    assert_eq!(
+        catalog.items[29].episode,
+        Some(Episode {
+            season: Some(3),
+            number: 10
+        })
+    );
+    assert_eq!(catalog, backend.send(Command::Rescan(root))?);
+    assert!(
+        backend
+            .send(Command::Add(vec![media.path().join("Harbor")]))
+            .is_err()
+    );
+
+    let selection = vec![Target::English, Target::Bilingual];
+    backend.send(Command::Targets(selection.clone()))?;
+    let queued = backend.send(queue(&catalog))?;
+    assert!(queued.active);
+    assert_eq!(backend.send(queue(&catalog))?, queued);
+    let paused = backend.send(Command::Cancel)?;
+    assert!(paused.paused && !paused.active);
+    drop(backend);
+
+    let backend = Backend::start_in(data.path().into())?;
+    assert_eq!(backend.send(Command::List)?, paused);
+    let resumed = backend.send(Command::Resume)?;
+    assert!(resumed.active && !resumed.paused);
+    assert_eq!(resumed.targets, selection);
+    assert_eq!(counts(&resumed), [30, 0, 0, 0]);
+    let changed = backend.send(Command::Targets(vec![Target::French]))?;
+    assert!(!changed.active && !changed.paused);
+    assert!(backend.send(Command::Targets(vec![])).is_err());
+
+    let offline = media.path().with_extension("offline");
+    fs::rename(media.path(), &offline)?;
+    let scan = backend.send(Command::Rescan(root));
+    fs::rename(&offline, media.path())?;
+    assert!(scan.is_err());
+    assert_eq!(backend.send(Command::List)?, changed);
+    let forgotten = backend.send(Command::Forget(root))?;
+    assert!(forgotten.items.is_empty() && forgotten.roots.is_empty());
+    assert_eq!(fs::read(&catalog.items[0].editions[0].path)?, b"video");
+    Ok(())
+}
+
+#[test]
+fn rescanning_movies_keeps_unchanged_ids_and_separates_years() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    for file in [
+        "Film.2020.1080p.mkv",
+        "Film (2020) Extended.mp4",
+        "Film (1984).mkv",
+    ] {
+        fs::write(media.path().join(file), [])?;
+    }
+    let backend = Backend::start_in(data.path().into())?;
+    let before = backend.send(Command::Add(vec![media.path().into()]))?;
+    assert_eq!(before.items.len(), 2);
+    assert_eq!(before.items[1].editions.len(), 2);
+    let former = &before.items[0].editions[0];
+    fs::remove_file(&former.path)?;
+    fs::write(media.path().join("New (2024).mkv"), [])?;
+    let after = backend.send(Command::Rescan(former.root_id))?;
+    assert_eq!(after.items.len(), 3);
+    assert!(after.items[0].editions[0].unavailable);
+    assert_eq!(after.items[1], before.items[1]);
+    assert_ne!(after.items[2].editions[0].id, former.id);
+    let cleaned = backend.send(Command::RemoveUnavailable(vec![
+        former.id,
+        after.items[2].editions[0].id,
+    ]))?;
+    assert_eq!(cleaned.items, after.items[1..]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires REELIGN_BIN pointing at a Linux desktop build plus FFmpeg"]
+fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::Command as Process,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let exe = fs::canonicalize(std::env::var("REELIGN_BIN")?)?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let video = root.join("sample.mp4");
+    assert!(
+        Process::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=32x32:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=8000:cl=mono",
+                "-t",
+                "1",
+                "-c:v",
+                "mpeg4"
+            ])
+            .arg(&video)
+            .status()?
+            .success()
+    );
+    let media = root.join("media");
+    show(&media, &fs::read(video)?)?;
+    let start = || Backend::start_in(root.join("reelign"));
+    let backend = start()?;
+    let catalog = backend.send(Command::Add(vec![media.clone()]))?;
+    backend.send(Command::Targets(vec![Target::English, Target::Bilingual]))?;
+    backend.send(queue(&catalog))?;
+
+    let worker = || {
+        let mut cmd = Process::new(&exe);
+        cmd.env("XDG_DATA_HOME", root)
+            .args(["queue:work", "--stop-when-empty"]);
+        cmd
+    };
+    assert!(worker().arg("--max-jobs=8").status()?.success());
+    let partial = backend.send(Command::List)?;
+    assert_eq!(counts(&partial), [23, 0, 7, 0]);
+    // Hold a real reservation across cancel and a hard stop, without timing the decoder.
+    let probe = root.join("ffprobe");
+    fs::write(&probe, "#!/bin/sh\nexec sleep 2\n")?;
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755))?;
+    for cancel in [true, false] {
+        let mut child = worker()
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while counts(&backend.send(Command::List)?) != [22, 1, 7, 0] {
+            assert!(
+                Instant::now() < deadline,
+                "worker never claimed the next edition"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        if cancel {
+            let stopped = backend.send(Command::Cancel)?;
+            assert!(stopped.paused && !stopped.active);
+            assert!(child.wait()?.success());
+            assert_eq!(backend.send(Command::List)?, stopped);
+            backend.send(Command::Resume)?;
+        } else {
+            child.kill()?;
+            child.wait()?;
+        }
+    }
+    drop(backend);
+    let backend = start()?;
+    assert!(backend.send(Command::List)?.active);
+    assert!(worker().status()?.success());
+    let done = backend.send(Command::List)?;
+    assert_eq!(counts(&done), [0, 0, 30, 0]);
+    assert!(!done.active && !done.paused);
+    assert_eq!(done.items.iter().filter(|i| i.review()).count(), 3);
+    assert_eq!(done.items.iter().filter(|i| i.missing()).count(), 27);
+    assert!(
+        done.items
+            .iter()
+            .flat_map(|i| &i.editions)
+            .all(|e| e.results.len() == 2)
+    );
+    assert_eq!(backend.send(queue(&done))?, done);
+    let edition = &done.items[0].editions[0];
+    fs::rename(&media, root.join("disconnected"))?;
+    let previews = backend.runtime.block_on(backend.inspect(edition.id))?;
+    assert_eq!(previews.len(), 2);
+    assert_eq!(previews[0].cues[0].text, "First line\n第二行");
+    assert_eq!(previews[0].cues[0].original, 100..750);
+    fs::rename(root.join("disconnected"), &media)?;
+
+    let subtitle = media.join("Harbor/Season 1/Harbor.S01E01.en.srt");
+    assert_eq!(fs::read_to_string(&subtitle)?, SRT);
+    fs::write(&subtitle, "broken")?;
+    let changed = backend.send(Command::Rescan(edition.root_id))?;
+    assert_eq!(counts(&changed), [1, 0, 29, 0]);
+    assert!(
+        backend
+            .runtime
+            .block_on(backend.inspect(edition.id))
+            .is_err()
+    );
+    backend.send(queue(&changed))?;
+    assert!(worker().status()?.success());
+    let blocked = backend.send(Command::List)?;
+    assert_eq!(counts(&blocked), [0, 0, 29, 1]);
+    assert!(!blocked.items[0].missing());
+    assert!(blocked.items[0].editions[0].has_preview);
+    assert_eq!(fs::read_to_string(&subtitle)?, "broken");
+    let inspect = || backend.runtime.block_on(backend.inspect(edition.id));
+    let partial = inspect()?;
+    fs::rename(&media, root.join("disconnected"))?;
+    backend.send(queue(&blocked))?;
+    assert_eq!(inspect()?, partial);
+    assert!(worker().status()?.success());
+    assert_eq!(counts(&backend.send(Command::List)?), [0, 0, 29, 1]);
+    assert_eq!(inspect()?, partial);
+    fs::rename(root.join("disconnected"), &media)?;
+    fs::write(&subtitle, SRT)?;
+    backend.send(queue(&blocked))?;
+    assert!(worker().status()?.success());
+    assert_eq!(backend.send(Command::Rescan(edition.root_id))?, done);
+    Ok(())
+}
+
+#[test]
+fn several_roots_form_one_library_without_merging_conflicting_shows() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let a = media.path().join("East");
+    let b = media.path().join("West");
+    for relative in [
+        "East/Harbor/Season 01/Harbor.S01E01.1080p.mkv",
+        "East/Delta/Season 01/S01E01.mkv",
+        "East/Valley (2003)/Season 1/Valley.S01E01.mkv",
+        "East/Delta/Season 01/Unknown.S01E02.mkv",
+        "West/Harbor/Season 01/Harbor.S01E01.2160p.mkv",
+        "West/Harbor/Season 02/02 - New Waters.mkv",
+        "West/Valley (2024)/Season 1/Valley.S01E01.mkv",
+        "West/Island/Season 01/Unknown.S01E02.mkv",
+    ] {
+        let path = media.path().join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, b"fixture")?;
+    }
+
+    let backend = Backend::start_in(data.path().into())?;
+    let selection = || Command::Add(vec![a.join("Harbor"), b.clone(), a.clone(), a.join(".")]);
+    let saved = backend.send(selection())?;
+    assert_eq!(saved.roots.len(), 2);
+    assert_eq!(saved.items.len(), 7);
+    let harbor: Vec<_> = saved
+        .items
+        .iter()
+        .filter(|item| item.title == "Harbor")
+        .collect();
+    assert_eq!(harbor.len(), 2);
+    assert_eq!(
+        harbor[0].episode,
+        Some(Episode {
+            season: Some(1),
+            number: 1
+        })
+    );
+    assert_eq!(harbor[0].editions.len(), 2);
+    assert_ne!(harbor[0].editions[0].root_id, harbor[0].editions[1].root_id);
+    assert_eq!(
+        harbor[1].episode,
+        Some(Episode {
+            season: Some(2),
+            number: 2
+        })
+    );
+    for title in ["Delta", "Valley (2003)", "Valley (2024)"] {
+        assert!(saved.items.iter().any(|i| i.title == title && !i.ambiguous));
+    }
+    let conflicts: Vec<_> = saved.items.iter().filter(|i| i.ambiguous).collect();
+    assert_eq!(conflicts.len(), 2);
+    assert!(conflicts.iter().all(|item| item.editions.len() == 1));
+    assert_eq!(backend.send(selection())?, saved);
+    for root in &saved.roots {
+        assert_eq!(backend.send(Command::Rescan(root.id))?, saved);
+    }
+    for overlap in [a.join("Harbor"), media.path().into()] {
+        assert!(backend.send(Command::Add(vec![overlap])).is_err());
+    }
+    drop(backend);
+    let backend = Backend::start_in(data.path().into())?;
+    assert_eq!(backend.send(Command::List)?, saved);
+    let remaining = backend.send(Command::Forget(saved.roots[0].id))?;
+    assert_eq!(remaining.roots.len(), 1);
+    assert_eq!(remaining.items.len(), 4);
+    assert!(remaining.items.iter().all(|item| item.editions.len() == 1));
+    Ok(())
+}
+
+#[test]
+fn nested_packs_preserve_distinct_series_and_remakes_across_roots() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let mut roots = Vec::new();
+    for (side, series, year) in [("East", "Valley", 1998), ("West", "Island", 2024)] {
+        let root = media.path().join(side);
+        for relative in [
+            format!("{series}/Seasons 1-3/Season 1"),
+            format!("Harbor ({year})/Harbor.S01-S03.1080p/Season 1"),
+            format!("Harbor ({year})/Season 1"),
+            "Meadow/Seasons 1-3/Season 1".to_owned(),
+        ] {
+            let folder = root.join(relative);
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join("E02.mkv"), [])?;
+        }
+        roots.push(root);
+    }
+    let backend = Backend::start_in(data.path().into())?;
+    let saved = backend.send(Command::Add(roots))?;
+    assert_eq!(
+        saved
+            .items
+            .iter()
+            .map(|i| (i.title.as_str(), i.editions.len()))
+            .collect::<Vec<_>>(),
+        [
+            ("Harbor (1998)", 2),
+            ("Harbor (2024)", 2),
+            ("Island", 1),
+            ("Meadow", 2),
+            ("Valley", 1)
+        ]
+    );
+    assert!(saved.items.iter().all(|i| !i.ambiguous
+        && i.episode
+            == Some(Episode {
+                season: Some(1),
+                number: 2
+            })));
+    for root in &saved.roots {
+        assert_eq!(backend.send(Command::Rescan(root.id))?, saved);
+    }
+    drop(backend);
+    let reopened = Backend::start_in(data.path().into())?;
+    assert_eq!(reopened.send(Command::List)?, saved);
+    Ok(())
+}
+
+#[test]
+fn selecting_show_directories_keeps_title_evidence_across_roots() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let mut roots = Vec::new();
+    for (show, name) in [
+        ("Island", "Unknown.S01E01"),
+        ("Delta", "Unknown.S01E01"),
+        ("Grey's Anatomy", "Greys.Anatomy.S01E01"),
+        ("Greys Anatomy", "Greys.Anatomy.S01E01.1080p"),
+    ] {
+        let root = media.path().join(show);
+        let folder = root.join("Season 01");
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join(format!("{name}.mkv")), [])?;
+        roots.push(root);
+    }
+    let backend = Backend::start_in(data.path().into())?;
+    let saved = backend.send(Command::Add(roots))?;
+    assert_eq!(saved.items.len(), 3);
+    for item in &saved.items {
+        assert_eq!(item.editions.len(), if item.ambiguous { 1 } else { 2 });
+    }
+    Ok(())
+}
+
+#[test]
+fn unmounted_directory_cannot_empty_a_saved_inventory() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let mount = media.path().join("mount");
+    let offline = media.path().join("offline");
+    fs::create_dir(&mount)?;
+    fs::write(mount.join("Film.mkv"), b"test")?;
+    let backend = Backend::start_in(data.path().into())?;
+    let saved = backend.send(Command::Add(vec![mount.clone()]))?;
+    let rescan = || backend.send(Command::Rescan(saved.roots[0].id));
+    let held = media.path().join("held.mkv");
+    fs::rename(mount.join("Film.mkv"), &held)?;
+    let unavailable = rescan()?;
+    assert!(unavailable.items[0].editions[0].unavailable);
+    assert_eq!(backend.send(queue(&unavailable))?, unavailable);
+    fs::rename(&held, mount.join("Film.mkv"))?;
+    fs::rename(&mount, &offline)?;
+    fs::create_dir(&mount)?;
+    assert_eq!(rescan()?, unavailable);
+    fs::hard_link(offline.join("Film.mkv"), mount.join("Film.mkv"))?;
+    assert_eq!(rescan()?, saved);
+    Ok(())
+}
+
+#[test]
+fn flat_show_conflicts_and_movie_punctuation_across_roots() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let a = media.path().join("Delta");
+    let b = media.path().join("Island");
+    for root in [&a, &b] {
+        fs::create_dir(root)?;
+        fs::write(root.join("Unknown.S01E01.mkv"), [])?;
+    }
+    fs::write(a.join("Ocean's Eleven (2001).mkv"), [])?;
+    fs::write(b.join("Oceans.Eleven.2001.1080p.BluRay.mkv"), [])?;
+    let backend = Backend::start_in(data.path().into())?;
+    let library = backend.send(Command::Add(vec![a, b]))?;
+    assert_eq!(library.items.len(), 3);
+    for item in &library.items {
+        if item.episode.is_some() {
+            assert!(item.ambiguous);
+            assert_eq!(item.editions.len(), 1);
+        } else {
+            assert!(!item.ambiguous);
+            assert_eq!(item.editions.len(), 2);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_subtree_keeps_pending_checks_through_restart() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let mount = media.path().join("remote");
+    fs::create_dir(&mount)?;
+    let video = mount.join("Away.mkv");
+    fs::write(&video, b"original")?;
+    fs::write(media.path().join("Home.mkv"), b"local")?;
+    let start = || Backend::start_in(data.path().into());
+    let backend = start()?;
+    let saved = backend.send(Command::Add(vec![media.path().into()]))?;
+    let id = saved.items[0].editions[0].id;
+    let root = saved.roots[0].id;
+    backend.send(Command::Check {
+        editions: vec![id],
+        recheck: false,
+    })?;
+    let held = media.path().join("away.offline");
+    fs::rename(&video, &held)?;
+    let offline = backend.send(Command::Rescan(root))?;
+    assert!(offline.items[0].editions[0].unavailable);
+    assert!(!offline.items[1].editions[0].unavailable);
+    assert!(!offline.active);
+    drop(backend);
+    let backend = start()?;
+    assert_eq!(backend.send(Command::List)?, offline);
+    fs::rename(held, &video)?;
+    let restored = backend.send(Command::Rescan(root))?;
+    assert!(restored.active);
+    assert!(!restored.items[0].editions[0].unavailable);
+    assert_eq!(
+        backend.send(Command::RemoveUnavailable(vec![id]))?,
+        restored
+    );
+    Ok(())
+}
+
+#[test]
+fn folder_evidence_survives_a_catalog_restart() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    for relative in [
+        "Valley (2003)/Valley.S01.1080p/Valley.S01E01.mp4",
+        "Valley (2024)/Valley.S01.1080p/Valley.S01E01.mp4",
+        "Harbor/Season 1/Disc 1/E02.mkv",
+        "Harbor/Season 2/Disc 1/E02.mkv",
+        "Harbor/Season 1/Bonus.mkv",
+        "Harbor/Season 2/Extras/Bonus.mkv",
+        "TV/Bonus.mkv",
+    ] {
+        let file = media.path().join(relative);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(file, [])?;
+    }
+    let start = || Backend::start_in(data.path().into());
+    let saved = start()?.send(Command::Add(vec![media.path().into()]))?;
+    assert_eq!(start()?.send(Command::List)?, saved);
+    assert_eq!(saved.items.len(), 7);
+    let unnumbered = saved
+        .items
+        .iter()
+        .filter(|item| item.episode.is_none() && item.is_tv());
+    assert!(unnumbered.clone().all(|item| item.ambiguous));
+    assert_eq!(
+        unnumbered
+            .map(|item| item.unnumbered_season)
+            .collect::<Vec<_>>(),
+        [Some(1), Some(2)]
+    );
+    assert_eq!(saved.items.iter().filter(|i| !i.is_tv()).count(), 1);
+    let episodes: Vec<_> = saved
+        .items
+        .iter()
+        .filter_map(|i| {
+            let e = i.episode?;
+            Some((i.title.as_str(), e.season?, e.number))
+        })
+        .collect();
+    assert_eq!(
+        episodes,
+        [
+            ("Harbor", 1, 2),
+            ("Harbor", 2, 2),
+            ("Valley (2003)", 1, 1),
+            ("Valley (2024)", 1, 1)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn undated_movies_need_directory_context_to_share_editions() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    for folder in ["First (2001)", "Second (2002)"] {
+        let dir = media.path().join(folder);
+        fs::create_dir_all(dir.join("Featurettes"))?;
+        for file in [
+            "title_t00.mkv",
+            "trailer.mp4",
+            "Featurettes/Making Of.mkv",
+            "Shared (2010).mkv",
+            "Cut.720p.mkv",
+            "Cut.1080p.mkv",
+        ] {
+            fs::write(dir.join(file), [])?;
+        }
+    }
+    let backend = Backend::start_in(data.path().into())?;
+    let library = backend.send(Command::Add(vec![media.path().into()]))?;
+    assert_eq!(library.items.len(), 9);
+    let pairs = library
+        .items
+        .iter()
+        .filter(|item| item.editions.len() == 2)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pairs
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Cut", "Cut", "Shared (2010)"]
+    );
+    for item in pairs {
+        let first = item.editions[0].path.parent();
+        let second = item.editions[1].path.parent();
+        assert_eq!(first == second, item.title == "Cut");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnected_subtitles_and_replacement_videos_keep_evidence_until_removed()
+-> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let video = media.path().join("Film.mp4");
+    let subs = media.path().join("Subs");
+    fs::create_dir(&subs)?;
+    fs::write(&video, b"original")?;
+    fs::write(subs.join("Film.en.srt"), SRT)?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let run = catalog::execute;
+        let added = run(Command::Add(vec![media.path().into()])).await?;
+        let root = added.roots[0].id;
+        let id = added.items[0].editions[0].id;
+        let evidence = serde_json::to_vec(&vec![Preview {
+            source: "Film.en.srt".into(),
+            detail: "English".into(),
+            cues: vec![Line {
+                original: 100..750,
+                proposed: None,
+                text: "Stored line".into(),
+            }],
+        }])?;
+        db::query!("UPDATE editions SET state = 'done', previews = {evidence} WHERE id = {id}")
+            .update()
+            .await?;
+        let original = run(Command::List).await?;
+        let held = media.path().join("detached");
+        fs::rename(&subs, &held)?;
+        let missing = run(Command::Rescan(root)).await?;
+        assert!(missing.items[0].editions[0].unavailable);
+        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        fs::rename(&held, &subs)?;
+        assert_eq!(run(Command::Rescan(root)).await?, original);
+        fs::write(&video, b"different movie")?;
+        let replaced = run(Command::Rescan(root)).await?;
+        assert!(replaced.items[0].editions[0].unavailable);
+        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        run(Command::Targets(vec![Target::French])).await?;
+        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        let rescanned = run(Command::Rescan(root)).await?;
+        assert!(rescanned.items[0].editions[0].unavailable);
+        assert_eq!(catalog::inspect(id).await?[0].cues[0].text, "Stored line");
+        run(Command::RemoveUnavailable(vec![id])).await?;
+        let restored = run(Command::Rescan(root)).await?;
+        let new = &restored.items[0].editions[0];
+        assert_ne!(new.id, id);
+        assert!(!new.has_preview && !new.unavailable);
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[test]
+fn rescan_accepts_a_finished_copy_but_preserves_previous_subtitle_paths() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let video = media.path().join("Film.mp4");
+    let sub = media.path().join("Film.en.srt");
+    fs::write(&video, b"partial")?;
+    fs::write(&sub, SRT)?;
+    let backend = Backend::start_in(data.path().into())?;
+    let added = backend.send(Command::Add(vec![media.path().into()]))?;
+    let root = added.roots[0].id;
+    fs::write(&video, b"finished copy")?;
+    fs::remove_file(&sub)?;
+    let missing = backend.send(Command::Rescan(root))?;
+    assert!(missing.items[0].editions[0].unavailable);
+    fs::write(&sub, SRT)?;
+    let refreshed = backend.send(Command::Rescan(root))?;
+    assert_eq!(refreshed, added);
+    assert!(backend.send(queue(&refreshed))?.active);
+    Ok(())
+}
+
+#[test]
+fn rescan_before_first_success_preserves_known_subtitles() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let subs = media.path().join("Subs");
+    let offline = media.path().join("offline");
+    fs::create_dir(&subs)?;
+    fs::write(media.path().join("Film.mp4"), b"original")?;
+    fs::write(subs.join("Film.en.srt"), SRT)?;
+    let backend = Backend::start_in(data.path().into())?;
+    let added = backend.send(Command::Add(vec![media.path().into()]))?;
+    let root = added.roots[0].id;
+    let queued = backend.send(queue(&added))?;
+    fs::rename(&subs, &offline)?;
+    let detached = backend.send(Command::Rescan(root))?;
+    assert!(detached.items[0].editions[0].unavailable);
+    assert!(!detached.active && !detached.items[0].missing());
+    assert_eq!(backend.send(queue(&detached))?, detached);
+    fs::rename(&offline, &subs)?;
+    assert_eq!(backend.send(Command::Rescan(root))?, queued);
+    Ok(())
+}

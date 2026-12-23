@@ -12,7 +12,7 @@ mod export;
 pub use export::CopyKind;
 mod video;
 
-use std::{io, path::PathBuf, process::ExitCode};
+use std::{fs::File, io, path::PathBuf, process::ExitCode, sync::Arc};
 
 use laravel::{
     Application,
@@ -21,12 +21,14 @@ use laravel::{
 };
 use tokio::{
     runtime::{Builder, Runtime},
-    sync::{mpsc, oneshot},
+    sync::{Mutex, Notify, mpsc, oneshot},
 };
 
-pub use catalog::Command;
+pub use catalog::{
+    Catalog, Command, Edition, Episode, Item, Line, Outcome, Preview, Target, Verdict,
+};
 pub use comparison::{Assessment, Candidate, Comparison, Evidence};
-pub use reelign_core::{Alignment, Cue, Fit, LibraryRoot, ReviewReason};
+pub use reelign_core::{Alignment, Cue, EditionState, Fit, ItemStatus, LibraryRoot, ReviewReason};
 pub use video::Video;
 
 db::migrations!(fn migrations = "database/migrations");
@@ -40,9 +42,18 @@ pub enum Error {
     /// A requested directory could not be opened.
     #[error("Cannot access folder: {0}")]
     Folder(#[from] io::Error),
+    /// One or more selected folders could not be scanned.
+    #[error("{0}")]
+    Scan(String),
     /// A database operation failed.
     #[error("Catalog operation failed: {0}")]
     Catalog(laravel::Error),
+    /// User action cannot be applied to the current catalog.
+    #[error("{0}")]
+    Invalid(&'static str),
+    /// Stored evidence could not be encoded or read.
+    #[error("Cannot read or store library evidence: {0}")]
+    Evidence(#[from] serde_json::Error),
     /// The command channel closed before a reply arrived.
     #[error("The background service stopped")]
     Disconnected,
@@ -60,7 +71,7 @@ fn data_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no local application data directory"))
 }
 
-fn application(dir: PathBuf) -> laravel::Result<Application> {
+fn application(dir: PathBuf, worker: bool) -> laravel::Result<Application> {
     std::fs::create_dir_all(&dir)?;
     Application::configure()
         // A desktop launch must not pick up a web project's .env in the current directory.
@@ -75,17 +86,44 @@ fn application(dir: PathBuf) -> laravel::Result<Application> {
                 ),
             );
             config.queue.default = "database".into();
+            config.queue.add_connection(
+                "database",
+                laravel::config::queue::DatabaseQueue::new().queue("media"),
+            );
         })
         .with_migrations(migrations())
-        .booted(|_| async { db::migrate().await.map(|_| ()) })
+        .booted(move |_| async move {
+            db::migrate().await?;
+            catalog::refresh_version().await?;
+            if worker {
+                catalog::prepare_worker().await?;
+            }
+            Ok::<(), laravel::Error>(())
+        })
         .try_create()
         .map_err(Into::into)
 }
 
 async fn boot(dir: PathBuf) -> laravel::Result<Application> {
-    let app = application(dir)?;
+    let app = application(dir, false)?;
     app.boot().await?;
     Ok(app)
+}
+
+fn try_lock(file: File) -> io::Result<Option<File>> {
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+fn worker_file(path: &std::path::Path) -> io::Result<File> {
+    File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
 }
 
 /// Run Laravel only for `queue:work`. All other launches continue to GPUI.
@@ -93,18 +131,40 @@ pub fn worker_mode() -> Result<Option<ExitCode>, Error> {
     if std::env::args_os().nth(1).as_deref() != Some("queue:work".as_ref()) {
         return Ok(None);
     }
-    let app = application(data_dir()?).map_err(|err| Error::Startup(err.to_string()))?;
+    let dir = data_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let Some(_lock) = try_lock(worker_file(&dir.join("worker.lock"))?)? else {
+        return Ok(Some(ExitCode::from(75)));
+    };
+    let app = application(dir, true).map_err(|err| Error::Startup(err.to_string()))?;
     Ok(Some(app.run()))
 }
 
-type Snapshot = Result<Vec<LibraryRoot>, Error>;
+type Snapshot = Result<Catalog, Error>;
 
-struct Request {
-    command: Command,
-    reply: oneshot::Sender<Snapshot>,
+enum Request {
+    Execute(Command, oneshot::Sender<Snapshot>),
+    Inspect(i64, oneshot::Sender<Result<Vec<Preview>, Error>>),
 }
 
-/// An ordered command channel and its background Tokio runtime.
+fn respond(reply: oneshot::Sender<Snapshot>, result: Snapshot, wake: &Notify) {
+    if result.as_ref().is_ok_and(|catalog| catalog.active) {
+        wake.notify_one();
+    }
+    let _ = reply.send(result);
+}
+
+// Serialize folder changes across processes without holding a database
+// transaction during directory traversal.
+async fn update_folders(lock: Arc<Mutex<PathBuf>>, command: Command) -> Snapshot {
+    let path = lock.lock().await;
+    let _guard = try_lock(File::create(&*path)?)?.ok_or(Error::Invalid(
+        "Another window is updating folders. Try again when it finishes.",
+    ))?;
+    catalog::execute(command).await
+}
+
+/// Catalog commands and a separate lane for potentially slow filesystem scans.
 pub struct Backend {
     requests: mpsc::Sender<Request>,
     runtime: Runtime,
@@ -113,24 +173,69 @@ pub struct Backend {
 impl Backend {
     /// Boot the local catalog on a background thread. The first request waits for migrations.
     pub fn start() -> io::Result<Self> {
-        Self::start_in(data_dir()?)
+        Self::launch(data_dir()?, Some(std::env::current_exe()?))
     }
 
+    #[cfg(test)]
     fn start_in(dir: PathBuf) -> io::Result<Self> {
+        Self::launch(dir, None)
+    }
+
+    fn launch(dir: PathBuf, executable: Option<PathBuf>) -> io::Result<Self> {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()?;
         let (requests, mut inbox) = mpsc::channel::<Request>(8);
         runtime.spawn(async move {
-            let app = boot(dir).await;
-
-            while let Some(Request { command, reply }) = inbox.recv().await {
-                let result = match &app {
-                    Ok(app) => app.scope(async || catalog::execute(command).await).await,
-                    Err(err) => Err(Error::Startup(err.to_string())),
-                };
-                let _ = reply.send(result);
+            let folders = Arc::new(Mutex::new(dir.join("folders.lock")));
+            let worker_lock = dir.join("worker.lock");
+            let app = match boot(dir).await {
+                Ok(app) => app,
+                Err(err) => {
+                    while let Some(request) = inbox.recv().await {
+                        let error = Error::Startup(err.to_string());
+                        match request {
+                            Request::Execute(_, reply) => {
+                                let _ = reply.send(Err(error));
+                            }
+                            Request::Inspect(_, reply) => {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
+                    }
+                    return;
+                }
+            };
+            let wake = Arc::new(Notify::new());
+            if let Some(exe) = executable {
+                tokio::spawn(catalog::supervise(
+                    app.clone(),
+                    exe,
+                    worker_lock,
+                    wake.clone(),
+                ));
+            }
+            while let Some(request) = inbox.recv().await {
+                match request {
+                    Request::Execute(command, reply) if command.changes_folders() => {
+                        let (app, folders, wake) = (app.clone(), folders.clone(), wake.clone());
+                        tokio::spawn(async move {
+                            let result = app
+                                .scope(async || update_folders(folders, command).await)
+                                .await;
+                            respond(reply, result, &wake);
+                        });
+                    }
+                    Request::Execute(command, reply) => {
+                        let result = app.scope(async || catalog::execute(command).await).await;
+                        respond(reply, result, &wake);
+                    }
+                    Request::Inspect(id, reply) => {
+                        let result = app.scope(async || catalog::inspect(id).await).await;
+                        let _ = reply.send(result);
+                    }
+                }
             }
         });
         Ok(Self { requests, runtime })
@@ -154,13 +259,26 @@ impl Backend {
         }
     }
 
-    /// Return the current folder list after executing a command.
+    /// Return the current catalog after executing a command.
     pub fn execute(&self, command: Command) -> impl Future<Output = Snapshot> + use<> {
+        self.request(move |reply| Request::Execute(command, reply))
+    }
+
+    /// Read at least one stored candidate without opening the media folder.
+    pub fn inspect(&self, id: i64) -> impl Future<Output = Result<Vec<Preview>, Error>> + use<> {
+        self.request(move |reply| Request::Inspect(id, reply))
+    }
+
+    fn request<T: 'static, F: FnOnce(oneshot::Sender<Result<T, Error>>) -> Request>(
+        &self,
+        build: F,
+    ) -> impl Future<Output = Result<T, Error>> + use<T, F> {
         let requests = self.requests.clone();
+        let (reply, response) = oneshot::channel();
+        let request = build(reply);
         async move {
-            let (reply, response) = oneshot::channel();
             requests
-                .send(Request { command, reply })
+                .send(request)
                 .await
                 .map_err(|_| Error::Disconnected)?;
             response.await.map_err(|_| Error::Disconnected)?
@@ -170,6 +288,8 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
+    mod library;
+
     use super::*;
 
     impl Backend {
@@ -184,17 +304,22 @@ mod tests {
         let media = tempfile::tempdir()?;
         let path = media.path().canonicalize()?;
         let backend = Backend::start_in(data.path().into())?;
-        assert!(backend.send(Command::List)?.is_empty());
-        let roots = backend.send(Command::Add(path.clone()))?;
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].path, path);
-        assert_eq!(backend.send(Command::Add(path.join(".")))?, roots);
+        assert!(backend.send(Command::List)?.roots.is_empty());
+        let catalog = backend.send(Command::Add(vec![path.clone()]))?;
+        assert_eq!(catalog.roots.len(), 1);
+        assert_eq!(catalog.roots[0].path, path);
+        assert_eq!(backend.send(Command::Add(vec![path.join(".")]))?, catalog);
         drop(backend);
         media.close()?;
 
         let backend = Backend::start_in(data.path().into())?;
-        assert_eq!(backend.send(Command::List)?, roots);
-        assert!(backend.send(Command::Forget(roots[0].id))?.is_empty());
+        assert_eq!(backend.send(Command::List)?, catalog);
+        assert!(
+            backend
+                .send(Command::Forget(catalog.roots[0].id))?
+                .roots
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -213,9 +338,9 @@ mod tests {
         fs::write(&original, b"original")?;
 
         let backend = Backend::start_in(data.path().into())?;
-        let roots = backend.send(Command::Add(path.clone()))?;
-        assert_eq!(roots[0].path, path);
-        backend.send(Command::Forget(roots[0].id))?;
+        let catalog = backend.send(Command::Add(vec![path.clone()]))?;
+        assert_eq!(catalog.roots[0].path, path);
+        backend.send(Command::Forget(catalog.roots[0].id))?;
         assert_eq!(fs::read(original)?, b"original");
         Ok(())
     }
@@ -226,10 +351,10 @@ mod tests {
         let file = tempfile::NamedTempFile::new()?;
         let backend = Backend::start_in(data.path().into())?;
         assert!(matches!(
-            backend.send(Command::Add(file.path().into())),
-            Err(Error::Folder(_))
+            backend.send(Command::Add(vec![file.path().into()])),
+            Err(Error::Scan(_))
         ));
-        assert!(backend.send(Command::List)?.is_empty());
+        assert!(backend.send(Command::List)?.roots.is_empty());
         Ok(())
     }
 }

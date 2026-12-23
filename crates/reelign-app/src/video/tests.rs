@@ -203,3 +203,24 @@ fn check_embedded(
     assert_eq!(a.cues[0].text, "<Whispering> Line 1\n对白");
     Ok(())
 }
+
+#[tokio::test]
+async fn unavailable_video_does_not_hide_known_embedded_text()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let video = super::Video {
+        path: root.path().join("disconnected.mkv"),
+        tracks: vec![],
+        selected: 0,
+        nearby: vec![],
+        subtitles: vec![serde_json::from_str(
+            r#"{"index":1,"codec_type":"subtitle","codec_name":"subrip"}"#,
+        )?],
+        start_ms: 0,
+        duration_ms: None,
+    };
+    let embedded = super::subtitles::read(&video).await;
+    assert_eq!(embedded.files.len(), 1);
+    assert!(embedded.files[0].1.is_err());
+    Ok(())
+}

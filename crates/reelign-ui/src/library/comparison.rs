@@ -726,7 +726,7 @@ fn proposal(alignment: Alignment) -> String {
     }
 }
 
-fn cue_row(index: usize, cue: &Cue, proposed: Option<String>) -> Div {
+pub(super) fn cue_row(index: usize, cue: &Cue, proposed: Option<String>) -> Div {
     let original = interval(cue.timing.start, cue.timing.end);
     let line = |label: &'static str, time: String, color| {
         div()
@@ -763,7 +763,7 @@ fn mapped(cue: &Cue, alignment: Alignment) -> Option<String> {
     ))
 }
 
-fn interval(start: u32, end: u32) -> String {
+pub(super) fn interval(start: u32, end: u32) -> String {
     let time = |ms: u32| {
         format!(
             "{:02}:{:02}:{:02}.{:03}",

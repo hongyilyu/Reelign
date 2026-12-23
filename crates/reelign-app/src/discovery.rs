@@ -87,7 +87,7 @@ impl Name {
 
 // S01E02E03, S01E02-E03 and S01E02-03 are equivalent. A release
 // revision such as v2 belongs to the tag, not to the episode number.
-fn episode_tag(
+pub(super) fn episode_tag(
     word: &str,
     previous: Option<(Option<u16>, &str)>,
 ) -> Option<(Option<u16>, Vec<u16>)> {
@@ -130,37 +130,76 @@ pub(super) fn nearby(video: &Path) -> Vec<PathBuf> {
     let Some(parent) = video.parent() else {
         return Vec::new();
     };
-    let name = Name::parse(video);
-    let mut folders = vec![parent.to_owned()];
-    let mut found = Vec::new();
-    while let Some(dir) = folders.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for file in entries.flatten() {
-            let path = file.path();
-            let Ok(kind) = file.file_type() else { continue };
-            if kind.is_dir()
-                && dir == parent
-                && matches!(
-                    file.file_name().to_string_lossy().to_lowercase().as_str(),
-                    "subs" | "subtitles"
-                )
-            {
-                folders.push(path);
-                continue;
+    Sidecars::read(parent).matching(video)
+}
+
+#[derive(Default)]
+pub(super) struct Sidecars {
+    paths: Vec<(PathBuf, Name)>,
+    pub error: Option<std::io::Error>,
+}
+
+impl Sidecars {
+    pub fn read(parent: &Path) -> Self {
+        let mut list = Self::default();
+        let mut folders = vec![parent.to_owned()];
+        while let Some(dir) = folders.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    list.error = Some(std::io::Error::new(
+                        err.kind(),
+                        format!("{} ({err})", dir.display()),
+                    ));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let (file, kind) = match entry.and_then(|file| Ok((file.path(), file.file_type()?)))
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        list.error = Some(std::io::Error::new(
+                            err.kind(),
+                            format!("{} ({err})", dir.display()),
+                        ));
+                        continue;
+                    }
+                };
+                if file
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+                {
+                    continue;
+                }
+                if kind.is_dir()
+                    && dir == parent
+                    && file.file_name().is_some_and(|name| {
+                        name.eq_ignore_ascii_case("subs") || name.eq_ignore_ascii_case("subtitles")
+                    })
+                {
+                    folders.push(file);
+                } else if kind.is_file()
+                    && file
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("srt"))
+                {
+                    let name = Name::parse(&file);
+                    list.paths.push((file, name));
+                }
             }
-            if !kind.is_file()
-                || !path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("srt"))
-            {
-                continue;
-            }
-            let candidate = Name::parse(&path);
+        }
+        list.paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        list
+    }
+
+    pub fn matching(&self, video: &Path) -> Vec<PathBuf> {
+        let name = Name::parse(video);
+        let mut found = Vec::new();
+        for (path, candidate) in &self.paths {
             if candidate.stem.ends_with(".synced")
                 || candidate.stem.ends_with(".reviewed")
-                || name.conflicts(&candidate)
+                || name.conflicts(candidate)
             {
                 continue;
             }
@@ -173,12 +212,11 @@ pub(super) fn nearby(video: &Path) -> Vec<PathBuf> {
                 && name.episodes == candidate.episodes
                 && (candidate.series == name.series || candidate.series.is_empty());
             if same_name || same_episode {
-                found.push(path);
+                found.push(path.clone());
             }
         }
+        found
     }
-    found.sort();
-    found
 }
 
 #[cfg(test)]
@@ -239,6 +277,7 @@ mod tests {
         fs::create_dir(p.join("Subtitles"))?;
         for name in [
             "Show S01E01 Pilot.zh.SRT",
+            "._Show.S01E01.en.srt",
             "SuBs/Show.S01E01.en.srt",
             "Subtitles/S01E01.zh.srt",
             "Show S01E01 Pilot.zh.synced.srt",

@@ -20,19 +20,21 @@ pub struct LibraryRoot {
     pub path: PathBuf,
 }
 
-/// One current check for an edition, audio track and subtitle target.
+/// Durable progress of a single video across its selected subtitle targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Check {
-    /// Work has yet to start.
-    Waiting,
-    /// Work is active.
+pub enum EditionState {
+    /// No current check requested.
+    Idle,
+    /// Scheduled for the worker.
+    Queued,
+    /// Explicitly canceled, pending user action.
+    Paused,
+    /// Claimed by the worker.
     Checking,
     /// An operation failed and may need a retry.
     Blocked,
-    /// All searches finished and no candidate matched.
-    Missing,
-    /// A timing assessment is available. Publication is a separate operation.
-    Assessed(Alignment),
+    /// All targets have current results, including review and missing outcomes.
+    Checked,
 }
 
 /// Mutually exclusive states for one movie or episode.
@@ -48,43 +50,49 @@ pub enum ItemStatus {
     Checked,
 }
 
-/// Aggregate only the current checks for a single item, across editions and targets.
-pub fn item_status(checks: &[Check]) -> ItemStatus {
-    if checks.contains(&Check::Checking) {
-        ItemStatus::Checking
-    } else if checks.contains(&Check::Blocked) {
-        ItemStatus::Blocked
-    } else if checks.is_empty() || checks.contains(&Check::Waiting) {
-        ItemStatus::Waiting
-    } else {
-        ItemStatus::Checked
+/// Count a movie or episode once, even when its editions have different states.
+pub fn item_status(editions: impl Iterator<Item = EditionState>) -> ItemStatus {
+    use EditionState::*;
+    use ItemStatus as Status;
+    let mut status = None;
+    for edition in editions {
+        status = Some(match (edition, status) {
+            (Checking, _) => return Status::Checking,
+            (Blocked, _) | (_, Some(Status::Blocked)) => Status::Blocked,
+            (Idle | Paused | Queued, _) | (_, Some(Status::Waiting)) => Status::Waiting,
+            (Checked, _) => Status::Checked,
+        });
     }
+    status.unwrap_or(Status::Waiting)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{EditionState::*, ItemStatus, item_status};
 
     #[test]
     fn active_work_precedes_blocked_then_waiting() {
-        let checks = [
-            Check::Checking,
-            Check::Waiting,
-            Check::Blocked,
-            Check::Missing,
-        ];
-        assert_eq!(item_status(&checks), ItemStatus::Checking);
-        assert_eq!(item_status(&checks[1..]), ItemStatus::Blocked);
+        let states = [Checking, Queued, Blocked, Checked];
+        assert_eq!(item_status(states.into_iter()), ItemStatus::Checking);
+        assert_eq!(item_status(states.into_iter().rev()), ItemStatus::Checking);
         assert_eq!(
-            item_status(&[Check::Waiting, Check::Missing]),
-            ItemStatus::Waiting
+            item_status(states[1..].iter().copied()),
+            ItemStatus::Blocked
         );
-        assert_eq!(item_status(&[]), ItemStatus::Waiting);
+        for state in [Idle, Paused, Queued] {
+            assert_eq!(
+                item_status([state, Checked].into_iter()),
+                ItemStatus::Waiting
+            );
+        }
+        assert_eq!(item_status([].into_iter()), ItemStatus::Waiting);
     }
 
     #[test]
-    fn review_and_missing_are_completed_checks() {
-        let review = Check::Assessed(Alignment::Review(ReviewReason::Sparse));
-        assert_eq!(item_status(&[review, Check::Missing]), ItemStatus::Checked);
+    fn all_editions_must_finish() {
+        assert_eq!(
+            item_status([Checked, Checked].into_iter()),
+            ItemStatus::Checked
+        );
     }
 }
