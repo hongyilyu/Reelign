@@ -50,7 +50,7 @@ fn moves(file: &Preview, shift: i64) -> bool {
 pub(super) fn legend(file: &Preview, shift: i64, fixable: bool) -> Div {
     let text = match moves(file, shift) {
         true if fixable => "Speech, the subtitles now, and after the fix.",
-        true => "Speech, the subtitles now, and at the right time.",
+        true => "Speech, the subtitles now, and as proposed.",
         false => "Speech and subtitles.",
     };
     div().mt_1().text_sm().text_color(rgb(SOFT)).child(text)

@@ -2,7 +2,7 @@ use std::{ffi::OsStr, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::{self, Script, Timed};
+use crate::text::{Timed, chinese};
 
 /// Independent subtitle requests. A tag in a file name is a hint, never proof of its language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -149,19 +149,13 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    pub fn new<'a>(name: Hint, cues: impl Iterator<Item = Timed<'a>> + Clone) -> Self {
-        let text = text::chinese(cues.clone());
-        // Japanese signs can look like Chinese, so a file named or written in another language
-        // only answers for Chinese if it has both.
-        let other = match name {
-            Hint::Unknown => matches!(text::script(cues), Script::Kana | Script::Hangul),
-            _ => !name.chinese(),
-        };
-        let both = text == Hint::Tagged(Target::Bilingual);
-        let text = if name == Hint::Forced || other && !both {
-            Hint::Other
-        } else {
-            text
+    pub fn new<'a>(name: Hint, cues: impl Iterator<Item = Timed<'a>>) -> Self {
+        // A file named in another language only answers for Chinese if it has both.
+        let text = match chinese(cues) {
+            _ if name == Hint::Forced => Hint::Other,
+            text @ Hint::Tagged(Target::Bilingual) => text,
+            text if name.chinese() || name == Hint::Unknown => text,
+            _ => Hint::Other,
         };
         Self { name, text }
     }

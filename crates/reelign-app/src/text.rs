@@ -33,9 +33,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Cow<'_, str>, Format)> {
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
     detector.feed(bytes, true);
     let text = match detector.guess(None, Utf8Detection::Deny) {
-        // GB18030 contains all of GBK.
-        found if found == GBK => strict(GB18030)?,
-        found if found == BIG5 => strict(BIG5)?,
+        found if found == GBK || found == BIG5 => strict(found)?,
         _ => return None,
     };
     // A Western file with a single symbol can pass for one Chinese character.
@@ -109,7 +107,8 @@ pub(crate) fn chinese<'a>(cues: impl Iterator<Item = Timed<'a>>) -> Hint {
     if count.chinese * 10 <= count.moments || count.kana + count.hangul > count.han * 2 {
         return Hint::Other;
     }
-    if count.han < ENOUGH {
+    // Signs in a Japanese film look like Chinese, but no dialogue does without these characters.
+    if count.han < ENOUGH || count.kana + count.hangul > count.everyday * 30 {
         return Hint::Chinese;
     }
     // Most of the text comes with a translation. Other languages share the letters.
@@ -142,6 +141,8 @@ struct Count {
     han: usize,
     simplified: usize,
     traditional: usize,
+    /// Everyday characters of Chinese that Japanese does not use.
+    everyday: usize,
     /// Times with text on screen, those with Chinese, and those with a translation of it.
     moments: usize,
     chinese: usize,
@@ -177,6 +178,7 @@ impl Count {
                 let mut characters = 0;
                 for c in line.chars().filter(|&c| han(c)) {
                     characters += 1;
+                    self.everyday += usize::from("你们們这這吗嗎吧呢么麼沒她很说說".contains(c));
                     match SETS[c as usize - FIRST_HAN] {
                         IN_GB2312 => self.simplified += 1,
                         IN_BIG5 => self.traditional += 1,
@@ -399,6 +401,11 @@ mod tests {
             (pairs(["Got it?", "", "", ""], "\n"), simplified),
             (pairs(spanish, "\n"), simplified),
             (pairs(pinyin, "\n"), simplified),
+            // An English text that shows Chinese now and then.
+            (
+                pairs(english, "\n") + &"\n\nDon't go any further.".repeat(8),
+                simplified,
+            ),
             // Signs in an English text.
             (
                 format!("停\n\n{}", "Don't go any further.\n\n".repeat(8)),

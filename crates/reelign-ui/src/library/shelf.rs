@@ -534,7 +534,7 @@ impl Shelf {
                     "The subtitle is stored separately. Check it before copying without a shift.".into()
                 }
                 Verdict::Fix(Change::Encode) => {
-                    "The timing fits, but some players can’t read the text format of this file. A new copy fixes that."
+                    "The timing fits, but some players can’t read this text format. A new copy fixes that."
                         .into()
                 }
                 Verdict::Missing => {
@@ -821,6 +821,15 @@ pub(super) fn label(result: &Outcome) -> String {
         format!("{label} (a guess)")
     } else {
         label.to_owned()
+    }
+}
+
+/// Only the text is in question, because the file plays already or is not on disk yet.
+pub(super) fn text_only(verdict: Verdict, online: bool) -> bool {
+    match verdict {
+        Verdict::Review(Doubt::Script) => true,
+        Verdict::Review(Doubt::Only { ready, .. }) => ready || online,
+        _ => false,
     }
 }
 

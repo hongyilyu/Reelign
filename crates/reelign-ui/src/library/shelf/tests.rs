@@ -685,6 +685,21 @@ fn another_form_of_chinese_reads_well_beside_other_languages_and_failures() {
 }
 
 #[test]
+fn a_text_can_be_accepted_at_once_if_there_is_nothing_to_open() {
+    let only = |ready| {
+        Verdict::Review(Doubt::Only {
+            found: Target::Traditional,
+            ready,
+        })
+    };
+    assert!(text_only(only(true), false));
+    assert!(text_only(only(false), true));
+    assert!(!text_only(only(false), false));
+    assert!(text_only(Verdict::Review(Doubt::Script), false));
+    assert!(!text_only(Verdict::Review(Doubt::ReadOnly), true));
+}
+
+#[test]
 fn a_copy_for_an_older_text_format_goes_where_players_will_use_it() {
     let encode = Verdict::Fix(Change::Encode);
     let mut taken = film(2, "Dog (2018)", encode);

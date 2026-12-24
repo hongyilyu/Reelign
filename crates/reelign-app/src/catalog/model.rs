@@ -504,7 +504,7 @@ impl Preview {
         Reading::new(self.origin.hint(video), self.timed())
     }
 
-    fn timed(&self) -> impl Iterator<Item = Timed<'_>> + Clone {
+    fn timed(&self) -> impl Iterator<Item = Timed<'_>> {
         self.cues
             .iter()
             .map(|line| (&line.original, line.text.as_str()))

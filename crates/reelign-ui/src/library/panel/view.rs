@@ -18,7 +18,7 @@ use crate::{
         map::group_name,
         shelf::{
             Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number,
-            open_search, plural, reasons, seconds, status, subject,
+            open_search, plural, reasons, seconds, status, subject, text_only,
         },
         summary::choice,
     },
@@ -274,9 +274,11 @@ impl Library {
         let case = decision.cases.iter().find(shown).copied();
         let case = case.unwrap_or(decision.cases[0]);
         let (item, edition) = (self.shelf.item(case), self.shelf.edition(case));
-        let language = self.shelf.language(case).map(|l| format!("{l}."));
-        let scope = join(&language.unwrap_or_default(), &self.scope(decision, item));
         let sentence = self.shelf.sentence(decision);
+        let language = self.shelf.language(case);
+        let language = language.filter(|name| !sentence.contains(name));
+        let language = language.map(|name| format!("{name}."));
+        let scope = join(&language.unwrap_or_default(), &self.scope(decision, item));
         let mut content = heading(self.shelf.title(decision), join(&scope, &sentence));
         if item.editions.len() > 1 && decision.cases.len() == 1 {
             content = content.child(soft(file_name(edition)).text_sm());
@@ -305,16 +307,16 @@ impl Library {
             .and_then(|target| edition.outcome(target))
             .map_or(&[][..], |outcome| &outcome.files);
         let evidence = self.evidence.as_ref();
-        let picked = evidence.and_then(|e| e.picked);
         let shift = evidence.map_or(0, |e| e.shift);
         let fixes = self.fixes(&decision.cases);
         match evidence.map(|e| &e.state) {
             Some(Loaded::Ready(inspection)) => {
-                let shown = picked.or_else(|| candidates.first().copied());
+                let shown = self.shown(case);
                 if candidates.len() > 1 && fixes.is_some() {
-                    content = content.child(file_choice(&inspection.files, candidates, shown, cx));
+                    let index = shown.map(|(index, _)| index);
+                    content = content.child(file_choice(&inspection.files, candidates, index, cx));
                 }
-                if let Some(file) = self.shown(case) {
+                if let Some((_, file)) = shown {
                     // The picture shows a shift, but not why a file without one needs a look.
                     let looks_fine = matches!(
                         case.problem,
@@ -563,11 +565,8 @@ impl Library {
             Problem::Result(_, verdict) => verdict,
         };
         let other_form = matches!(verdict, Verdict::Review(Doubt::Only { .. }));
-        // The file plays already, or there is no file, so only its text is in question.
-        let text_only = matches!(
-            verdict,
-            Verdict::Review(Doubt::Script | Doubt::Only { ready: true, .. })
-        ) || other_form && self.shown(case).is_some_and(|file| file.online);
+        let online_text = self.shown(case).is_some_and(|(_, file)| file.online);
+        let text_only = text_only(verdict, online_text);
         let recheck = text_only || other_form || unreadable || failed && !online;
         let retry = |row: Div| {
             row.when(online && (failed || other_form), |row| {
@@ -662,13 +661,14 @@ impl Library {
     }
 
     /// The file whose lines are on screen.
-    fn shown(&self, case: Case) -> Option<&Preview> {
+    fn shown(&self, case: Case) -> Option<(usize, &Preview)> {
         let evidence = self.evidence.as_ref()?;
         let Loaded::Ready(inspection) = &evidence.state else {
             return None;
         };
         let first = self.shelf.outcome(case)?.files.first().copied();
-        inspection.files.get(evidence.picked.or(first)?)
+        let index = evidence.picked.or(first)?;
+        Some((index, inspection.files.get(index)?))
     }
 
     fn disputed_candidate(&self, case: Case) -> Option<usize> {
@@ -711,7 +711,7 @@ impl Library {
                 };
                 format!(
                     "Your own {file} the name a player looks for, so {what} next to the video. \
-                     If that name is taken too, it saves to Reelign’s exports folder. Your files stay as they are."
+                     A copy whose name is taken too goes to Reelign’s exports folder. Your files stay as they are."
                 )
             }
             (Save::Alternate, _) => {

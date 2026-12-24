@@ -17,7 +17,8 @@ const TRADITIONAL: &str = "你說什麼？我們還沒準備好。";
 const BOTH: &str = "你说什么？我们还没准备好。\nWhat did you say? We are not ready yet.";
 const UNCLEAR: &str = "你好。";
 const JAPANESE: &str = "東京都知事選挙に立候補する。";
-const STATIONS: &str = "東京駅南口\n東京で降ります。\n到着予定時刻\n到着が遅れます。";
+const DUAL: &str = "何を言っているの？\n你说什么？\nまだ準備ができていない。\n我们还没准备好。";
+const STATIONS: &str = "東京駅南口\n東京で降ります。\n東京電車乗場\n電車が遅れます。";
 
 fn written(suffix: &str, alignment: Alignment, text: &str) -> Candidate {
     file(suffix, Ok(assessment(alignment, text)))
@@ -100,7 +101,11 @@ fn other_languages_still_go_by_the_name() -> Result<(), String> {
         ("srt", JAPANESE, Japanese, InSync),
         ("srt", JAPANESE, Traditional, Missing),
         // Signs without kana look like Traditional Chinese.
-        ("srt", STATIONS, Traditional, Missing),
+        ("srt", STATIONS, Traditional, UNSURE),
+        // Many releases show each line in both languages.
+        ("srt", DUAL, Simplified, InSync),
+        ("jpsc.srt", DUAL, Simplified, InSync),
+        ("srt", DUAL, Japanese, InSync),
         ("srt", STATIONS, Japanese, InSync),
         ("fr.srt", SIMPLIFIED, Simplified, Missing),
         ("fr.srt", "Fermez la porte.", French, InSync),
