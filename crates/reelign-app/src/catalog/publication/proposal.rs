@@ -108,12 +108,12 @@ impl Preview {
                 .and_then(|time| u32::try_from(time).ok())
                 .ok_or(Error::Invalid("This shift moves a line outside the video."))
         };
-        for range in self
-            .cues
-            .iter_mut()
-            .filter_map(|line| line.proposed.as_mut())
-        {
-            *range = shifted(range.start)?..shifted(range.end)?;
+        let times = self.cues.iter_mut().map(|line| line.proposed.as_mut());
+        for (i, range) in times.flatten().enumerate() {
+            // Lines from before the video already wait at its start, a millisecond apart.
+            if ms > 0 || range.start as usize > i {
+                *range = shifted(range.start)?..shifted(range.end)?;
+            }
         }
         if matches!(self.proposal, Proposal::Unchanged | Proposal::Encoded) {
             self.proposal = Proposal::Offset;

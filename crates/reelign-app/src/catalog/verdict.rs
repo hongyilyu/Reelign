@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::{
-    model::{Doubt, Preview, Verdict},
+    model::{Doubt, Line, Preview, Verdict},
     publication::{Proposal, Provenance},
     targets::{Hint, Reading, Target},
 };
@@ -237,18 +237,23 @@ fn expected(target: Target) -> Script {
     }
 }
 
+/// Copies of one text with different delays end up a few milliseconds apart, and further next to
+/// a cut. Then either one will do.
 fn same_result(a: &Preview, b: &Preview) -> bool {
+    let near = |(a, b): &(&Line, &Line)| match (&a.proposed, &b.proposed) {
+        (Some(a), Some(b)) => a.start.abs_diff(b.start) <= 700,
+        _ => false,
+    };
+    let lines = || a.cues.iter().zip(&b.cues);
     a.cues.len() == b.cues.len()
-        && a.cues
-            .iter()
-            .zip(&b.cues)
-            .all(|(a, b)| a.proposed == b.proposed && a.text == b.text)
+        && lines().all(|(a, b)| a.text == b.text)
+        && lines().filter(near).count() * 10 >= a.cues.len() * 9
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Change, Line};
+    use crate::Change;
 
     const VIDEO: &str = "/tv/Harbor.S02E01.mkv";
 

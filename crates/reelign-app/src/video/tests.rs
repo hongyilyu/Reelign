@@ -11,6 +11,8 @@ fn silence_never_supplies_timing() -> Result<(), String> {
         .map(|i| i * 3000..i * 3000 + 1000 + i * 30)
         .collect();
     assert_eq!(track.assess(&lines), Err(ReviewReason::WeakSpeech));
+    // One value for every 32 ms, also from one minute to the next.
+    assert_eq!(track.levels().len(), 700);
     assert_eq!(
         detect(&[][..])?.assess(&lines),
         Err(ReviewReason::WeakSpeech)

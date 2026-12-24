@@ -1,6 +1,6 @@
 //! A file or source that fails can only affect the languages it could have supplied.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, ops::Range, path::Path};
 
 use super::super::Checked;
 use super::*;
@@ -10,7 +10,7 @@ use crate::{
     services::{Failure, Lookup, Outcome as Found, Report, Source},
 };
 use Verdict::{Blocked, InSync, Missing};
-use reelign_core::SpeechFit;
+use reelign_core::{STEP_MS, SpeechFit, SpeechTrack};
 
 pub(super) const VIDEO: &str = "/films/Film (2025).mkv";
 pub(super) const FITS: Alignment = Alignment::Unchanged;
@@ -371,6 +371,67 @@ fn parts_with_different_shifts_are_one_fix_without_ai() -> Result<(), String> {
     };
     let checked = check(vec![embedded], &[Target::English], Report::default())?;
     assert_eq!(verdicts(&checked), [LOOK]);
+    Ok(())
+}
+
+/// The matcher works in steps, so two delays never lead to exactly the same times.
+#[test]
+fn copies_of_one_text_need_no_choice_whatever_their_delay() -> Result<(), String> {
+    let mut random = 53438128u64;
+    let mut end = 8_000;
+    let mut line = |_| {
+        random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let start = end + 200 + (random >> 32) as u32 % 3_850;
+        end = start + 720 + (random >> 48) as u32 % 2_070;
+        start..end
+    };
+    let lines: Vec<_> = (0..400).map(&mut line).collect();
+    let steps = lines[399].end / STEP_MS + 100;
+    // The voice starts a quarter of a second after the line comes up.
+    let voice = |step: u32| {
+        let ms = step * STEP_MS;
+        let next = lines.partition_point(|line| line.end <= ms);
+        f32::from(u8::from(
+            lines.get(next).is_some_and(|l| l.start + 250 <= ms),
+        ))
+    };
+    let track = SpeechTrack::new((0..steps).map(voice).collect());
+    let late = |name: &str, delay: u32, cut: u32, words: &str| {
+        let time = |(i, line): (usize, &Range<u32>)| {
+            let delay = delay + if i < 200 { 0 } else { cut };
+            line.start + delay..line.end + delay
+        };
+        let times: Vec<_> = lines.iter().enumerate().map(time).collect();
+        let timing = track.assess(&times).map(Evidence::Speech);
+        let cue = |timing| reelign_core::Cue {
+            timing,
+            text: words.into(),
+        };
+        let cues = times.into_iter().map(cue).collect();
+        let assessment = Assessment {
+            timing,
+            cues,
+            ..assessment(FITS, words)
+        };
+        file(name, Ok(assessment))
+    };
+    let words = "Close the door, please.";
+    for cut in [0, 4_000] {
+        for (delay, other, choice) in [
+            (1_600, words, false),
+            (5_010, words, false),
+            (5_010, "Please close the door.", true),
+        ] {
+            let files = vec![
+                late("en.srt", 1_500, cut, words),
+                late("web.en.srt", delay, cut, other),
+            ];
+            let checked = check(files, &[Target::English], Report::default())?;
+            let verdict = &checked.results[0].verdict;
+            assert_eq!(*verdict == Verdict::Review(Doubt::Choice), choice);
+            assert_eq!(matches!(verdict, Verdict::Fix(_)), !choice);
+        }
+    }
     Ok(())
 }
 

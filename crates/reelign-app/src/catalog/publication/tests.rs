@@ -119,6 +119,32 @@ fn save(approval: Approval) -> Command {
     Command::Publish(vec![reviewed(approval)])
 }
 
+#[test]
+fn lines_from_before_the_video_do_not_block_an_earlier_shift() -> Result<(), Error> {
+    let line = |start: u32, end: u32| Line {
+        original: 0..1,
+        proposed: Some(start..end),
+        text: String::new(),
+    };
+    let mut file = Preview {
+        online: false,
+        source: String::new(),
+        detail: String::new(),
+        proposal: Proposal::Matched,
+        origin: Provenance::Unknown,
+        approval: None,
+        cues: vec![line(0, 1), line(1, 301), line(5_000, 6_000)],
+    };
+    file.shift(-1_000)?;
+    let starts = |file: &Preview| -> Vec<_> {
+        let times = file.cues.iter().filter_map(|line| line.proposed.as_ref());
+        times.map(|time| time.start).collect()
+    };
+    assert_eq!(starts(&file), [0, 1, 4_000]);
+    assert!(file.shift(-4_001).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn reviewed_replacement_restores_exact_backup_and_rescan_is_idempotent() -> Result<(), Error>
 {

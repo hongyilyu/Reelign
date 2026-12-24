@@ -733,7 +733,7 @@ pub(super) fn summarize(
                 "Speed {:.6}× · {offset_ms:+} ms",
                 scale_ppm as f64 / 1_000_000.0
             ),
-            Alignment::Parts => "Parts need different shifts".into(),
+            Alignment::Parts => "Parts are off by different amounts".into(),
             Alignment::Review(reason) => reason.to_string(),
         };
         let mut detail = format!("{language} · {timing}");

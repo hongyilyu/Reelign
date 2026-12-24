@@ -26,11 +26,11 @@ Each title has four eligible writes. They cover an unchanged separate track, a u
 | Incorrect automatic saves | 0 of 24 | 0 of 24 |
 | Left playable tracks alone | 6 of 78 | 6 of 78 |
 | Sent to review | 48 of 78 (61.5%) | 48 of 78 (61.5%) |
-| Absolute error over 2,592 saved boundaries per set | Median 1 ms, p95 10 ms, maximum 10 ms | Median 2 ms, p95 11 ms, maximum 12 ms |
+| Absolute error over 2,592 saved boundaries per set | Median 4 ms, p95 10 ms, maximum 10 ms | Median 4 ms, p95 10 ms, maximum 10 ms |
 
 ### Additional Linux timing experiments
 
-Two one-time diagnostics used synthetic masks without writing any files. With the integrated engine, speech alone would have admitted 73 of 144 edits across a long silence and 38 of 144 short edits. One 120 ms short edit would have left a 110 ms error. The earlier engine admitted 103 and 38 respectively. These are potential decisions on deliberately adversarial data.
+Two one-time diagnostics used synthetic masks without writing any files. They tested the engine before the current speech matcher. With it, speech alone would have admitted 73 of 144 edits across a long silence and 38 of 144 short edits. One 120 ms short edit would have left a 110 ms error. The earlier engine admitted 103 and 38 respectively. These are potential decisions on deliberately adversarial data.
 
 A separate set of eight titles tested the guide requirement against 64 clean and 432 edited inputs, including 1–3 and 4–6 line changes and cuts across silence. The ideal guide selected 40 of 64 eligible inputs (62.5%) and none of the 432 edits. It sent 456 of 496 to review, including all 24 speed changes across silence. Across 4,320 selected boundaries the median error was 10 ms, p95 was 11 ms and the maximum was 12 ms. These are timing predictions with a truth-derived guide. No automatic files were saved in either diagnostic. The in-repository regression exercises the guide veto with four close speech fits.
 
@@ -40,7 +40,7 @@ The generated spoken-video and 30-episode worker checks use the [development com
 
 A disposable reconstruction of a migration 6 catalog with the old preview format retained the 36 cues after migration 7. A new check was needed before export.
 
-On a private Linux display, Tab and Return opened review, cancelled it, confirmed a second attempt and undid the copy. Escape returned to the edition. A local test hook held the scan at directory enumeration. Undo and replacement confirmation stayed disabled. **Cancel all** paused a queued check while the scan remained blocked. Undo worked again after the scan finished. The publication suite also checks that an interrupted replacement protects the previous record until verification, and that a shift or speed change mapping a cue below zero remains inspection-only.
+On a private Linux display, Tab and Return opened review, cancelled it, confirmed a second attempt and undid the copy. Escape returned to the edition. A local test hook held the scan at directory enumeration. Undo and replacement confirmation stayed disabled. **Cancel all** paused a queued check while the scan remained blocked. Undo worked again after the scan finished. The publication suite also checks that an interrupted replacement protects the previous record until verification, and that a shift or speed change taken from another subtitle remains inspection-only if it maps a cue below zero. If the speech confirms the file, such a line moves to the start instead.
 
 The combined backend passed five private process-kill checks around staging, installation, backup, replacement and undo. A separate manual Linux bind mount in a private namespace changed the mount ID on a local fixture. A stale selection could not save and Undo could still verify the original file. The repeatable test `mount_ids_fence_new_writes_but_do_not_prevent_owned_file_recovery` changes stored identifiers. Two further manual runs injected Linux error 95 at the ownership marker or the no-replace rename. Each produced a local export that Undo could remove. The suite also removes a saved file and recreates it, tests cleanup with a missing video, and changes the proposed bytes after an offline Undo and reconnect.
 

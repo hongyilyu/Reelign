@@ -3,15 +3,21 @@ use std::ops::Range;
 
 /// Lines of varying length, a few seconds apart.
 fn dialogue(count: u32) -> Vec<Range<u32>> {
-    let mut state = 53438128u64;
-    let mut next = |max: u32| {
+    scene(count, 8_000, 3_850, &mut random(53438128))
+}
+
+fn random(mut state: u64) -> impl FnMut(u32) -> u32 {
+    move |max| {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
         ((state >> 32) as u32) % max
-    };
-    let mut end = 8_000;
+    }
+}
+
+fn scene(count: u32, from: u32, pause: u32, mut next: impl FnMut(u32) -> u32) -> Vec<Range<u32>> {
+    let mut end = from;
     (0..count)
         .map(|_| {
-            let start = end + 200 + next(3_850);
+            let start = end + 200 + next(pause);
             end = start + 720 + next(2_070);
             start..end
         })
@@ -91,6 +97,20 @@ fn a_file_that_fits_keeps_its_exact_times() -> Result<(), ReviewReason> {
     }
     let fit = audio.assess(&retime(&lines, |ms| ms + 900))?;
     assert!(matches!(fit.alignment, Alignment::Offset(_)));
+    let later = |first: u32, rest: u32| {
+        let mut later = retime(&lines, |ms| ms + first);
+        later[240..].clone_from_slice(&retime(&lines[240..], |ms| ms + rest));
+        audio.assess(&later)
+    };
+    // Most lines fit, but the rest are too late.
+    let fit = later(600, 1_250)?;
+    assert_eq!(fit.alignment, Alignment::Parts);
+    assert_eq!(wrong(&fit, &lines, 100), 0);
+    // Small differences don't need a shift of their own.
+    assert!(matches!(
+        later(2_000, 2_350)?.alignment,
+        Alignment::Offset(_)
+    ));
     Ok(())
 }
 
@@ -122,6 +142,25 @@ fn follows_cuts_to_the_line() -> Result<(), ReviewReason> {
 }
 
 #[test]
+fn lines_of_a_scene_that_the_film_lacks_give_way() -> Result<(), ReviewReason> {
+    let lines = dialogue(600);
+    let audio = speech(&lines, 2_600_000);
+    for (extra, at) in [(10, 150), (60, 150), (60, 450)] {
+        let missing = scene(extra, lines[at - 1].end, 3_850, random(17));
+        let longer = missing[missing.len() - 1].end - lines[at - 1].end;
+        let mut shown = lines[..at].to_vec();
+        shown.extend(missing);
+        shown.extend(retime(&lines[at..], |ms| ms + longer));
+        let mut fit = audio.assess(&shown)?;
+        assert_eq!(fit.alignment, Alignment::Parts);
+        assert!(fit.times.is_sorted_by_key(|line| line.start));
+        fit.times.drain(at..at + extra as usize);
+        assert!(wrong(&fit, &lines, 700) <= 2, "{extra} {at}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_hidden_cut_at_an_end_is_never_accepted() {
     let lines = dialogue(400);
     // The last minutes are too loud to hear anyone.
@@ -142,6 +181,54 @@ fn a_hidden_cut_at_an_end_is_never_accepted() {
 }
 
 #[test]
+fn every_part_has_to_show_enough_and_a_cut_has_its_price() {
+    let lines = dialogue(400);
+    // Of the last tenth, only some lines can be heard.
+    let last = |heard: usize, cut: u32| {
+        let mut spoken = lines[..360].to_vec();
+        spoken.extend((0..heard).map(|i| lines[360 + i * 40 / heard].clone()));
+        let mut shown = lines.clone();
+        shown[360..].clone_from_slice(&retime(&lines[360..], |ms| ms + cut));
+        speech(&spoken, 2_000_000).assess(&shown)
+    };
+    assert_eq!(last(11, 0), Err(ReviewReason::SpeechMismatch));
+    assert!(last(12, 0).is_ok());
+    assert_eq!(last(12, 3_000), Err(ReviewReason::SpeechMismatch));
+    assert!(last(18, 3_000).is_ok());
+}
+
+#[test]
+fn uneven_lines_do_not_mean_another_speed() -> Result<(), ReviewReason> {
+    for seed in [4, 22, 31] {
+        let mut next = random(seed);
+        let lines = scene(120, 8_000, 3_850, &mut next);
+        let mut uneven = retime(&lines, |ms| ms + 2_000);
+        for line in &mut uneven {
+            let late = next(500);
+            *line = line.start + late..line.end + late;
+        }
+        uneven.sort_by_key(|line| line.start);
+        let fit = speech(&lines, 700_000).assess(&uneven)?;
+        assert!(matches!(fit.alignment, Alignment::Offset(_)), "{seed}");
+    }
+    Ok(())
+}
+
+#[test]
+fn another_file_is_rejected_even_if_everyone_talks_in_the_same_scenes() {
+    let film = |seed: u64| -> Vec<_> {
+        let scene = |i: u32| scene(40, 10_000 + i * 300_000, 1_000, random(seed + u64::from(i)));
+        (0..12).flat_map(scene).collect()
+    };
+    let audio = speech(&film(5), 3_700_000);
+    assert!(audio.assess(&film(5)).is_ok());
+    for seed in 1..10 {
+        let other = audio.assess(&film(1_000 * seed));
+        assert_eq!(other, Err(ReviewReason::SpeechMismatch), "{seed}");
+    }
+}
+
+#[test]
 fn rejects_other_dialogue_silence_and_files_without_enough_lines() {
     let lines = dialogue(400);
     let audio = speech(&lines, 2_000_000);
@@ -154,7 +241,7 @@ fn rejects_other_dialogue_silence_and_files_without_enough_lines() {
     ] {
         assert_eq!(audio.assess(&candidate), Err(ReviewReason::SpeechMismatch));
     }
-    assert_eq!(audio.assess(&lines[..9]), Err(ReviewReason::WeakSpeech));
+    assert_eq!(audio.assess(&lines[..29]), Err(ReviewReason::WeakSpeech));
     let backwards = [2_000..3_000, 1_000..1_500];
     let backwards = audio.assess(&backwards);
     assert_eq!(backwards, Err(ReviewReason::InvalidTimeline));
