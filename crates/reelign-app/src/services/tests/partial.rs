@@ -85,7 +85,7 @@ async fn a_fix_is_saved_while_the_file_for_another_language_is_unreadable() -> T
             Some(Problem::Result(Target::Simplified, LATE))
         );
         assert!(problems.eq(open));
-        assert!(matches!(&edition.results[0].gap, Some(Gap::File(r)) if r.contains("en.srt")));
+        assert!(matches!(&edition.results[0].gaps[..], [Gap::File(r)] if r.contains("en.srt")));
         assert!(save(edition, Target::English).is_err());
         let saved = execute(save(edition, Target::Simplified)?).await?;
         let truth: Vec<(u32, u32)> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
@@ -113,7 +113,7 @@ async fn a_fix_is_saved_while_the_file_for_another_language_is_unreadable() -> T
         run_pending(sources).await?;
         let repaired = execute(Command::List).await?;
         assert_eq!(verdicts(episode(&repaired)), [LATE, LATE, Verdict::Missing]);
-        assert!(episode(&repaired).results.iter().all(|r| r.gap.is_none()));
+        assert!(episode(&repaired).results.iter().all(|r| r.gaps.is_empty()));
         Ok(())
     })
     .await
@@ -159,8 +159,8 @@ async fn searches_for_two_languages_fail_and_recover_on_their_own() -> Test {
         let first = search(Target::English).await?;
         assert_eq!(verdicts(episode(&first)), [LATE, Verdict::Missing]);
         assert!(matches!(
-            episode(&first).results[0].gap,
-            Some(Gap::Search(_))
+            episode(&first).results[0].gaps[..],
+            [Gap::Search(_)]
         ));
         assert_eq!(server.requests().len(), 4);
         // A search for French asks both sources and leaves English as it was.
@@ -170,7 +170,7 @@ async fn searches_for_two_languages_fail_and_recover_on_their_own() -> Test {
         // A retry for English only asks the source that failed.
         let third = search(Target::English).await?;
         assert_eq!(verdicts(episode(&third)), [LATE, Verdict::Missing]);
-        assert!(episode(&third).results.iter().all(|r| r.gap.is_none()));
+        assert!(episode(&third).results.iter().all(|r| r.gaps.is_empty()));
         assert_eq!(server.requests().len(), 7);
         let files = inspect(id).await?.files;
         assert_eq!(files.len(), 1);

@@ -331,7 +331,7 @@ pub struct Outcome {
     pub downloaded: bool,
     /// What the check could not cover for this language. It could change the result.
     #[serde(default)]
-    pub gap: Option<Gap>,
+    pub gaps: Vec<Gap>,
     /// Evidence or reason for the result.
     pub detail: String,
 }
@@ -367,7 +367,7 @@ pub enum Verdict {
     Review(Doubt),
     /// Search completed without a candidate.
     Missing,
-    /// No candidate, but the check has a gap that could have held one.
+    /// No candidate, but the check has gaps that could have held one.
     Blocked,
 }
 

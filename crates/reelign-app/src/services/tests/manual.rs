@@ -161,6 +161,10 @@ async fn one_online_request_uses_folder_identity_and_only_the_chosen_language() 
         run_pending(sources()?).await?;
         assert_eq!(server.requests().len(), 5);
         assert!(!output.exists());
+        // A local check cannot repeat the search, so it cannot call English missing.
+        let local = execute(Command::List).await?;
+        let results = &local.items[0].editions[0].results;
+        assert!(results.iter().map(|r| r.verdict).eq(expected));
         Ok(())
     })
     .await

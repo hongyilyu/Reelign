@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     num::NonZeroU16,
     path::{Path, PathBuf},
     sync::Arc,
@@ -28,7 +29,6 @@ use super::{
 };
 use crate::{
     Alignment, Comparison, Evidence, Origin,
-    comparison::OneTime,
     discovery::Name,
     services::{self, LibrarySources, Lookup},
     video,
@@ -298,8 +298,11 @@ impl CheckEdition {
                 .map_err(std::io::Error::other)?,
             open_searches: previous
                 .into_iter()
-                .filter_map(|result| Some((result.target, result.gap?)))
-                .filter(|(_, gap)| !matches!(gap, Gap::File(_)))
+                .filter(|_| sources.configured())
+                .map(|mut result| {
+                    result.gaps.retain(|gap| !matches!(gap, Gap::File(_)));
+                    (result.target, result.gaps)
+                })
                 .collect(),
             video,
             stamp: row.try_get("fingerprint")?,
@@ -471,8 +474,8 @@ struct Source {
     lookup: Option<Lookup>,
     retry: Option<Vec<u8>>,
     request: Option<services::SearchRequest>,
-    /// From the last check, for the languages a one-time search does not ask for.
-    open_searches: Vec<(Target, Gap)>,
+    /// What the last search for each language left open.
+    open_searches: BTreeMap<Target, Vec<Gap>>,
     video: PathBuf,
     stamp: Vec<u8>,
 }
@@ -577,18 +580,23 @@ async fn compare(
     let search = search
         .run(&languages, super::publication::sha256(&inputs), retry)
         .await;
-    let one_time = requested.map(|target| OneTime {
-        target,
-        others: source.open_searches.clone(),
-    });
+    // A check that does not search for a language says nothing about its last search.
+    let asked = |target| requested.map_or(!search.attempts.is_empty(), |only| only == target);
+    let kept: BTreeMap<_, _> = targets
+        .iter()
+        .filter(|&&target| !asked(target))
+        .map(|&target| {
+            let gaps = source.open_searches.get(&target);
+            (target, gaps.cloned().unwrap_or_default())
+        })
+        .collect();
     let analysis = video::analyze_if_needed(video, &search).await;
     let selected = targets.to_vec();
     let lookup = source.lookup.clone();
     let mut report = tokio::task::spawn_blocking(move || match analysis {
         Ok(mut batch) => {
             batch.attach(search);
-            batch.one_time = one_time;
-            summarize(batch, audio, &selected, stamp, lookup.as_ref())
+            summarize(batch, audio, &selected, stamp, lookup.as_ref(), &kept)
         }
         Err(error) if !search.attempts.is_empty() => Ok(Report {
             revision: None,
@@ -626,6 +634,7 @@ pub(super) fn summarize(
     targets: &[Target],
     stamp: Vec<u8>,
     identity: Option<&Lookup>,
+    kept: &BTreeMap<Target, Vec<Gap>>,
 ) -> Result<Report, String> {
     let speech = batch.speech_levels();
     let mut previews = vec![];
@@ -728,6 +737,14 @@ pub(super) fn summarize(
         let local = file.origin == Origin::File;
         let playable = matches!(file.origin, Origin::Embedded(_))
             || (local && beside_video(&batch.reference, &file.path));
+        if assessment.script.is_some()
+            && alignment == Alignment::Unchanged
+            && conflict.is_none()
+            && !playable
+        {
+            detail =
+                format!("{language} · The timing fits, but players only look beside the video.");
+        }
         let cues = assessment
             .cues
             .iter()
@@ -802,15 +819,22 @@ pub(super) fn summarize(
             let video = &batch.reference;
             let (verdict, files) = judge(video, target, &previews, &tags, identity.is_some());
             let settled = matches!(verdict, Verdict::InSync | Verdict::Fix(_));
-            let gap = unreadable
+            let mut gaps: Vec<_> = unreadable
                 .iter()
-                .find(|(hint, _)| !settled && target.rank(hint).is_some())
+                .filter(|(hint, _)| !settled && target.rank(hint).is_some())
                 .map(|(_, reason)| Gap::File(reason.clone()))
-                .or_else(|| batch.search_gap(target));
+                .collect();
+            match kept.get(&target) {
+                // Nobody has to repeat an old search for a language that is fine now.
+                Some(_) if verdict == Verdict::InSync => {}
+                Some(earlier) => gaps.extend_from_slice(earlier),
+                None => gaps.extend(batch.report.gap(target)),
+            }
             let Some(&first) = files.first() else {
-                let (verdict, detail) = match gap {
-                    Some(_) => (Verdict::Blocked, "No other matching subtitle"),
-                    None => (verdict, "No matching subtitle"),
+                let (verdict, detail) = if gaps.is_empty() {
+                    (verdict, "No matching subtitle")
+                } else {
+                    (Verdict::Blocked, "Nothing found so far")
                 };
                 return Outcome {
                     target,
@@ -818,10 +842,11 @@ pub(super) fn summarize(
                     files,
                     name_taken: false,
                     downloaded: false,
-                    gap,
+                    gaps,
                     detail: detail.into(),
                 };
             };
+            gaps.retain(|gap| !matches!(gap, Gap::Listing(_)));
             let selected = &previews[first];
             let name = selected
                 .origin
@@ -833,7 +858,7 @@ pub(super) fn summarize(
                 target,
                 verdict,
                 downloaded: files.iter().any(|&i| previews[i].downloaded()),
-                gap: gap.filter(|gap| !matches!(gap, Gap::Listing(_))),
+                gaps,
                 files,
                 name_taken: previews
                     .iter()
@@ -848,7 +873,7 @@ pub(super) fn summarize(
             }
         })
         .collect();
-    let keep_retry = if results.iter().any(|result| result.gap.is_some()) {
+    let keep_retry = if results.iter().any(|result| !result.gaps.is_empty()) {
         batch.report.forget_answers();
         source_summary.is_some()
     } else {

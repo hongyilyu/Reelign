@@ -321,6 +321,7 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
         &[Target::English, Target::French],
         vec![],
         None,
+        &Default::default(),
     )?;
     let evidence = report.evidence?;
     let verdicts: Vec<_> = evidence.results.iter().map(|r| r.verdict).collect();
@@ -342,7 +343,7 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
         lookup: None,
         retry: None,
         request: None,
-        open_searches: vec![],
+        open_searches: Default::default(),
         stamp: inputs::current(&video)?.stamp,
         video,
     };
@@ -387,7 +388,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
         lookup: super::identity(&video, "Show".into(), Some(1), Some(2), false),
         retry: None,
         request: None,
-        open_searches: vec![],
+        open_searches: Default::default(),
         stamp: inputs.stamp,
         video,
     };
@@ -578,10 +579,17 @@ fn listings_and_incomplete_sources_cannot_prove_a_missing_target()
         let empty = matches!(result, Ok(Remote::Empty));
         let mut batch = crate::Comparison::empty("Film.mp4".into());
         batch.report.record(Source::PlexSearch, "en", result);
-        let report = summarize(batch, "audio".into(), &[Target::English], vec![], None)?;
+        let report = summarize(
+            batch,
+            "audio".into(),
+            &[Target::English],
+            vec![],
+            None,
+            &Default::default(),
+        )?;
         let evidence = report.evidence?;
         assert!(evidence.previews.is_empty());
-        assert_eq!(evidence.results[0].gap.is_some(), !empty);
+        assert_eq!(evidence.results[0].gaps.is_empty(), empty);
         assert_eq!(
             evidence.results[0].verdict,
             if empty {
@@ -608,7 +616,14 @@ fn listings_block_only_the_requested_languages_without_usable_text()
         batch
             .report
             .record(Source::PlexSearch, lang, Ok(Remote::Listings(1)));
-        let report = summarize(batch, "audio".into(), &[target], vec![], None)?;
+        let report = summarize(
+            batch,
+            "audio".into(),
+            &[target],
+            vec![],
+            None,
+            &Default::default(),
+        )?;
         assert_eq!(report.source_retry.is_some(), blocked);
         assert_eq!(
             report.evidence?.results[0].verdict,
@@ -866,7 +881,7 @@ async fn waiting_longer_than_the_active_budget_still_allows_comparison()
             lookup: super::Lookup::from_title("Harbor", Some((1, 1))),
             retry: None,
             request: None,
-            open_searches: vec![],
+            open_searches: Default::default(),
             stamp: super::inputs::current(&video)?.stamp,
             video,
         };
@@ -928,7 +943,7 @@ async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() ->
             files: vec![],
             name_taken: false,
             downloaded: false,
-            gap: None,
+            gaps: vec![],
             detail: String::new(),
         }])?;
         db::query!("UPDATE editions SET state='done', results={results} WHERE id={first}")

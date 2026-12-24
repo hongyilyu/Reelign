@@ -17,7 +17,7 @@ use crate::{
         map::group_name,
         shelf::{
             Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number, plural,
-            seconds, status, subject,
+            reasons, seconds, status, subject,
         },
         summary::choice,
     },
@@ -278,6 +278,11 @@ impl Library {
         if item.editions.len() > 1 && decision.cases.len() == 1 {
             content = content.child(soft(file_name(edition)).text_sm());
         }
+        // The sentence gives them if they are the problem.
+        let gaps = self.shelf.gaps(case);
+        if !gaps.is_empty() && !matches!(case.problem, Problem::Result(_, Verdict::Blocked)) {
+            content = content.child(soft(reasons(gaps)).mt_2());
+        }
         let candidates = case
             .problem
             .target()
@@ -453,8 +458,9 @@ impl Library {
         };
         let again = || check(primary(ANSWER, "Check again"));
         let online = self.backend.has_sources();
-        let gap = self.shelf.gap(case);
-        let failed = gap.is_some_and(|gap| !matches!(gap, Gap::File(_)));
+        let gaps = self.shelf.gaps(case);
+        let unreadable = gaps.iter().any(|gap| matches!(gap, Gap::File(_)));
+        let failed = gaps.iter().any(|gap| !matches!(gap, Gap::File(_)));
         let mut label = if failed {
             "Retry online"
         } else {
@@ -535,13 +541,14 @@ impl Library {
             }
             Problem::Result(_, verdict) => verdict,
         };
-        let retry = gap.map(|_| {
-            if failed && online {
-                search(quiet("search", label))
-            } else {
-                check(quiet("check-again", "Check again"))
-            }
-        });
+        let retry = |row: Div| {
+            row.when(unreadable || failed && !online, |row| {
+                row.child(check(quiet("check-again", "Check again")))
+            })
+            .when(failed && online, |row| {
+                row.child(search(quiet("search", label)))
+            })
+        };
         let savable = matches!(
             verdict,
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut)
@@ -555,7 +562,7 @@ impl Library {
                     view.read_video(path.clone(), cx);
                     cx.notify();
                 }));
-            return row
+            let row = row
                 .when_some(self.disputed_candidate(case), |row, index| {
                     let name = file_name(edition);
                     let id = edition.id;
@@ -568,8 +575,8 @@ impl Library {
                     ))
                 })
                 .child(open)
-                .child(leave("Leave as is"))
-                .children(retry);
+                .child(leave("Leave as is"));
+            return retry(row);
         }
         if self.workflow().is_none() {
             return row
@@ -588,7 +595,7 @@ impl Library {
             return row.child(again()).child(leave("Leave as is"));
         };
         let shift = fixes[0].1.shift_ms;
-        let label = match (verdict, fixes.len()) {
+        let answer = match (verdict, fixes.len()) {
             (Verdict::Review(Doubt::Choice), _) => "Use this file".into(),
             (Verdict::Review(_), _) => "Save a fixed copy".into(),
             (Verdict::Fix(Change::Copy), 1) if shift == 0 => "Copy".into(),
@@ -599,25 +606,26 @@ impl Library {
         let evidence = self.evidence.as_ref();
         let adjustable =
             evidence.is_some_and(|e| matches!(e.state, Loaded::Ready(_)) && !e.adjusting);
-        row.child(
-            self.folder_action(primary(ANSWER, label), cx, move |view, _, cx| {
-                view.publish(fixes.clone(), cx)
-            }),
-        )
-        .child(leave("Leave as is"))
-        .when(adjustable, |row| {
-            row.child(
-                quiet("adjust", "Adjust")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(evidence) = &mut view.evidence {
-                            evidence.adjusting = true;
-                            cx.notify();
-                        }
-                    })),
+        let row = row
+            .child(
+                self.folder_action(primary(ANSWER, answer), cx, move |view, _, cx| {
+                    view.publish(fixes.clone(), cx)
+                }),
             )
-        })
-        .children(retry)
+            .child(leave("Leave as is"))
+            .when(adjustable, |row| {
+                row.child(
+                    quiet("adjust", "Adjust")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(evidence) = &mut view.evidence {
+                                evidence.adjusting = true;
+                                cx.notify();
+                            }
+                        })),
+                )
+            });
+        retry(row)
     }
 
     fn disputed_candidate(&self, case: Case) -> Option<usize> {
@@ -700,16 +708,16 @@ impl Library {
                     .mt_2(),
             );
         }
-        let mut found = item
+        let mut fine = item
             .editions
             .iter()
             .filter(|e| e.wanted())
             .flat_map(|e| &e.results)
-            .filter(|r| r.verdict != Verdict::Blocked);
+            .filter(|r| r.verdict == Verdict::InSync);
         if state == Mark::Fine
-            && let Some(gap) = found.find_map(|r| r.gap.as_ref())
+            && let Some(result) = fine.find(|r| !r.gaps.is_empty())
         {
-            content = content.child(soft(gap.reason().to_owned()).mt_2());
+            content = content.child(soft(reasons(&result.gaps)).mt_2());
         }
         if let Some(evidence) = &self.evidence
             && let Loaded::Ready(inspection) = &evidence.state

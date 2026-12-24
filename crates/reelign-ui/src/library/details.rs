@@ -136,7 +136,7 @@ impl Library {
                 EditionState::Queued => ("Waiting", SOFT),
                 EditionState::Paused => ("Paused", SOFT),
                 EditionState::Checking => ("Checking", INK),
-                EditionState::Blocked => ("Couldn’t check", TODO),
+                EditionState::Blocked => ("Couldn’t be checked", TODO),
                 EditionState::Checked => ("Checked", SOFT),
             }
         };
@@ -204,7 +204,7 @@ impl Library {
                 div()
                     .mt_1()
                     .child(format!("{}: {state}", result.target.label()))
-                    .children(result.gap.as_ref().map(|gap| note(gap.reason().to_owned())))
+                    .children(result.gaps.iter().map(|gap| note(gap.reason().to_owned())))
                     .child(note(result.detail.clone()))
             }))
     }

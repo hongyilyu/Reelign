@@ -193,7 +193,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                 AND id NOT IN (SELECT id FROM skipped_editions)
                 AND ((state = 'done' AND EXISTS (SELECT 1 FROM json_each(results)
                     WHERE value ->> '$.target' = json_extract({request}, '$.target')
-                    AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gap' IS NOT NULL)))
+                    AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gaps[0]' IS NOT NULL)))
                 OR (state = 'blocked' AND json_extract(search_request, '$.target') = json_extract({request}, '$.target')))"
             ).update().await? == 0 {
                 return Err(Error::Invalid("This search is stale. Check the edition again."));
@@ -614,7 +614,7 @@ async fn snapshot() -> Snapshot {
             .unwrap_or_default();
         let unavailable = row.try_get::<bool>("unavailable")?;
         if unavailable || state != "done" {
-            results.retain(|r| r.verdict != Verdict::Missing);
+            results.retain(|r| !matches!(r.verdict, Verdict::Missing | Verdict::Blocked));
         }
         let edition = Edition {
             id,

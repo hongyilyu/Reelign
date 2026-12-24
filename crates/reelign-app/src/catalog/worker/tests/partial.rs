@@ -1,13 +1,12 @@
 //! A file or source that fails can only affect the languages it could have supplied.
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use super::super::Checked;
 use super::*;
 use crate::{
     Alignment, Assessment, Candidate, Change, Comparison, Evidence, Gap, Origin, Proposal,
     ReviewReason,
-    comparison::OneTime,
     services::{Failure, Lookup, Outcome as Found, Report, Source},
 };
 use Verdict::{Blocked, InSync, Missing};
@@ -66,15 +65,22 @@ fn styled(suffix: &str, alignment: Alignment) -> Candidate {
 }
 
 fn check(files: Vec<Candidate>, targets: &[Target], report: Report) -> Result<Checked, String> {
+    keeping(files, targets, report, &BTreeMap::new())
+}
+
+/// `kept` holds what earlier searches left open for languages this check does not search for.
+fn keeping(
+    files: Vec<Candidate>,
+    targets: &[Target],
+    report: Report,
+    kept: &BTreeMap<Target, Vec<Gap>>,
+) -> Result<Checked, String> {
     let mut batch = Comparison::empty(VIDEO.into());
     batch.candidates = files;
     batch.report = report;
-    results(batch, targets)
-}
-
-fn results(batch: Comparison, targets: &[Target]) -> Result<Checked, String> {
     let lookup = Lookup::from_title("Film (2025)", None);
-    summarize(batch, "audio".into(), targets, vec![], lookup.as_ref())?.evidence
+    let audio = "audio".into();
+    summarize(batch, audio, targets, vec![], lookup.as_ref(), kept)?.evidence
 }
 
 fn failed(searches: &[(Source, &str)]) -> Report {
@@ -85,10 +91,10 @@ fn failed(searches: &[(Source, &str)]) -> Report {
     report
 }
 
-fn search_gap(source: &str) -> Option<Gap> {
-    Some(Gap::Search(format!(
+fn search_gap(source: &str) -> Vec<Gap> {
+    vec![Gap::Search(format!(
         "The online search is incomplete. {source}: Service unavailable."
-    )))
+    ))]
 }
 
 fn verdicts(checked: &Checked) -> Vec<Verdict> {
@@ -116,8 +122,8 @@ fn an_unreadable_file_only_blocks_languages_it_could_have_supplied() -> Result<(
         assert_eq!(verdicts(&checked), [expected, InSync], "{broken}");
         let reason = format!("Cannot check Film (2025).{broken} (Expected a UTF-8 subtitle).");
         let gap = (expected == Blocked).then_some(Gap::File(reason));
-        assert_eq!(checked.results[0].gap, gap);
-        assert_eq!(checked.results[1].gap, None, "{broken}");
+        assert!(checked.results[0].gaps.iter().eq(&gap));
+        assert!(checked.results[1].gaps.is_empty(), "{broken}");
     }
     let checked = check(vec![unreadable("srt")], both, Report::default())?;
     assert_eq!(verdicts(&checked), [Blocked, Blocked]);
@@ -160,7 +166,7 @@ fn an_unreadable_file_stays_visible_until_its_language_is_settled() -> Result<()
         let checked = check(files, &[Target::English], Report::default())?;
         let result = &checked.results[0];
         assert_eq!((result.verdict, &result.files[..]), (verdict, &[1][..]));
-        assert_eq!(matches!(result.gap, Some(Gap::File(_))), visible);
+        assert_eq!(!result.gaps.is_empty(), visible);
         // A fixed copy cannot take the name of the unreadable file.
         assert!(result.name_taken);
     }
@@ -173,11 +179,11 @@ fn a_failed_search_leaves_found_languages_alone_and_stays_visible() -> Result<()
     let open = search_gap("OpenSubtitles");
     let plex = search_gap("Plex selection");
     for (report, english, gaps) in [
-        (failed(&[]), Missing, [None, None, None]),
+        (failed(&[]), Missing, [vec![], vec![], vec![]]),
         (
             failed(&[(Source::OpenSubtitles, "en")]),
             Blocked,
-            [open.clone(), None, None],
+            [open.clone(), vec![], vec![]],
         ),
         (
             failed(&[
@@ -185,13 +191,13 @@ fn a_failed_search_leaves_found_languages_alone_and_stays_visible() -> Result<()
                 (Source::OpenSubtitles, "fr"),
             ]),
             Missing,
-            [None, open.clone(), open.clone()],
+            [vec![], open.clone(), open.clone()],
         ),
         // Plex lists Chinese without a script.
         (
             failed(&[(Source::PlexSearch, "zh")]),
             Missing,
-            [None, search_gap("Plex on-demand"), None],
+            [vec![], search_gap("Plex on-demand"), vec![]],
         ),
         // The selected track could be in any language.
         (
@@ -203,55 +209,61 @@ fn a_failed_search_leaves_found_languages_alone_and_stays_visible() -> Result<()
         let files = vec![timed("chs.srt", FITS), timed("fr.srt", LATE)];
         let checked = check(files, &targets, report)?;
         assert_eq!(verdicts(&checked), [english, InSync, FIX]);
-        let actual = checked.results.into_iter().map(|r| r.gap);
+        let actual = checked.results.into_iter().map(|r| r.gaps);
         assert!(actual.eq(gaps));
     }
     Ok(())
 }
 
 #[test]
-fn a_one_time_search_says_nothing_about_other_languages() -> Result<(), String> {
+fn an_unreadable_file_does_not_hide_a_failed_search() -> Result<(), String> {
+    let report = failed(&[(Source::SubDl, "en")]);
+    let checked = check(vec![unreadable("en.srt")], &[Target::English], report)?;
+    assert_eq!(verdicts(&checked), [Blocked]);
+    let gaps = &checked.results[0].gaps;
+    assert!(matches!(gaps[..], [Gap::File(_), Gap::Search(_)]));
+    Ok(())
+}
+
+#[test]
+fn a_check_says_nothing_about_searches_it_did_not_make() -> Result<(), String> {
     let targets = [Target::English, Target::French, Target::German];
-    // Plex failed now. English failed before, German did not.
-    let earlier = Gap::Search("An earlier search failed.".into());
-    let mut batch = Comparison::empty(VIDEO.into());
-    batch.report = failed(&[(Source::PlexSelected, "")]);
-    batch.one_time = Some(OneTime {
-        target: Target::French,
-        others: vec![(Target::English, earlier.clone())],
-    });
-    let checked = results(batch, &targets)?;
+    // This check asked for French, and Plex failed. English failed before, German did not.
+    let earlier = search_gap("SubDL");
+    let kept = [(Target::English, earlier.clone()), (Target::German, vec![])].into();
+    let report = failed(&[(Source::PlexSelected, "")]);
+    let checked = keeping(vec![], &targets, report, &kept)?;
     assert_eq!(verdicts(&checked), [Blocked, Blocked, Missing]);
-    assert_eq!(checked.results[0].gap, Some(earlier));
-    assert_eq!(checked.results[1].gap, search_gap("Plex selection"));
+    assert_eq!(checked.results[0].gaps, earlier);
+    assert_eq!(checked.results[1].gaps, search_gap("Plex selection"));
+    // The old failure matters until English is in sync.
+    for (timing, gaps) in [(LATE, earlier), (FITS, vec![])] {
+        let files = vec![timed("en.srt", timing)];
+        let checked = keeping(files, &targets[..1], Report::default(), &kept)?;
+        assert_eq!(checked.results[0].gaps, gaps);
+    }
     Ok(())
 }
 
 #[test]
 fn plex_offers_without_text_only_matter_while_nothing_is_found() -> Result<(), String> {
-    let gap = |checked: Checked| checked.results.into_iter().next().and_then(|r| r.gap);
-    let found = || vec![timed("chs.srt", FITS)];
-    let listed = || {
-        let mut report = Report::default();
-        report.record(Source::PlexSearch, "zh", Ok(Found::Listings(2)));
-        report
-    };
+    let mut listed = Report::default();
+    listed.record(Source::PlexSearch, "zh", Ok(Found::Listings(2)));
     let target = [Target::Simplified];
-    let open = gap(check(vec![], &target, listed())?);
-    assert!(matches!(open, Some(Gap::Listing(_))));
-    assert_eq!(gap(check(found(), &target, listed())?), None);
-    // The same holds once a search for another language keeps the old answer.
-    for (files, expected) in [(vec![], open.clone()), (found(), None)] {
-        let mut batch = Comparison::empty(VIDEO.into());
-        batch.candidates = files;
-        batch.one_time = Some(OneTime {
-            target: Target::French,
-            others: open
-                .iter()
-                .map(|g| (Target::Simplified, g.clone()))
-                .collect(),
-        });
-        assert_eq!(gap(results(batch, &target)?), expected);
+    let open = check(vec![], &target, listed.clone())?.results.remove(0);
+    assert_eq!(open.verdict, Blocked);
+    assert!(matches!(open.gaps[..], [Gap::Listing(_)]));
+    // The same holds when a later check does not ask Plex again.
+    let kept = [(Target::Simplified, open.gaps.clone())].into();
+    let later = keeping(vec![], &target, Report::default(), &kept)?;
+    assert_eq!(later.results, [open]);
+    let found = || vec![timed("chs.srt", FITS)];
+    for checked in [
+        check(found(), &target, listed)?,
+        keeping(found(), &target, Report::default(), &kept)?,
+    ] {
+        assert_eq!(verdicts(&checked), [InSync]);
+        assert!(checked.results[0].gaps.is_empty());
     }
     Ok(())
 }
@@ -322,9 +334,12 @@ fn a_styled_script_ranks_like_any_other_file_of_its_language() -> Result<(), Str
         assert_eq!(verdicts(&checked), [expected]);
         assert_eq!(checked.results[0].files, [best]);
     }
-    // Letters in its style overrides say nothing about its language.
+    // Letters in style overrides say nothing about a language. Other braces are text.
     let targets = [Target::English, Target::Simplified];
-    let checked = check(vec![styled("ass", FITS)], &targets, Report::default())?;
-    assert_eq!(verdicts(&checked), [Missing, InSync]);
+    let braces = file("srt", Ok(assessment(FITS, "{把门关上。}")));
+    for file in [styled("ass", FITS), braces] {
+        let checked = check(vec![file], &targets, Report::default())?;
+        assert_eq!(verdicts(&checked), [Missing, InSync]);
+    }
     Ok(())
 }

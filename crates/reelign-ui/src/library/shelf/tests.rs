@@ -14,7 +14,7 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
             files: vec![0],
             name_taken: false,
             downloaded: false,
-            gap: None,
+            gaps: vec![],
             detail: String::new(),
         }],
         error: None,
@@ -239,7 +239,7 @@ fn two_languages_of_one_film_are_separate_decisions() {
         files: vec![1],
         name_taken: false,
         downloaded: false,
-        gap: None,
+        gaps: vec![],
         detail: String::new(),
     });
     let shelf = Shelf::new(Catalog {
@@ -454,7 +454,7 @@ fn half(mut item: Item, chinese: Verdict, gap: Gap) -> Item {
         verdict: chinese,
         ..results[0].clone()
     });
-    results[0].gap = Some(gap);
+    results[0].gaps = vec![gap];
     item
 }
 
@@ -515,7 +515,7 @@ fn with_one_language_every_failed_check_shares_a_line() {
 }
 
 #[test]
-fn a_failed_search_is_mentioned_with_the_result_it_could_change() {
+fn episodes_share_a_failed_check_only_for_the_same_reason() {
     let gap = |source: &str| Gap::Search(format!("{source} is unavailable."));
     let season = |chinese, sources: [&str; 2]| {
         let episode = |id, source| {
@@ -529,13 +529,4 @@ fn a_failed_search_is_mentioned_with_the_result_it_could_change() {
     assert_eq!(shelf.sentence(&shelf.decisions[0]), "Plex is unavailable.");
     let shelf = season(Verdict::InSync, ["Plex", "SubDL"]);
     assert_eq!(shelf.decisions.len(), 2);
-    // A found subtitle keeps its own decision.
-    let mut found = film(1, "Moon (2009)", late(500));
-    found.editions[0].results[0].gap = Some(gap("Plex"));
-    let shelf = self::shelf(vec![found]);
-    assert_eq!(
-        shelf.sentence(&shelf.decisions[0]),
-        "Subtitles appear 0.5 seconds late. Plex is unavailable."
-    );
-    assert!(shelf.fix(shelf.decisions[0].cases[0], None, 0).is_some());
 }

@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    Target,
+    Gap, Target,
     catalog::targets::{self, Hint},
     comparison::{COMPARISON_LIMIT, FILE_LIMIT},
 };
@@ -202,27 +202,23 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    /// Why the search for this target is incomplete, if part of it failed.
-    pub fn failure(&self, target: Target) -> Option<String> {
-        let mut attempts = self.attempts.iter().filter(|a| a.concerns(target));
-        attempts.find_map(|a| {
+    /// What the search left open for this target. A listing only matters if nothing was found.
+    pub fn gap(&self, target: Target) -> Option<Gap> {
+        let concerned = || self.attempts.iter().filter(|a| a.concerns(target));
+        let failed = concerned().find_map(|a| {
             let error = a.result.as_ref().err()?.to_string();
             let (source, error) = (a.source.label(), error.trim_end_matches('.'));
-            Some(format!(
+            Some(Gap::Search(format!(
                 "The online search is incomplete. {source}: {error}."
-            ))
-        })
-    }
-
-    /// Why Plex listings cannot supply this target. Only relevant if nothing was found.
-    pub fn listing(&self, target: Target) -> Option<String> {
-        self.attempts
-            .iter()
-            .any(|a| a.concerns(target) && matches!(a.result, Ok(Outcome::Listings(_))))
-            .then(|| {
+            )))
+        });
+        let listed = concerned().any(|a| matches!(a.result, Ok(Outcome::Listings(_))));
+        failed.or(listed.then(|| {
+            Gap::Listing(
                 "Plex offers are listings only. Add a text subtitle or try a direct provider."
-                    .into()
-            })
+                    .into(),
+            )
+        }))
     }
 
     pub fn summary(&self) -> String {
@@ -287,13 +283,29 @@ impl Report {
             .filter(|a| matches!(a.result, Err(_) | Ok(Outcome::Listings(_))))
             .map(|a| a.language.clone())
             .collect();
-        self.attempts.retain(|a| match a.result {
-            Ok(Outcome::Empty) if a.source != Source::PlexSelected => {
-                open.iter().any(|language| a.language.starts_with(language))
+        self.attempts.retain_mut(|a| {
+            // The match and the selection can change in Plex at any time.
+            a.carried |= a.source == Source::PlexSelected && a.result.is_ok();
+            match a.result {
+                Err(_) | Ok(Outcome::Track(_)) => true,
+                Ok(Outcome::Empty) if !a.carried => open
+                    .iter()
+                    .any(|code| a.language.starts_with(code) || code.starts_with(&a.language)),
+                Ok(_) => false,
             }
-            Ok(Outcome::Empty | Outcome::ImageOnly | Outcome::Listings(_)) => false,
-            _ => true,
         });
+    }
+
+    /// In a regular check, carried text only stands in for a source that fails now.
+    fn drop_replaced(&mut self) {
+        let failed: Vec<_> = self
+            .attempts
+            .iter()
+            .filter(|a| a.result.is_err())
+            .map(|a| (a.source, a.language.clone()))
+            .collect();
+        self.attempts
+            .retain(|a| !a.carried || failed.contains(&(a.source, a.language.clone())));
     }
 
     // Keep useful text without suppressing a new request for the same provider key.
@@ -443,6 +455,11 @@ impl LibrarySources {
         }
     }
 
+    /// A failed search can be repeated, even if regular checks stay local.
+    pub fn configured(&self) -> bool {
+        !matches!(self.sources, Ok(None))
+    }
+
     // Acquire only for opted-in remote work. The job checks its claim again
     // after admission, before consuming this permit to start any requests.
     pub async fn admit<'a>(
@@ -469,6 +486,7 @@ impl LibrarySources {
                         path,
                         lookup,
                         revision: self.revision,
+                        one_time: request.is_some(),
                     };
                 }
                 report.record(Source::Settings, "", Err(Failure::Ambiguous));
@@ -491,6 +509,7 @@ pub(crate) enum Search<'a> {
         path: &'a Path,
         lookup: &'a Lookup,
         revision: config::Revision,
+        one_time: bool,
     },
 }
 
@@ -501,15 +520,16 @@ impl Search<'_> {
         inputs: [u8; 32],
         retry: Option<&[u8]>,
     ) -> Report {
-        let (sources, path, lookup, revision, _permit) = match self {
+        let (sources, path, lookup, revision, one_time, _permit) = match self {
             Self::Offline(report) => return report,
             Self::Online {
                 sources,
                 path,
                 lookup,
                 revision,
+                one_time,
                 _permit,
-            } => (sources, path, lookup, revision, _permit),
+            } => (sources, path, lookup, revision, one_time, _permit),
         };
         let mut report = Report::default();
         if let Some(saved) = retry.and_then(|data| serde_json::from_slice::<Report>(data).ok())
@@ -521,9 +541,13 @@ impl Search<'_> {
         }
         report.inputs = Some(inputs);
         report.revision = revision;
-        sources
+        let mut report = sources
             .discover(path, Some(lookup), languages, report)
-            .await
+            .await;
+        if !one_time {
+            report.drop_replaced();
+        }
+        report
     }
 }
 

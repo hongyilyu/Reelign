@@ -126,7 +126,7 @@ impl Library {
         file.approval?;
         let (_, edition) = self.shelf.find(id)?;
         // Another file could turn up once the failed part of the check works.
-        if edition.outcome(*target)?.gap.is_some() {
+        if !edition.outcome(*target)?.gaps.is_empty() {
             return None;
         }
         if !file.tagged_for(&edition.path, *target) || !file.supports_target(&edition.path, *target)

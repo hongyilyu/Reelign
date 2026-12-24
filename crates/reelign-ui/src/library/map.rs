@@ -495,7 +495,7 @@ impl Library {
             })
             .when(count.stuck > 0, |el| {
                 let outline = square().border_2().border_color(rgb(TODO));
-                el.child(entry(outline, "No subtitles, or couldn’t check"))
+                el.child(entry(outline, "No subtitles, or couldn’t be checked"))
             })
             .when(count.fine > 0, |el| {
                 el.child(entry(square().bg(rgb(LINE)), "Fine"))

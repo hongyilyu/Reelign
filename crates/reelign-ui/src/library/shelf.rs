@@ -287,7 +287,8 @@ impl Shelf {
                 a.problem == b.problem
                     && self.edition(a).search_target.is_none()
                     && self.edition(b).search_target.is_none()
-                    && self.reason(a) == self.reason(b)
+                    && self.edition(a).error == self.edition(b).error
+                    && self.gaps(a) == self.gaps(b)
             }
             (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => {
                 x == y && self.topic(a) == self.topic(b)
@@ -322,15 +323,8 @@ impl Shelf {
         self.outcome(case).is_some_and(|o| o.downloaded)
     }
 
-    pub fn gap(&self, case: Case) -> Option<&Gap> {
-        self.outcome(case)?.gap.as_ref()
-    }
-
-    /// Why this file, or one of its languages, could not be checked.
-    fn reason(&self, case: Case) -> &str {
-        let error = self.edition(case).error.as_deref();
-        let reason = self.gap(case).map(Gap::reason).or(error);
-        reason.unwrap_or("The check could not finish.")
+    pub fn gaps(&self, case: Case) -> &[Gap] {
+        self.outcome(case).map_or(&[], |outcome| &outcome.gaps)
     }
 
     pub fn topic(&self, case: Case) -> Topic {
@@ -490,7 +484,7 @@ impl Shelf {
             _ => None,
         });
         let varied = shifts.clone().min() != shifts.max();
-        let mut text = match case.problem {
+        match case.problem {
             Problem::Result(_, verdict) => match verdict {
                 Verdict::Fix(Change::Shift(ms)) => format!(
                     "Subtitles appear {}{} {}.",
@@ -526,10 +520,24 @@ impl Shelf {
                     Doubt::Identity => "The file name doesn’t say clearly which title this is. Open the video to check it yourself.",
                 }
                 .into(),
-                Verdict::Blocked => self.reason(case).into(),
+                Verdict::Blocked => {
+                    let mut text = reasons(self.gaps(case));
+                    let results = self.edition(case).results.iter();
+                    let fine = results.filter(|r| r.verdict == Verdict::InSync);
+                    let fine: Vec<_> = fine.map(|r| r.target.label().to_owned()).collect();
+                    if !fine.is_empty() && decision.cases.len() == 1 {
+                        let verb = if fine.len() == 1 { "is" } else { "are" };
+                        text.push_str(&format!(" {} {verb} available for playback.", list(&fine)));
+                    }
+                    text
+                }
                 Verdict::InSync => String::new(),
             },
-            Problem::Blocked => self.reason(case).into(),
+            Problem::Blocked => self
+                .edition(case)
+                .error
+                .clone()
+                .unwrap_or_else(|| "The check could not finish.".into()),
             Problem::Unconfirmed(id) => match self
                 .edition(case)
                 .publications
@@ -546,20 +554,7 @@ impl Shelf {
                     .unwrap_or_else(|| "The saved copy could not be verified.".into()),
                 None => String::new(),
             },
-        };
-        let blocked = matches!(case.problem, Problem::Result(_, Verdict::Blocked));
-        if blocked && decision.cases.len() == 1 {
-            let results = self.edition(case).results.iter();
-            let fine = results.filter(|r| r.verdict == Verdict::InSync);
-            let fine: Vec<_> = fine.map(|r| r.target.label().to_owned()).collect();
-            if !fine.is_empty() {
-                let verb = if fine.len() == 1 { "is" } else { "are" };
-                text.push_str(&format!(" {} {verb} available for playback.", list(&fine)));
-            }
-        } else if !blocked && let Some(gap) = decision.cases.iter().find_map(|&c| self.gap(c)) {
-            text.push_str(&format!(" {}", gap.reason()));
         }
-        text
     }
 
     /// Everything needed to save a case. `picked` replaces the best file.
@@ -762,6 +757,12 @@ pub(super) fn item_name(item: &Item) -> String {
         },
         None => item.title.clone(),
     }
+}
+
+/// What the check could not cover, in full sentences.
+pub(super) fn reasons(gaps: &[Gap]) -> String {
+    let reasons: Vec<_> = gaps.iter().map(Gap::reason).collect();
+    reasons.join(" ")
 }
 
 pub(super) fn brief(problem: Problem) -> String {

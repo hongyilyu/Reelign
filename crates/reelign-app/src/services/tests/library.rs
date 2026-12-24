@@ -81,7 +81,7 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
     fixture(root).await?;
     let server = Server::serve(|_| vec![
         selected(), selected(), response("200 OK", SRT), response("503 Offline", ""),
-        ok(json!({"MediaContainer":{"size":1,"Stream":[{"streamType":3,"key":"temporary-offer"}]}})),
+        selected(), selected(), response("200 OK", SRT), ok(json!({"MediaContainer":{"size":1,"Stream":[{"streamType":3,"key":"temporary-offer"}]}})),
         selected(), selected(), response("410 Gone",""), ok(json!({"MediaContainer":{"size":0}})),
         selected(), selected(), response("200 OK", SRT),
     ]).await?;
@@ -103,7 +103,7 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         };
         let failed = |edition: &crate::Edition| {
             let english = edition.outcome(Target::English);
-            english.is_some_and(|r| matches!(r.gap, Some(Gap::Search(_))))
+            english.is_some_and(|r| matches!(r.gaps[..], [Gap::Search(_)]))
         };
         configure(root, &server.url, false)?;
         execute(queue(false)).await?;
@@ -157,9 +157,10 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         assert!(summary.contains("1 listed") && !summary.contains("temporary-offer"));
         assert_eq!(inspect(tv).await?.files, preview);
         let requests = server.requests();
-        assert_eq!(requests.len(), 5);
+        // A retry reads the selection again, since it can change in Plex.
+        assert_eq!(requests.len(), 8);
         assert!(
-            requests[3..]
+            [&requests[3], &requests[7]]
                 .iter()
                 .all(|s| s.starts_with("GET /library/metadata/10/subtitles?language=en&"))
         );
@@ -186,7 +187,7 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
             Some(Problem::Result(_, Verdict::Review(_)))
         ));
         assert_eq!(inspect(tv).await?.files, preview);
-        assert_eq!(server.requests().len(), 12);
+        assert_eq!(server.requests().len(), 15);
         assert!(server.requests().iter().all(|s| s.starts_with("GET ")));
         Ok::<_, Box<dyn Error>>(())
     })
@@ -267,6 +268,9 @@ async fn a_partial_search_keeps_distinct_languages_even_for_identical_text() -> 
                 selected(),
                 response("200 OK", SRT),
                 response("503 Offline", ""),
+                selected(),
+                selected(),
+                response("200 OK", SRT),
                 ok(json!({"MediaContainer":{"size":0}})),
             ]
         })
@@ -294,7 +298,7 @@ async fn a_partial_search_keeps_distinct_languages_even_for_identical_text() -> 
             let edition = &catalog.items[0].editions[0];
             assert_eq!(edition.state, EditionState::Checked);
             assert!(matches!(edition.results[0].verdict, Verdict::Review(_)));
-            assert!(edition.results[0].gap.is_some());
+            assert!(!edition.results[0].gaps.is_empty());
             assert!(
                 edition.results[0]
                     .detail
@@ -317,7 +321,7 @@ async fn a_partial_search_keeps_distinct_languages_even_for_identical_text() -> 
                 Some(Problem::Result(_, Verdict::Review(_)))
             ));
             assert_eq!(inspect(id).await?.files, preview);
-            assert_eq!(server.requests().len(), 5);
+            assert_eq!(server.requests().len(), 8);
             Ok::<_, Box<dyn Error>>(())
         })
         .await?;
@@ -436,6 +440,9 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             response("200 OK", SRT),
             response("503 Offline", ""),
             response("503 Offline", ""),
+            selected(),
+            selected(),
+            response("200 OK", SRT),
             ok(json!({"MediaContainer":{"size":0}})),
         ]
     })
@@ -565,7 +572,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             execute(Command::Undo(vec![publication.id])).await?;
             assert!(!output.exists() && !publication.path.exists());
             assert_eq!(fs::read(&source)?, fs::read(root.join("rapid.srt"))?);
-            assert_eq!(server.requests().len(), 6);
+            assert_eq!(server.requests().len(), 9);
             Ok::<_, Box<dyn Error>>(())
         })
         .await
@@ -646,7 +653,7 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
         let list = execute(save(early)).await?;
         let edition = &list.items[0].editions[0];
         let result = edition.outcome(Target::English).ok_or("missing result")?;
-        assert!(matches!(result.gap, Some(Gap::Search(_))));
+        assert!(matches!(result.gaps[..], [Gap::Search(_)]));
         assert_eq!(edition.publications[0].path, output);
         execute(Command::Undo(vec![edition.publications[0].id])).await?;
         assert!(!output.exists());
@@ -659,7 +666,7 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
         let result = list.items[0].editions[0]
             .outcome(Target::English)
             .ok_or("missing English result")?;
-        assert!(result.downloaded && result.gap.is_none());
+        assert!(result.downloaded && result.gaps.is_empty());
         let files = inspect(id).await?.files;
         assert_eq!(files.len(), 2);
         let local = files

@@ -178,13 +178,12 @@ impl Script {
     }
 
     fn of(file: &Preview) -> Self {
-        // Letters in the `{...}` overrides of a styled script are not dialogue.
+        // Letters in the `{\...}` overrides of a styled script are not dialogue.
         let dialogue = file.cues.iter().flat_map(|line| {
-            let mut styling = false;
-            line.text.chars().filter(move |&c| {
-                styling = c == '{' || styling && c != '}';
-                !styling
-            })
+            let mut parts = line.text.split(r"{\");
+            let before = parts.next();
+            let after = parts.filter_map(|part| Some(part.split_once('}')?.1));
+            before.into_iter().chain(after).flat_map(str::chars)
         });
         let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
         for c in dialogue {
