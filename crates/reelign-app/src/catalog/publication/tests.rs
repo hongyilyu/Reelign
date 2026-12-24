@@ -760,6 +760,7 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
             files: vec![],
             name_taken: false,
             downloaded: false,
+            gap: None,
             detail: String::new(),
         }])?;
         f.approve(Proposal::Offset).await?;
@@ -843,6 +844,7 @@ async fn an_answer_about_needing_subtitles_outlives_the_check() -> Result<(), Er
                 files: vec![],
                 name_taken: false,
                 downloaded: false,
+                gap: None,
                 detail: String::new(),
             };
             let results = targets.iter().map(outcome).collect::<Vec<_>>();

@@ -121,14 +121,22 @@ pub(super) fn merge_local_copies(video: &Path, previews: &mut Vec<Preview>, tags
 }
 
 /// A file without a clear label stands for one language: the first requested one
-/// that no labeled file covers and that its writing allows.
-pub(super) fn assign_languages(tags: &mut [Hint], previews: &[Preview], targets: &[Target]) {
+/// that no labeled file covers and that its writing allows. A language with an
+/// unreadable file of its own comes last.
+pub(super) fn assign_languages(
+    tags: &mut [Hint],
+    previews: &[Preview],
+    targets: &[Target],
+    unreadable: &[Hint],
+) {
+    let labeled = |target: Target, tag| matches!(target.rank(tag), Some(0 | 1));
     let covered = |target: Target| {
-        tags.iter().zip(previews).any(|(tag, file)| {
-            matches!(target.rank(tag), Some(0 | 1)) && !inspection_fallback(file)
-        })
+        tags.iter()
+            .zip(previews)
+            .any(|(tag, file)| labeled(target, tag) && !inspection_fallback(file))
     };
-    let open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
+    let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
+    open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));
     for (tag, file) in tags.iter_mut().zip(previews) {
         if matches!(tag, Hint::Unknown | Hint::Chinese) {
             let written = Script::of(file);
@@ -170,8 +178,16 @@ impl Script {
     }
 
     fn of(file: &Preview) -> Self {
+        // Letters in the `{...}` overrides of a styled script are not dialogue.
+        let dialogue = file.cues.iter().flat_map(|line| {
+            let mut styling = false;
+            line.text.chars().filter(move |&c| {
+                styling = c == '{' || styling && c != '}';
+                !styling
+            })
+        });
         let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
-        for c in file.cues.iter().flat_map(|line| line.text.chars()) {
+        for c in dialogue {
             match c {
                 '\u{3040}'..='\u{30ff}' => kana += 1,
                 '\u{3400}'..='\u{9fff}' => han += 1,
@@ -230,7 +246,7 @@ mod tests {
     fn decide(files: Vec<(Hint, Preview)>, identified: bool) -> (Verdict, Vec<usize>) {
         let (mut tags, previews): (Vec<_>, Vec<_>) = files.into_iter().unzip();
         let video = Path::new("/tv/Harbor.S02E01.mkv");
-        assign_languages(&mut tags, &previews, &[Target::English]);
+        assign_languages(&mut tags, &previews, &[Target::English], &[]);
         judge(video, Target::English, &previews, &tags, identified)
     }
 
@@ -294,7 +310,7 @@ mod tests {
             preview.cues[0].text = text.into();
             preview.cues[1].text = text.into();
             let mut tags = [tag];
-            assign_languages(&mut tags, &[preview], targets);
+            assign_languages(&mut tags, &[preview], targets, &[]);
             tags[0]
         };
         let both = [Target::Simplified, Target::English, Target::French];

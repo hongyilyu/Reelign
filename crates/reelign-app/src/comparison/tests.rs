@@ -579,3 +579,17 @@ fn one_disputed_line_requires_review_before_export() -> Result<(), Box<dyn Error
     }
     Ok(())
 }
+
+#[test]
+fn a_script_is_timed_in_playback_order_and_kept_as_written() -> Result<(), String> {
+    let script = "[Events]\nFormat: Start,End,Text\n\
+                  Dialogue: 0:00:05.00,0:00:06.00,Second\n\
+                  Dialogue: 0:00:01.00,0:00:02.00,First";
+    let mut budget = super::FILE_LIMIT;
+    let parsed = super::parse("Film.en.ass".as_ref(), script.as_bytes(), &mut budget)
+        .map_err(|e| e.to_string())?;
+    let lines: Vec<_> = parsed.cues.iter().map(|cue| cue.text.as_str()).collect();
+    assert_eq!(lines, ["First", "Second"]);
+    assert_eq!(parsed.script.as_deref(), Some(script));
+    Ok(())
+}

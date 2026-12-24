@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reelign_app::{
-    Catalog, Change, Doubt, Edition, EditionState, Fix, Item, Needs, Problem, Save, SaveState,
-    Target, Verdict,
+    Catalog, Change, Doubt, Edition, EditionState, Fix, Gap, Item, Needs, Outcome, Problem, Save,
+    SaveState, Target, Verdict,
 };
 
 /// A film series keeps its films apart. A show treats a season as one release.
@@ -86,7 +86,9 @@ pub(super) fn mark(item: &Item) -> Mark {
         return Mark::Waiting;
     }
     match item.editions.iter().flat_map(Edition::problems).next() {
-        Some(Problem::Blocked | Problem::Result(_, Verdict::Missing)) => Mark::Stuck,
+        Some(Problem::Blocked | Problem::Result(_, Verdict::Missing | Verdict::Blocked)) => {
+            Mark::Stuck
+        }
         Some(_) => Mark::Decide,
         None if any_in(item, &[EditionState::Idle]) => Mark::Waiting,
         None if !item.editions.iter().any(Edition::wanted) => Mark::Skipped,
@@ -177,7 +179,8 @@ pub(super) enum Topic {
     /// No subtitles in this language, and the user has not said whether they need them.
     Ask(Target),
     Missing(Target),
-    Blocked,
+    /// `None` for whole files, or when only one language was requested.
+    Blocked(Option<Target>),
 }
 
 impl Topic {
@@ -208,7 +211,8 @@ impl Topic {
             Self::Missing(_) => {
                 format!("{n} still need{} {subtitles}", if one { "s" } else { "" })
             }
-            Self::Blocked => format!("{n} couldn’t be checked"),
+            Self::Blocked(None) => format!("{n} couldn’t be checked"),
+            Self::Blocked(Some(_)) => format!("{n} couldn’t be checked for {subtitles}"),
         }
     }
 }
@@ -279,10 +283,11 @@ impl Shelf {
     /// Episodes from one release are off by nearly the same amount. Each keeps its own measurement.
     fn alike(&self, a: Case, b: Case) -> bool {
         match (a.problem, b.problem) {
-            (Problem::Blocked, Problem::Blocked) => {
-                self.edition(a).search_target.is_none()
+            (Problem::Blocked | Problem::Result(_, Verdict::Blocked), _) => {
+                a.problem == b.problem
+                    && self.edition(a).search_target.is_none()
                     && self.edition(b).search_target.is_none()
-                    && self.edition(a).error == self.edition(b).error
+                    && self.reason(a) == self.reason(b)
             }
             (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => {
                 x == y && self.topic(a) == self.topic(b)
@@ -309,17 +314,32 @@ impl Shelf {
         }
     }
 
+    fn outcome(&self, case: Case) -> Option<&Outcome> {
+        self.edition(case).outcome(case.problem.target()?)
+    }
+
     pub fn downloaded(&self, case: Case) -> bool {
-        case.problem
-            .target()
-            .and_then(|target| self.edition(case).outcome(target))
-            .is_some_and(|outcome| outcome.downloaded)
+        self.outcome(case).is_some_and(|o| o.downloaded)
+    }
+
+    pub fn gap(&self, case: Case) -> Option<&Gap> {
+        self.outcome(case)?.gap.as_ref()
+    }
+
+    /// Why this file, or one of its languages, could not be checked.
+    fn reason(&self, case: Case) -> &str {
+        let error = self.edition(case).error.as_deref();
+        let reason = self.gap(case).map(Gap::reason).or(error);
+        reason.unwrap_or("The check could not finish.")
     }
 
     pub fn topic(&self, case: Case) -> Topic {
         match case.problem {
             Problem::Unconfirmed(_) => Topic::Unconfirmed,
-            Problem::Blocked => Topic::Blocked,
+            Problem::Blocked => Topic::Blocked(None),
+            Problem::Result(target, Verdict::Blocked) => {
+                Topic::Blocked(self.language(case).map(|_| target))
+            }
             Problem::Result(target, Verdict::Missing) => {
                 match self.edition(case).needs.languages.get(&target) {
                     None => Topic::Ask(target),
@@ -470,7 +490,7 @@ impl Shelf {
             _ => None,
         });
         let varied = shifts.clone().min() != shifts.max();
-        match case.problem {
+        let mut text = match case.problem {
             Problem::Result(_, verdict) => match verdict {
                 Verdict::Fix(Change::Shift(ms)) => format!(
                     "Subtitles appear {}{} {}.",
@@ -506,13 +526,10 @@ impl Shelf {
                     Doubt::Identity => "The file name doesn’t say clearly which title this is. Open the video to check it yourself.",
                 }
                 .into(),
+                Verdict::Blocked => self.reason(case).into(),
                 Verdict::InSync => String::new(),
             },
-            Problem::Blocked => self
-                .edition(case)
-                .error
-                .clone()
-                .unwrap_or_else(|| "The check could not finish.".into()),
+            Problem::Blocked => self.reason(case).into(),
             Problem::Unconfirmed(id) => match self
                 .edition(case)
                 .publications
@@ -529,7 +546,20 @@ impl Shelf {
                     .unwrap_or_else(|| "The saved copy could not be verified.".into()),
                 None => String::new(),
             },
+        };
+        let blocked = matches!(case.problem, Problem::Result(_, Verdict::Blocked));
+        if blocked && decision.cases.len() == 1 {
+            let results = self.edition(case).results.iter();
+            let fine = results.filter(|r| r.verdict == Verdict::InSync);
+            let fine: Vec<_> = fine.map(|r| r.target.label().to_owned()).collect();
+            if !fine.is_empty() {
+                let verb = if fine.len() == 1 { "is" } else { "are" };
+                text.push_str(&format!(" {} {verb} available for playback.", list(&fine)));
+            }
+        } else if !blocked && let Some(gap) = decision.cases.iter().find_map(|&c| self.gap(c)) {
+            text.push_str(&format!(" {}", gap.reason()));
         }
+        text
     }
 
     /// Everything needed to save a case. `picked` replaces the best file.
@@ -736,11 +766,12 @@ pub(super) fn item_name(item: &Item) -> String {
 
 pub(super) fn brief(problem: Problem) -> String {
     match problem {
-        Problem::Blocked => "couldn’t check".into(),
+        Problem::Blocked => "couldn’t be checked".into(),
         Problem::Unconfirmed(_) => "save unconfirmed".into(),
         Problem::Result(_, verdict) => match verdict {
             Verdict::InSync => "available for playback".into(),
             Verdict::Missing => "no subtitles".into(),
+            Verdict::Blocked => "couldn’t be checked".into(),
             Verdict::Fix(change) => brief_change(change),
             Verdict::Review(doubt) => match doubt {
                 Doubt::Choice => "several files fit",
@@ -774,12 +805,17 @@ pub(super) fn status(item: &Item) -> String {
         Mark::Gone => "not found".into(),
         Mark::Skipped => "no subtitles needed".into(),
         Mark::Fine => settled(item).into(),
-        Mark::Decide | Mark::Stuck => item
-            .editions
-            .iter()
-            .flat_map(Edition::problems)
-            .next()
-            .map_or_else(String::new, brief),
+        Mark::Decide | Mark::Stuck => {
+            let mut editions = item.editions.iter();
+            let first = editions.find_map(|e| Some((e, e.problems().next()?)));
+            first.map_or_else(String::new, |(edition, problem)| match problem.target() {
+                // The other languages can be fine.
+                Some(target) if edition.results.len() > 1 => {
+                    format!("{} {}", target.label(), brief(problem))
+                }
+                _ => brief(problem),
+            })
+        }
     }
 }
 

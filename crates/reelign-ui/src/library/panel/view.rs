@@ -4,8 +4,8 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
 };
 use reelign_app::{
-    Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SavePreference,
-    SaveState, Shared, Verdict,
+    Change, Command, Doubt, Edition, Fix, Gap, Item, Preview, Problem, Proposal, Save,
+    SavePreference, SaveState, Shared, Verdict,
 };
 
 use super::{
@@ -294,7 +294,15 @@ impl Library {
                     content = content.child(file_choice(&inspection.files, candidates, shown, cx));
                 }
                 if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
-                    if matches!(file.proposal, Proposal::Conflict(_)) {
+                    // The picture shows a shift, but not why a file without one needs a look.
+                    let looks_fine = matches!(
+                        case.problem,
+                        Problem::Result(_, Verdict::Review(Doubt::ReadOnly))
+                    ) && file
+                        .cues
+                        .iter()
+                        .all(|line| line.proposed.as_ref() == Some(&line.original));
+                    if looks_fine || matches!(file.proposal, Proposal::Conflict(_)) {
                         content = content.child(soft(file.detail.clone()).mt_2());
                     } else if file.downloaded() {
                         content = content.child(soft(file.source.clone()).mt_2());
@@ -436,11 +444,35 @@ impl Library {
                 view.leave(questions.clone(), cx)
             })
         };
-        let again = || {
+        let check = |button| {
             let cases = decision.cases.iter();
             let editions: Vec<_> = cases.map(|&case| self.shelf.edition(case).id).collect();
-            self.action(primary(ANSWER, "Check again"), cx, move |view, _, cx| {
+            self.action(button, cx, move |view, _, cx| {
                 view.recheck(editions.clone(), cx)
+            })
+        };
+        let again = || check(primary(ANSWER, "Check again"));
+        let online = self.backend.has_sources();
+        let gap = self.shelf.gap(case);
+        let failed = gap.is_some_and(|gap| !matches!(gap, Gap::File(_)));
+        let mut label = if failed {
+            "Retry online"
+        } else {
+            "Search online"
+        }
+        .to_owned();
+        // A search is about one file, even when a season shares the decision.
+        let item = self.shelf.item(case);
+        if let Some(e) = item.episode.filter(|_| decision.cases.len() > 1) {
+            label.push_str(&format!(" for episode {}", e.number));
+            if item.editions.len() > 1 {
+                label.push_str(&format!(", file {}", case.edition + 1));
+            }
+        }
+        let search = |button| {
+            let request = edition.question(case.problem.target().or(edition.search_target));
+            self.action(button, cx, move |view, _, cx| {
+                view.send(Command::Search(request), cx);
             })
         };
         let verdict = match case.problem {
@@ -470,20 +502,24 @@ impl Library {
                     .when(!interrupted, |row| row.child(leave("Leave as is")));
             }
             Problem::Blocked => {
-                let retry = edition.search_target.filter(|_| self.backend.has_sources());
+                let retry = online && edition.search_target.is_some();
                 return row
-                    .when_some(retry, |row, target| {
-                        let request = edition.question(Some(target));
-                        row.child(self.action(
-                            quiet("retry-online", "Retry online"),
-                            cx,
-                            move |view, _, cx| {
-                                view.send(Command::Search(request), cx);
-                            },
-                        ))
+                    .when(retry, |row| {
+                        row.child(search(quiet("retry-online", "Retry online")))
                     })
                     .child(again())
                     .child(leave("Ignore"));
+            }
+            Problem::Result(_, Verdict::Blocked) => {
+                // Without library search, only a new request can repeat the one that failed.
+                let row = if failed && online && decision.cases.len() == 1 {
+                    row.child(search(primary(ANSWER, label)))
+                        .child(check(quiet("check-again", "Check again")))
+                } else {
+                    row.child(again())
+                        .when(online, |row| row.child(search(quiet("search", label))))
+                };
+                return row.child(leave("Ignore"));
             }
             Problem::Result(_, Verdict::Missing) => {
                 let answer = |button, needed| self.answer(button, &decision.cases, needed, cx);
@@ -492,30 +528,20 @@ impl Library {
                         .child(answer(primary(ANSWER, "Yes"), true))
                         .child(answer(quiet("no", "No"), false));
                 }
-                let request = edition.question(case.problem.target());
                 return row
                     .child(again())
-                    .when(self.backend.has_sources(), |row| {
-                        let item = self.shelf.item(case);
-                        let label = match item.episode {
-                            Some(e) if decision.cases.len() > 1 => {
-                                let mut label = format!("Search online for episode {}", e.number);
-                                if item.editions.len() > 1 {
-                                    label.push_str(&format!(", file {}", case.edition + 1));
-                                }
-                                label
-                            }
-                            _ => "Search online".into(),
-                        };
-                        let search = quiet("search", label);
-                        row.child(self.action(search, cx, move |view, _, cx| {
-                            view.send(Command::Search(request), cx);
-                        }))
-                    })
+                    .when(online, |row| row.child(search(quiet("search", label))))
                     .child(answer(quiet("no", "Not needed"), false));
             }
             Problem::Result(_, verdict) => verdict,
         };
+        let retry = gap.map(|_| {
+            if failed && online {
+                search(quiet("search", label))
+            } else {
+                check(quiet("check-again", "Check again"))
+            }
+        });
         let savable = matches!(
             verdict,
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut)
@@ -542,7 +568,8 @@ impl Library {
                     ))
                 })
                 .child(open)
-                .child(leave("Leave as is"));
+                .child(leave("Leave as is"))
+                .children(retry);
         }
         if self.workflow().is_none() {
             return row
@@ -590,6 +617,7 @@ impl Library {
                     })),
             )
         })
+        .children(retry)
     }
 
     fn disputed_candidate(&self, case: Case) -> Option<usize> {
@@ -671,6 +699,17 @@ impl Library {
                 soft("Available for playback. Check the edition and timing before watching.")
                     .mt_2(),
             );
+        }
+        let mut found = item
+            .editions
+            .iter()
+            .filter(|e| e.wanted())
+            .flat_map(|e| &e.results)
+            .filter(|r| r.verdict != Verdict::Blocked);
+        if state == Mark::Fine
+            && let Some(gap) = found.find_map(|r| r.gap.as_ref())
+        {
+            content = content.child(soft(gap.reason().to_owned()).mt_2());
         }
         if let Some(evidence) = &self.evidence
             && let Loaded::Ready(inspection) = &evidence.state

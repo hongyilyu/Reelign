@@ -204,6 +204,7 @@ impl Library {
                 div()
                     .mt_1()
                     .child(format!("{}: {state}", result.target.label()))
+                    .children(result.gap.as_ref().map(|gap| note(gap.reason().to_owned())))
                     .child(note(result.detail.clone()))
             }))
     }

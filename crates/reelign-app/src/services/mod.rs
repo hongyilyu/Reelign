@@ -184,6 +184,14 @@ pub(crate) struct Attempt {
     carried: bool,
 }
 
+impl Attempt {
+    // A Plex selection and the settings have no language. Plex lists Chinese without a script.
+    fn concerns(&self, target: Target) -> bool {
+        let mut codes = target.languages().iter();
+        codes.any(|code| code.starts_with(&self.language))
+    }
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Report {
     pub edition: Option<plex::Edition>,
@@ -194,6 +202,29 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    /// Why the search for this target is incomplete, if part of it failed.
+    pub fn failure(&self, target: Target) -> Option<String> {
+        let mut attempts = self.attempts.iter().filter(|a| a.concerns(target));
+        attempts.find_map(|a| {
+            let error = a.result.as_ref().err()?.to_string();
+            let (source, error) = (a.source.label(), error.trim_end_matches('.'));
+            Some(format!(
+                "The online search is incomplete. {source}: {error}."
+            ))
+        })
+    }
+
+    /// Why Plex listings cannot supply this target. Only relevant if nothing was found.
+    pub fn listing(&self, target: Target) -> Option<String> {
+        self.attempts
+            .iter()
+            .any(|a| a.concerns(target) && matches!(a.result, Ok(Outcome::Listings(_))))
+            .then(|| {
+                "Plex offers are listings only. Add a text subtitle or try a direct provider."
+                    .into()
+            })
+    }
+
     pub fn summary(&self) -> String {
         let mut rows = Vec::new();
         if let Some(edition) = &self.edition {
@@ -247,15 +278,22 @@ impl Report {
         });
     }
 
-    pub(crate) fn retry_listings(&mut self, needed: &BTreeSet<&str>) {
-        self.attempts
-            .retain(|attempt| match (attempt.source, &attempt.result) {
-                (Source::PlexSelected, Ok(Outcome::Empty | Outcome::ImageOnly)) => false,
-                (Source::PlexSearch, Ok(Outcome::Listings(_))) => {
-                    !needed.contains(attempt.language.as_str())
-                }
-                _ => true,
-            });
+    /// Drop the answers a retry should ask for again. An empty one stays only while its
+    /// language has a failure or a listing, so the retry repeats just that.
+    pub(crate) fn forget_answers(&mut self) {
+        let open: Vec<_> = self
+            .attempts
+            .iter()
+            .filter(|a| matches!(a.result, Err(_) | Ok(Outcome::Listings(_))))
+            .map(|a| a.language.clone())
+            .collect();
+        self.attempts.retain(|a| match a.result {
+            Ok(Outcome::Empty) if a.source != Source::PlexSelected => {
+                open.iter().any(|language| a.language.starts_with(language))
+            }
+            Ok(Outcome::Empty | Outcome::ImageOnly | Outcome::Listings(_)) => false,
+            _ => true,
+        });
     }
 
     // Keep useful text without suppressing a new request for the same provider key.

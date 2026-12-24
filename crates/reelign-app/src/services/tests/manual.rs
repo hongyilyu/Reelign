@@ -80,12 +80,13 @@ async fn one_online_request_uses_folder_identity_and_only_the_chosen_language() 
     app.scope(async || {
         execute(Command::Resume).await?;
         run_pending(sources()?).await?;
-        let blocked = execute(Command::List).await?;
-        let episode = &blocked.items[0].editions[0];
-        assert_eq!(episode.state, EditionState::Blocked);
-        assert_eq!(episode.search_target, Some(Target::English));
+        let failed = execute(Command::List).await?;
+        let episode = &failed.items[0].editions[0];
+        // Nobody searched for French, so that answer stands.
+        let expected = [Verdict::Blocked, Verdict::Missing];
+        assert!(episode.results.iter().map(|r| r.verdict).eq(expected));
         assert_eq!(server.requests().len(), 1);
-        let retry = episode.question(episode.search_target);
+        let retry = episode.question(Some(Target::English));
         execute(Command::Search(retry)).await?;
         run_pending(sources()?).await?;
         let checked = execute(Command::List).await?;
@@ -144,7 +145,8 @@ async fn one_online_request_uses_folder_identity_and_only_the_chosen_language() 
         run_pending(changed).await?;
         let failed = execute(Command::List).await?;
         let blocked = &failed.items[0].editions[0];
-        assert_eq!(blocked.state, EditionState::Blocked);
+        assert_eq!(blocked.state, EditionState::Checked);
+        assert_eq!(blocked.results[0].verdict, Verdict::Blocked);
         assert!(
             blocked
                 .source_summary

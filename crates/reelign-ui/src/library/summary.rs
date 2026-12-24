@@ -159,7 +159,7 @@ impl Library {
             Topic::Copy if all => "Copy all",
             Topic::Copy => "Copy",
             Topic::Ask(_) => "Yes",
-            Topic::Missing(_) | Topic::Blocked => "Check again",
+            Topic::Missing(_) | Topic::Blocked(_) => "Check again",
         };
         let strong = |button: Stateful<Div>| {
             let button = button.text_color(rgb(INK));

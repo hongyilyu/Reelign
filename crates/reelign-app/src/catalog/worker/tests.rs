@@ -6,6 +6,8 @@ use super::{
 };
 use crate::{Command, Doubt, EditionState, Error, Preview, Verdict, boot, catalog::execute};
 
+mod partial;
+
 async fn queue_pair(media: &std::path::Path) -> Result<i64, Error> {
     fs::write(media.join("Harbor.S01E01.mp4"), [])?;
     fs::write(media.join("Harbor.S01E02.mp4"), [])?;
@@ -312,11 +314,7 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
     fs::write(&reference, "1\n00:00:00,000 --> 00:00:01,000\nHello\n")?;
     fs::copy(&reference, &good)?;
     fs::write(&bad, "broken")?;
-    let mut batch = crate::comparison::compare(reference.clone(), vec![good.clone(), bad.clone()])?;
-    use crate::services::{Outcome as Remote, Report, Source};
-    batch
-        .report
-        .record(Source::PlexSearch, "en", Ok(Remote::Listings(1)));
+    let batch = crate::comparison::compare(reference.clone(), vec![good.clone(), bad.clone()])?;
     let report = summarize(
         batch,
         "audio".into(),
@@ -324,13 +322,9 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
         vec![],
         None,
     )?;
-    assert!(report.error.is_some());
-    let saved: Report = serde_json::from_slice(&report.source_retry.ok_or("missing retry")?)?;
-    assert!(matches!(saved.attempts[0].result, Ok(Remote::Listings(1))));
-    let evidence = report.evidence.ok_or("missing evidence")?;
-    let results = &evidence.results;
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].target, Target::English);
+    let evidence = report.evidence?;
+    let verdicts: Vec<_> = evidence.results.iter().map(|r| r.verdict).collect();
+    assert_eq!(verdicts, [Verdict::Review(Doubt::Timing), Verdict::Blocked]);
     let previews = evidence.previews;
     assert_eq!(previews.len(), 2);
     assert_eq!(previews.iter().flat_map(|p| &p.cues).count(), 1);
@@ -348,7 +342,7 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
         lookup: None,
         retry: None,
         request: None,
-        previous: false,
+        open_searches: vec![],
         stamp: inputs::current(&video)?.stamp,
         video,
     };
@@ -393,7 +387,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
         lookup: super::identity(&video, "Show".into(), Some(1), Some(2), false),
         retry: None,
         request: None,
-        previous: false,
+        open_searches: vec![],
         stamp: inputs.stamp,
         video,
     };
@@ -409,8 +403,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     )
     .await?
     .ok_or("unexpected deferral")?;
-    assert!(report.error.is_none());
-    let evidence = report.evidence.ok_or("missing evidence")?;
+    let evidence = report.evidence?;
     let results = &evidence.results;
     assert_eq!(results[0].verdict, Verdict::Review(Doubt::Cut));
     let previews = evidence.previews;
@@ -586,15 +579,17 @@ fn listings_and_incomplete_sources_cannot_prove_a_missing_target()
         let mut batch = crate::Comparison::empty("Film.mp4".into());
         batch.report.record(Source::PlexSearch, "en", result);
         let report = summarize(batch, "audio".into(), &[Target::English], vec![], None)?;
-        let evidence = report.evidence.ok_or("missing evidence")?;
-        let outcomes = &evidence.results;
-        assert_eq!(report.error.is_none(), empty);
+        let evidence = report.evidence?;
         assert!(evidence.previews.is_empty());
-        if empty {
-            assert_eq!(outcomes[0].verdict, Verdict::Missing);
-        } else {
-            assert!(outcomes.is_empty());
-        }
+        assert_eq!(evidence.results[0].gap.is_some(), !empty);
+        assert_eq!(
+            evidence.results[0].verdict,
+            if empty {
+                Verdict::Missing
+            } else {
+                Verdict::Blocked
+            }
+        );
     }
     Ok(())
 }
@@ -614,15 +609,15 @@ fn listings_block_only_the_requested_languages_without_usable_text()
             .report
             .record(Source::PlexSearch, lang, Ok(Remote::Listings(1)));
         let report = summarize(batch, "audio".into(), &[target], vec![], None)?;
-        assert_eq!(report.error.is_some(), blocked);
         assert_eq!(report.source_retry.is_some(), blocked);
-        let evidence = report.evidence.ok_or("missing evidence")?;
-        let outcomes = &evidence.results;
-        if blocked {
-            assert!(outcomes.is_empty());
-        } else {
-            assert_eq!(outcomes[0].verdict, Verdict::Missing);
-        }
+        assert_eq!(
+            report.evidence?.results[0].verdict,
+            if blocked {
+                Verdict::Blocked
+            } else {
+                Verdict::Missing
+            }
+        );
     }
     Ok(())
 }
@@ -871,7 +866,7 @@ async fn waiting_longer_than_the_active_budget_still_allows_comparison()
             lookup: super::Lookup::from_title("Harbor", Some((1, 1))),
             retry: None,
             request: None,
-            previous: false,
+            open_searches: vec![],
             stamp: super::inputs::current(&video)?.stamp,
             video,
         };
@@ -933,6 +928,7 @@ async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() ->
             files: vec![],
             name_taken: false,
             downloaded: false,
+            gap: None,
             detail: String::new(),
         }])?;
         db::query!("UPDATE editions SET state='done', results={results} WHERE id={first}")

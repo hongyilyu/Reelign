@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     num::NonZeroU16,
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,13 +21,14 @@ use process::WorkerGroup;
 pub(crate) use process::managed_worker_count;
 
 use super::{
-    Line, Outcome, Preview, Target, Verdict, inputs, path,
+    Gap, Line, Outcome, Preview, Target, Verdict, inputs, path,
     publication::{Proposal, Provenance, Revision},
     targets,
     verdict::{assign_languages, judge},
 };
 use crate::{
     Alignment, Comparison, Evidence, Origin,
+    comparison::OneTime,
     discovery::Name,
     services::{self, LibrarySources, Lookup},
     video,
@@ -266,7 +266,7 @@ impl CheckEdition {
             AND id NOT IN (SELECT id FROM skipped_editions)
             RETURNING path, fingerprint, title, season, episode, ambiguous, source_retry, search_request,
             (SELECT path FROM library_roots WHERE id = editions.root_id) AS root,
-            previews IS NOT NULL AS previous, (SELECT targets FROM preferences) AS targets"
+            results, (SELECT targets FROM preferences) AS targets"
         )
         .update_returning()
         .await?
@@ -275,6 +275,12 @@ impl CheckEdition {
         };
 
         let video = path(row.try_get("path")?);
+        let previous = row
+            .try_get::<Option<String>>("results")?
+            .map(|json| serde_json::from_str::<Vec<Outcome>>(&json))
+            .transpose()
+            .map_err(std::io::Error::other)?
+            .unwrap_or_default();
         let source = Source {
             root: path(row.try_get("root")?),
             lookup: identity(
@@ -290,7 +296,11 @@ impl CheckEdition {
                 .map(|json| serde_json::from_str(&json))
                 .transpose()
                 .map_err(std::io::Error::other)?,
-            previous: row.try_get("previous")?,
+            open_searches: previous
+                .into_iter()
+                .filter_map(|result| Some((result.target, result.gap?)))
+                .filter(|(_, gap)| !matches!(gap, Gap::File(_)))
+                .collect(),
             video,
             stamp: row.try_get("fingerprint")?,
         };
@@ -319,33 +329,28 @@ impl CheckEdition {
                 evidence,
                 source_summary,
                 source_retry,
-                mut error,
             })) => {
-                let Some(Checked {
+                let Checked {
                     plex_edition,
                     audio,
                     results,
                     previews,
                     speech,
-                }) = evidence
-                else {
-                    // A decoder failure can leave usable downloads, but no new check.
-                    db::query!(
-                        "UPDATE editions SET state = 'blocked', fingerprint = {stamp}, error = {error},
-                        source_summary = {source_summary}, source_retry = {source_retry}
-                        WHERE id = {id} AND generation = {generation} AND state = 'checking'"
-                    ).update().await?;
-                    return Ok(());
+                } = match evidence {
+                    Ok(checked) => checked,
+                    Err(error) => {
+                        // A decoder failure can leave usable downloads, but no new check.
+                        db::query!(
+                            "UPDATE editions SET state = 'blocked', fingerprint = {stamp}, error = {error},
+                            source_summary = {source_summary}, source_retry = {source_retry}
+                            WHERE id = {id} AND generation = {generation} AND state = 'checking'"
+                        ).update().await?;
+                        return Ok(());
+                    }
                 };
-                // A partial search can add new candidates. Keep the previous check
-                // only if replacing it would lose original cues for unchanged inputs.
-                let keep = source.previous
-                    && stamp == source.stamp
-                    && error.is_some()
-                    && self.lost_cues(&previews).await?;
                 let results = serde_json::to_string(&results).map_err(std::io::Error::other)?;
                 let has_download = previews.iter().any(Preview::downloaded);
-                let previews = (!keep && !previews.is_empty())
+                let previews = (!previews.is_empty())
                     .then(|| serde_json::to_vec(&previews))
                     .transpose()
                     .map_err(std::io::Error::other)?;
@@ -362,16 +367,10 @@ impl CheckEdition {
                     .map(|r| serde_json::to_string(&r))
                     .transpose()
                     .map_err(std::io::Error::other)?;
-                if keep && let Some(reason) = &mut error {
-                    reason.push_str(" Showing the previous check.");
-                }
-                let state = if error.is_some() { "blocked" } else { "done" };
                 db::query!(
-                    "UPDATE editions SET state = {state}, revision = {revision}, fingerprint = {stamp}, audio = {audio}, speech = {speech}, plex_edition = {plex_edition},
-                    results = CASE WHEN {keep} THEN results ELSE {results} END,
-                    previews = CASE WHEN {keep} THEN previews ELSE {previews} END, error = {error},
-                    search_request = CASE WHEN {state} = 'blocked' THEN search_request END,
-                    source_summary = {source_summary}, source_retry = {source_retry}
+                    "UPDATE editions SET state = 'done', error = NULL, revision = {revision}, fingerprint = {stamp},
+                    audio = {audio}, speech = {speech}, plex_edition = {plex_edition}, results = {results}, previews = {previews},
+                    search_request = NULL, source_summary = {source_summary}, source_retry = {source_retry}
                     WHERE id = {id} AND generation = {generation} AND state = 'checking'"
                 )
                 .update()
@@ -433,33 +432,6 @@ impl CheckEdition {
         Ok(())
     }
 
-    async fn lost_cues(&self, current: &[Preview]) -> laravel::Result<bool> {
-        let Self { id, generation } = *self;
-        let Some(data) = db::query!(
-            "SELECT previews FROM editions WHERE id = {id} AND generation = {generation}
-            AND state = 'checking' AND previews IS NOT NULL"
-        )
-        .scalar::<Vec<u8>>()
-        .await?
-        else {
-            return Ok(false);
-        };
-        let previous: Vec<Preview> =
-            serde_json::from_slice(&data).map_err(std::io::Error::other)?;
-        fn original(cue: &Line) -> (&std::ops::Range<u32>, &str) {
-            (&cue.original, &cue.text)
-        }
-        Ok(previous.iter().any(|old| {
-            !old.cues.is_empty()
-                && !current.iter().any(|new| {
-                    new.cues
-                        .iter()
-                        .map(original)
-                        .eq(old.cues.iter().map(original))
-                })
-        }))
-    }
-
     async fn block(&self, reason: String) -> laravel::Result<()> {
         let Self { id, generation } = *self;
         db::query!(
@@ -499,7 +471,8 @@ struct Source {
     lookup: Option<Lookup>,
     retry: Option<Vec<u8>>,
     request: Option<services::SearchRequest>,
-    previous: bool,
+    /// From the last check, for the languages a one-time search does not ask for.
+    open_searches: Vec<(Target, Gap)>,
     video: PathBuf,
     stamp: Vec<u8>,
 }
@@ -515,10 +488,10 @@ pub(super) struct Checked {
 pub(super) struct Report {
     revision: Option<Revision>,
     stamp: Vec<u8>,
-    pub(super) evidence: Option<Checked>,
     source_summary: Option<String>,
     source_retry: Option<Vec<u8>>,
-    error: Option<String>,
+    /// The error says why the video could not be checked at all.
+    pub(super) evidence: Result<Checked, String>,
 }
 
 async fn read_inputs(source: &Source) -> Result<(inputs::Inputs, Revision), String> {
@@ -554,7 +527,7 @@ async fn analyze(
     .map_err(timed_out)??;
     let remaining = active_budget.saturating_sub(started.elapsed());
     if let Some(request) = source.request
-        && (!targets.contains(&request.target) || stamp != source.stamp)
+        && !targets.contains(&request.target)
     {
         return Err("Search inputs changed. Check this edition again.".into());
     }
@@ -604,19 +577,23 @@ async fn compare(
     let search = search
         .run(&languages, super::publication::sha256(&inputs), retry)
         .await;
+    let one_time = requested.map(|target| OneTime {
+        target,
+        others: source.open_searches.clone(),
+    });
     let analysis = video::analyze_if_needed(video, &search).await;
     let selected = targets.to_vec();
     let lookup = source.lookup.clone();
     let mut report = tokio::task::spawn_blocking(move || match analysis {
         Ok(mut batch) => {
             batch.attach(search);
+            batch.one_time = one_time;
             summarize(batch, audio, &selected, stamp, lookup.as_ref())
         }
         Err(error) if !search.attempts.is_empty() => Ok(Report {
             revision: None,
             stamp,
-            evidence: None,
-            error: Some(error),
+            evidence: Err(error),
             source_summary: Some(search.summary()),
             source_retry: Some(serde_json::to_vec(&search).map_err(|err| err.to_string())?),
         }),
@@ -627,11 +604,8 @@ async fn compare(
     if read_inputs(source).await?.1 != revision {
         return Err("Video or subtitle files changed during the check. Retry the check.".into());
     }
-    // Older cues can survive a decoder failure and multiple partial retries.
-    // Only bind an entirely successful comparison to its own input bytes.
-    if report.error.is_none() && source.lookup.is_some() {
-        report.revision = Some(revision);
-    }
+    // Each file was compared or failed on its own, all from these input bytes.
+    report.revision = source.lookup.is_some().then_some(revision);
     Ok(report)
 }
 
@@ -657,9 +631,8 @@ pub(super) fn summarize(
     let mut previews = vec![];
     let mut tags = vec![];
     let source_summary = batch.searched().then(|| batch.source_summary());
-    let incomplete = batch.report.attempts.iter().any(|a| a.result.is_err());
-    let mut error = None;
-    for file in batch.candidates {
+    let mut unreadable: Vec<(targets::Hint, String)> = vec![];
+    for file in std::mem::take(&mut batch.candidates) {
         let origin = Provenance::checked(file.origin, file.path.clone(), &batch.report);
         let tag = match file.origin {
             _ if file.result.is_err() => targets::Hint::Other,
@@ -698,11 +671,12 @@ pub(super) fn summarize(
         let assessment = match file.result {
             Ok(a) => a,
             Err(err) => {
-                error = Some(format!("Cannot check {name} ({err})"));
+                let hint = targets::hint(&batch.reference, &file.path);
+                unreadable.push((hint, format!("Cannot check {name} ({err}).")));
                 previews.push(Preview {
                     source,
                     detail: err,
-                    origin: Provenance::Unknown,
+                    origin,
                     approval: None,
                     proposal: Proposal::Inspect,
                     cues: vec![],
@@ -775,15 +749,17 @@ pub(super) fn summarize(
             })
             .collect::<Vec<_>>();
         let proposal = match alignment {
-            _ if forced || assessment.script.is_some() => Proposal::Inspect,
+            _ if forced => Proposal::Inspect,
             _ if cues
                 .iter()
                 .any(|line| line.proposed.as_ref().is_none_or(|range| range.is_empty())) =>
             {
                 Proposal::Inspect
             }
+            Alignment::Unchanged if playable && conflict.is_none() => Proposal::InSync,
+            // Styled scripts are read-only.
+            _ if assessment.script.is_some() => Proposal::Inspect,
             _ if let Some(line) = conflict => Proposal::Conflict(line),
-            Alignment::Unchanged if playable => Proposal::InSync,
             _ if matches!(origin, Provenance::Unknown) => Proposal::Inspect,
             Alignment::Unchanged => Proposal::Unchanged,
             Alignment::Offset(_) => Proposal::Offset,
@@ -818,20 +794,32 @@ pub(super) fn summarize(
         }
     }
     super::verdict::merge_local_copies(&batch.reference, &mut previews, &mut tags);
-    assign_languages(&mut tags, &previews, targets);
-    let mut results: Vec<_> = targets
+    let hints: Vec<_> = unreadable.iter().map(|&(hint, _)| hint).collect();
+    assign_languages(&mut tags, &previews, targets, &hints);
+    let results: Vec<_> = targets
         .iter()
         .map(|&target| {
             let video = &batch.reference;
             let (verdict, files) = judge(video, target, &previews, &tags, identity.is_some());
+            let settled = matches!(verdict, Verdict::InSync | Verdict::Fix(_));
+            let gap = unreadable
+                .iter()
+                .find(|(hint, _)| !settled && target.rank(hint).is_some())
+                .map(|(_, reason)| Gap::File(reason.clone()))
+                .or_else(|| batch.search_gap(target));
             let Some(&first) = files.first() else {
+                let (verdict, detail) = match gap {
+                    Some(_) => (Verdict::Blocked, "No other matching subtitle"),
+                    None => (verdict, "No matching subtitle"),
+                };
                 return Outcome {
                     target,
                     verdict,
                     files,
                     name_taken: false,
                     downloaded: false,
-                    detail: "No matching subtitle".into(),
+                    gap,
+                    detail: detail.into(),
                 };
             };
             let selected = &previews[first];
@@ -845,6 +833,7 @@ pub(super) fn summarize(
                 target,
                 verdict,
                 downloaded: files.iter().any(|&i| previews[i].downloaded()),
+                gap: gap.filter(|gap| !matches!(gap, Gap::Listing(_))),
                 files,
                 name_taken: previews
                     .iter()
@@ -859,43 +848,16 @@ pub(super) fn summarize(
             }
         })
         .collect();
-    if incomplete {
-        error.get_or_insert_with(|| "Subtitle search incomplete. Check source details.".into());
-    } else if error.is_none() {
-        let missing: BTreeSet<_> = results
-            .iter()
-            .filter(|result| result.verdict == Verdict::Missing)
-            .flat_map(|result| result.target.languages())
-            .filter_map(|lang| lang.split('-').next())
-            .collect();
-        if batch.report.attempts.iter().any(|a| {
-            matches!(a.result, Ok(services::Outcome::Listings(_)))
-                && missing.contains(a.language.as_str())
-        }) {
-            error = Some(
-                "Plex offers are listings only. Add a text subtitle or try a direct provider."
-                    .into(),
-            );
-            batch.report.retry_listings(&missing);
-        }
-    }
-    if error.is_some() {
-        results.retain(|result| result.verdict != Verdict::Missing);
-    }
-    let keep_retry = if error.is_some() {
+    let keep_retry = if results.iter().any(|result| result.gap.is_some()) {
+        batch.report.forget_answers();
         source_summary.is_some()
-    } else if results
-        .iter()
-        .any(|result| result.verdict == Verdict::Missing)
-    {
+    } else {
         batch.report.carry_tracks(|hint| {
             results
                 .iter()
                 .any(|r| r.verdict != Verdict::Missing && r.target.rank(&hint).is_some())
         });
         batch.report.downloaded()
-    } else {
-        false
     };
     let source_retry = keep_retry
         .then(|| serde_json::to_vec(&batch.report))
@@ -906,8 +868,7 @@ pub(super) fn summarize(
         stamp,
         source_summary,
         source_retry,
-        error,
-        evidence: Some(Checked {
+        evidence: Ok(Checked {
             plex_edition: batch
                 .report
                 .edition

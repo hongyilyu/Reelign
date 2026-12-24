@@ -9,7 +9,10 @@ use std::{
 };
 
 use super::{Alignment, Cue, Fit, ReviewReason, discovery::Name, review::Guide};
-use crate::services::{Failure, Outcome, Report};
+use crate::{
+    Gap, Target,
+    services::{Failure, Outcome, Report},
+};
 use reelign_core::{SpeechFit, SpeechTrack};
 
 #[cfg(test)]
@@ -24,12 +27,21 @@ pub(super) const COMPARISON_LIMIT: u64 = 16 * MIB;
 pub struct Comparison {
     speech: Option<Arc<Analysis>>,
     pub(crate) report: Report,
+    pub(crate) one_time: Option<OneTime>,
     /// A failed local analysis can be retried with the downloaded tracks.
     pub analysis_error: Option<String>,
     /// The selected video or subtitle reference.
     pub reference: PathBuf,
     /// File results in evidence order, preserving selection order within ties.
     pub candidates: Vec<Candidate>,
+}
+
+/// A search for one language says nothing about the others.
+#[derive(Clone)]
+pub(crate) struct OneTime {
+    pub target: Target,
+    /// What earlier searches for the others left open.
+    pub others: Vec<(Target, Gap)>,
 }
 
 impl std::fmt::Debug for Comparison {
@@ -312,6 +324,7 @@ fn compare_files(
     Comparison {
         speech: None,
         report: Report::default(),
+        one_time: None,
         analysis_error: None,
         reference,
         candidates,
@@ -404,9 +417,12 @@ fn parse(path: &Path, input: &[u8], remaining: &mut u64) -> io::Result<Parsed> {
     }
     let parsed = if crate::discovery::styled(path) {
         let text = decode_script(input)?;
+        let mut cues = reelign_core::parse_ass(&text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        // Scripts often group signs or speakers. Players go by time alone.
+        cues.sort_by_key(|cue| cue.timing.start);
         Parsed {
-            cues: reelign_core::parse_ass(&text)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+            cues,
             script: Some(text),
         }
     } else {
@@ -429,6 +445,7 @@ impl Comparison {
             candidates: vec![],
             speech: None,
             report: Report::default(),
+            one_time: None,
             analysis_error: None,
         }
     }
@@ -436,6 +453,22 @@ impl Comparison {
     /// Whether any optional source has been checked for this video.
     pub fn searched(&self) -> bool {
         !self.report.attempts.is_empty()
+    }
+
+    /// What the search left open for this target, or an earlier one if this
+    /// one-time search did not ask for it.
+    pub(crate) fn search_gap(&self, target: Target) -> Option<Gap> {
+        match &self.one_time {
+            Some(search) if search.target != target => {
+                let mut others = search.others.iter();
+                let (_, gap) = others.find(|(other, _)| *other == target)?;
+                Some(gap.clone())
+            }
+            _ => {
+                let failure = self.report.failure(target).map(Gap::Search);
+                failure.or_else(|| self.report.listing(target).map(Gap::Listing))
+            }
+        }
     }
 
     /// Explain what each configured service found or why the search is incomplete.

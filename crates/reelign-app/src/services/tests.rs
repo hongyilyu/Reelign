@@ -770,6 +770,7 @@ mod library;
 
 mod library_sources;
 mod manual;
+mod partial;
 
 #[tokio::test]
 async fn a_changed_plex_identity_invalidates_previous_provider_matches() -> Test {

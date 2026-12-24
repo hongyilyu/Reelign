@@ -1,5 +1,5 @@
 use super::*;
-use reelign_app::{Episode, Outcome, Series, Shared, Target};
+use reelign_app::{Episode, Gap, Outcome, Series, Shared, Target};
 
 fn edition(id: i64, verdict: Verdict) -> Edition {
     Edition {
@@ -14,6 +14,7 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
             files: vec![0],
             name_taken: false,
             downloaded: false,
+            gap: None,
             detail: String::new(),
         }],
         error: None,
@@ -238,6 +239,7 @@ fn two_languages_of_one_film_are_separate_decisions() {
         files: vec![1],
         name_taken: false,
         downloaded: false,
+        gap: None,
         detail: String::new(),
     });
     let shelf = Shelf::new(Catalog {
@@ -442,4 +444,98 @@ fn missing_episodes_share_local_decisions_but_online_retries_stay_individual() {
         edition.search_target = Some(Target::English);
     }
     assert_eq!(shelf(episodes).decisions.len(), 2);
+}
+
+/// A title with a good or fixable Chinese subtitle, whose English one has a gap.
+fn half(mut item: Item, chinese: Verdict, gap: Gap) -> Item {
+    let results = &mut item.editions[0].results;
+    results.push(Outcome {
+        target: Target::Simplified,
+        verdict: chinese,
+        ..results[0].clone()
+    });
+    results[0].gap = Some(gap);
+    item
+}
+
+fn two_languages(items: Vec<Item>) -> Shelf {
+    Shelf::new(Catalog {
+        items,
+        targets: vec![Target::English, Target::Simplified],
+        ..Catalog::default()
+    })
+}
+
+#[test]
+fn a_language_that_could_not_be_checked_is_the_only_problem() {
+    let gap = || Gap::File("Cannot check Moon.en.srt (Expected a UTF-8 subtitle).".into());
+    let film = |chinese| half(film(1, "Moon (2009)", Verdict::Blocked), chinese, gap());
+    let shelf = two_languages(vec![film(Verdict::InSync)]);
+    let [decision] = shelf.decisions.as_slice() else {
+        panic!("expected one decision")
+    };
+    assert_eq!(
+        shelf.sentence(decision),
+        "Cannot check Moon.en.srt (Expected a UTF-8 subtitle). \
+         Simplified Chinese is available for playback."
+    );
+    assert_eq!(shelf.brief(decision), "English couldn’t be checked");
+    assert_eq!(
+        status(&shelf.catalog.items[0]),
+        "English couldn’t be checked"
+    );
+    assert_eq!(mark(&shelf.catalog.items[0]), Mark::Stuck);
+    let topic = shelf.topic(decision.cases[0]);
+    assert_eq!(
+        topic.headline(1, shelf.language(decision.cases[0])),
+        "1 couldn’t be checked for English subtitles"
+    );
+    // A fix that is ready comes before the language that needs another file.
+    let shelf = two_languages(vec![film(late(1_800))]);
+    assert_eq!(shelf.decisions.len(), 2);
+    assert_eq!(mark(&shelf.catalog.items[0]), Mark::Decide);
+    assert_eq!(
+        subject(&shelf.catalog.items[0]),
+        (1, Some(Target::Simplified))
+    );
+    let fix = &shelf.decisions[0];
+    assert_eq!(shelf.sentence(fix), "Subtitles appear 1.8 seconds late.");
+    assert!(shelf.fix(fix.cases[0], None, 0).is_some());
+    assert!(shelf.fix(shelf.decisions[1].cases[0], None, 0).is_none());
+}
+
+#[test]
+fn with_one_language_every_failed_check_shares_a_line() {
+    let mut whole = film(1, "Moon (2009)", Verdict::InSync);
+    whole.editions[0].state = EditionState::Blocked;
+    let shelf = shelf(vec![whole, film(2, "Dog (2018)", Verdict::Blocked)]);
+    let topics = shelf.decisions.iter().map(|d| shelf.topic(d.cases[0]));
+    assert!(topics.eq([Topic::Blocked(None), Topic::Blocked(None)]));
+    assert_eq!(status(&shelf.catalog.items[1]), "couldn’t be checked");
+}
+
+#[test]
+fn a_failed_search_is_mentioned_with_the_result_it_could_change() {
+    let gap = |source: &str| Gap::Search(format!("{source} is unavailable."));
+    let season = |chinese, sources: [&str; 2]| {
+        let episode = |id, source| {
+            let item = episode(id, "Harbor", 1, id as u16, Verdict::Blocked);
+            half(item, chinese, gap(source))
+        };
+        two_languages(vec![episode(1, sources[0]), episode(2, sources[1])])
+    };
+    let shelf = season(Verdict::InSync, ["Plex", "Plex"]);
+    assert_eq!(shelf.decisions.len(), 1);
+    assert_eq!(shelf.sentence(&shelf.decisions[0]), "Plex is unavailable.");
+    let shelf = season(Verdict::InSync, ["Plex", "SubDL"]);
+    assert_eq!(shelf.decisions.len(), 2);
+    // A found subtitle keeps its own decision.
+    let mut found = film(1, "Moon (2009)", late(500));
+    found.editions[0].results[0].gap = Some(gap("Plex"));
+    let shelf = self::shelf(vec![found]);
+    assert_eq!(
+        shelf.sentence(&shelf.decisions[0]),
+        "Subtitles appear 0.5 seconds late. Plex is unavailable."
+    );
+    assert!(shelf.fix(shelf.decisions[0].cases[0], None, 0).is_some());
 }

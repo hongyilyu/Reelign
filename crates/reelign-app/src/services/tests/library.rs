@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Command, EditionState, Problem, Target, Verdict, boot,
+    Command, EditionState, Gap, Problem, Target, Verdict, boot,
     catalog::{execute, inspect},
 };
 use tokio::process::Command as Process;
@@ -97,6 +97,14 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
             editions: vec![tv, film],
             recheck,
         };
+        let again = || Command::Check {
+            editions: vec![tv],
+            recheck: true,
+        };
+        let failed = |edition: &crate::Edition| {
+            let english = edition.outcome(Target::English);
+            english.is_some_and(|r| matches!(r.gap, Some(Gap::Search(_))))
+        };
         configure(root, &server.url, false)?;
         execute(queue(false)).await?;
         assert!(worker(root)?.status().await?.success());
@@ -114,8 +122,9 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         assert!(worker(root)?.status().await?.success());
         let catalog = execute(Command::List).await?;
         let edition = &catalog.items[1].editions[0];
-        assert_eq!(edition.state, EditionState::Blocked, "{edition:?}");
+        assert_eq!(edition.state, EditionState::Checked, "{edition:?}");
         assert!(matches!(edition.results[0].verdict, Verdict::Review(_)));
+        assert!(failed(edition));
         assert!(
             edition
                 .source_summary
@@ -133,9 +142,10 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
             .map_err(crate::Error::from)?
             .ok_or("retry missing")?;
         assert!(!String::from_utf8(retry)?.contains("private-test-token"));
-        execute(queue(false)).await?;
+        execute(again()).await?;
         assert!(worker(root)?.status().await?.success());
         let catalog = execute(Command::List).await?;
+        assert!(!failed(&catalog.items[1].editions[0]));
         assert!(matches!(
             catalog.items[1].editions[0].problems().next(),
             Some(Problem::Result(_, Verdict::Review(_)))
@@ -158,15 +168,16 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         assert!(worker(root)?.status().await?.success());
         let catalog = execute(Command::List).await?;
         let edition = &catalog.items[1].editions[0];
-        assert_eq!(edition.state, EditionState::Blocked);
+        assert!(failed(edition));
         assert!(
             edition
                 .source_summary
                 .as_ref()
                 .is_some_and(|s| s.contains("expired"))
         );
+        // Text from the last check outlives a source that stopped working.
         assert_eq!(inspect(tv).await?.files, preview);
-        execute(queue(false)).await?;
+        execute(again()).await?;
         assert!(worker(root)?.status().await?.success());
         assert!(matches!(
             execute(Command::List).await?.items[1].editions[0]
@@ -281,8 +292,9 @@ async fn a_partial_search_keeps_distinct_languages_even_for_identical_text() -> 
             assert!(worker(root)?.status().await?.success());
             let catalog = execute(Command::List).await?;
             let edition = &catalog.items[0].editions[0];
-            assert_eq!(edition.state, EditionState::Blocked);
+            assert_eq!(edition.state, EditionState::Checked);
             assert!(matches!(edition.results[0].verdict, Verdict::Review(_)));
+            assert!(edition.results[0].gap.is_some());
             assert!(
                 edition.results[0]
                     .detail
@@ -469,25 +481,12 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
                 assert!(process.status().await?.success());
                 let current = execute(Command::List).await?;
                 let entry = &current.items[0].editions[0];
-                assert_eq!(entry.state, EditionState::Blocked);
-                if decode {
-                    assert!(
-                        entry
-                            .error
-                            .as_deref()
-                            .is_some_and(|e| e.contains("Showing the previous check"))
-                    );
-                }
-                let row = db::query!("SELECT fingerprint,revision FROM editions WHERE id={id}")
+                assert_eq!(entry.current, decode);
+                let row = db::query!("SELECT fingerprint FROM editions WHERE id={id}")
                     .select_one()
                     .await
                     .map_err(crate::Error::from)?
                     .ok_or("missing edition")?;
-                assert!(
-                    row.try_get::<Option<String>>("revision")
-                        .map_err(crate::Error::from)?
-                        .is_none()
-                );
                 let now = row
                     .try_get::<Vec<u8>>("fingerprint")
                     .map_err(crate::Error::from)?;
@@ -496,8 +495,13 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
                 }
                 stamp = Some(now);
                 let held = inspect(id).await?.files;
-                assert_eq!(held[0].cues, before.cues);
-                assert!(held.iter().all(|file| file.approval.is_none()));
+                if decode {
+                    assert!(held.iter().all(|file| file.cues != before.cues));
+                } else {
+                    assert_eq!(entry.state, EditionState::Blocked);
+                    assert_eq!(held[0].cues, before.cues);
+                    assert!(held.iter().all(|file| file.approval.is_none()));
+                }
                 assert!(execute(export(old)).await.is_err());
                 assert!(!output.exists());
             }
@@ -588,7 +592,7 @@ pub(super) async fn spoken_episode(root: &Path) -> Result<(PathBuf, PathBuf), Bo
 
 #[tokio::test]
 #[ignore = "requires FFmpeg, Python 3 and eSpeak NG"]
-async fn direct_download_requires_complete_search_and_current_edition_before_saving() -> Test {
+async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_failed() -> Test {
     use crate::{Proposal, Save, catalog::run_pending};
     let data = tempfile::tempdir()?;
     let root = data.path();
@@ -624,22 +628,38 @@ async fn direct_download_requires_complete_search_and_current_edition_before_sav
         let id = list.items[0].editions[0].id;
         let queue = || Command::Check {
             editions: vec![id],
-            recheck: false,
+            recheck: true,
+        };
+        let save = |approval| {
+            Command::Publish(vec![crate::Fix {
+                approval,
+                target: Target::English,
+                save: Save::BesideVideo,
+                shift_ms: 0,
+            }])
         };
         execute(queue()).await?;
         run_pending(sources.clone()).await?;
         let partial = inspect(id).await?.files;
-        assert!(partial.iter().any(|file| file.downloaded()));
-        assert!(partial.iter().all(|file| file.approval.is_none()));
+        let found = partial.iter().find(|file| file.downloaded());
+        let early = found.and_then(|f| f.approval).ok_or("missing download")?;
+        let list = execute(save(early)).await?;
+        let edition = &list.items[0].editions[0];
+        let result = edition.outcome(Target::English).ok_or("missing result")?;
+        assert!(matches!(result.gap, Some(Gap::Search(_))));
+        assert_eq!(edition.publications[0].path, output);
+        execute(Command::Undo(vec![edition.publications[0].id])).await?;
         assert!(!output.exists());
         execute(queue()).await?;
+        assert!(execute(save(early)).await.is_err());
         run_pending(sources).await?;
+        assert!(execute(save(early)).await.is_err());
         assert_eq!(server.requests().len(), 5);
         let list = execute(Command::List).await?;
         let result = list.items[0].editions[0]
             .outcome(Target::English)
             .ok_or("missing English result")?;
-        assert!(result.downloaded);
+        assert!(result.downloaded && result.gap.is_none());
         let files = inspect(id).await?.files;
         assert_eq!(files.len(), 2);
         let local = files
@@ -652,13 +672,7 @@ async fn direct_download_requires_complete_search_and_current_edition_before_sav
         assert_eq!(file.proposal, Proposal::Offset);
         let approval = file.approval.ok_or("missing checked file")?;
         assert!(!output.exists());
-        execute(Command::Publish(vec![crate::Fix {
-            approval,
-            target: Target::English,
-            save: Save::BesideVideo,
-            shift_ms: 0,
-        }]))
-        .await?;
+        execute(save(approval)).await?;
         let actual = reelign_core::parse_srt(&fs::read_to_string(&output)?)?;
         assert_eq!(fs::read(&mixed)?, late);
         assert_eq!(actual.len(), truth.len());

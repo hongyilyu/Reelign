@@ -191,7 +191,7 @@ async fn library_rechecks_a_listing_without_repeating_completed_provider_searche
         .run(&langs, [0; 32], None)
         .await;
     assert!(first.summary().contains("1 listed"));
-    first.retry_listings(&BTreeSet::from(["en"]));
+    first.forget_answers();
     let saved = serde_json::to_vec(&first)?;
     let next = library
         .admit(Path::new(FILE), Some(&lookup()), None)
@@ -241,4 +241,25 @@ async fn retry_discards_results_when_checked_inputs_change() -> Test {
     assert_eq!(server.requests().len(), 2);
     assert!(second.attempts[0].result.is_err());
     Ok(())
+}
+
+#[test]
+fn a_retry_repeats_failures_and_asks_again_where_nothing_was_found() {
+    let mut report = Report::default();
+    let failed = || Err(Failure::Unavailable);
+    report.record(Source::PlexSelected, "", Ok(Outcome::Empty));
+    report.record(Source::OpenSubtitles, "en", failed());
+    report.record(Source::SubDl, "en", Ok(Outcome::Empty));
+    report.record(Source::OpenSubtitles, "fr", Ok(Outcome::Empty));
+    // Plex lists Chinese without a script.
+    report.record(Source::PlexSearch, "zh", failed());
+    report.record(Source::SubDl, "zh-cn", Ok(Outcome::Empty));
+    report.forget_answers();
+    let kept = report.attempts.iter().map(|a| (a.source, &*a.language));
+    assert!(kept.eq([
+        (Source::OpenSubtitles, "en"),
+        (Source::SubDl, "en"),
+        (Source::PlexSearch, "zh"),
+        (Source::SubDl, "zh-cn"),
+    ]));
 }
