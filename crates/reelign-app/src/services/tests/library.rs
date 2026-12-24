@@ -667,6 +667,9 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
         assert_eq!(edition.publications[0].path, output);
         execute(Command::Undo(vec![edition.publications[0].id])).await?;
         assert!(!output.exists());
+        assert_eq!(result.taken, [false; 2]);
+        // Something else has the usual name by the time of the next check.
+        std::os::unix::fs::symlink("elsewhere", &output)?;
         execute(queue()).await?;
         assert!(execute(save(early)).await.is_err());
         run_pending(sources).await?;
@@ -677,6 +680,7 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
             .outcome(Target::English)
             .ok_or("missing English result")?;
         assert!(result.downloaded && result.gaps.is_empty());
+        assert_eq!(result.taken, [true, false]);
         let files = inspect(id).await?.files;
         assert_eq!(files.len(), 2);
         let local = files
@@ -690,7 +694,8 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
         let approval = file.approval.ok_or("missing checked file")?;
         assert!(!output.exists());
         execute(save(approval)).await?;
-        let actual = reelign_core::parse_srt(&fs::read_to_string(&output)?)?;
+        let second = video.with_extension("reelign.en.srt");
+        let actual = reelign_core::parse_srt(&fs::read_to_string(second)?)?;
         assert_eq!(fs::read(&mixed)?, late);
         assert_eq!(actual.len(), truth.len());
         for (index, (cue, (a, b))) in actual.iter().zip(truth).enumerate() {

@@ -1,3 +1,4 @@
+mod beside;
 mod combined;
 mod downloads;
 mod encoding;
@@ -237,14 +238,19 @@ async fn edited_substituted_and_preexisting_outputs_stay_intact() -> Result<(), 
         let f = Fixture::new().await?;
         fs::write(&f.output, RETIMED)?;
         let approval = f.approve(Proposal::Offset).await?;
-        let state = |catalog: &crate::Catalog| catalog.items[0].editions[0].publications[0].state;
-        let exported = execute(save(approval)).await?;
-        assert_eq!(state(&exported), SaveState::Exported);
+        let apart = async |approval| {
+            let saved = execute(save(approval)).await?;
+            let copy = &saved.items[0].editions[0].publications[0];
+            assert_eq!(copy.path, f.video.with_extension("reelign.en.srt"));
+            assert_eq!(copy.state, SaveState::Saved);
+            execute(Command::Undo(vec![copy.id])).await
+        };
+        apart(approval).await?;
         assert_eq!(fs::read_to_string(&f.output)?, RETIMED);
         fs::remove_file(&f.output)?;
         let approval = f.approve(Proposal::Offset).await?;
         std::os::unix::fs::symlink(&f.source, &f.output)?;
-        execute(save(approval)).await?;
+        apart(approval).await?;
         assert_eq!(fs::read_to_string(&f.source)?, ORIGINAL);
         fs::remove_file(&f.output)?;
         let saved = execute(save(approval)).await?;
@@ -579,51 +585,6 @@ async fn racing_destination_and_tampered_stage_never_replace_another_file() -> R
 }
 
 #[tokio::test]
-async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Error> {
-    let data = tempfile::tempdir()?;
-    let app = boot(data.path().into()).await?;
-    app.scope(async || {
-        let mut f = Fixture::new().await?;
-        // Two characters could be Simplified or Traditional.
-        let short = |text: &str| {
-            text.replace("<i>Keep me</i>\r\n", "")
-                .replace("<i>Keep me</i>\n", "")
-        };
-        f.rename("zh", short(ORIGINAL).as_bytes())?;
-        execute(Command::Targets(vec![
-            Target::Simplified,
-            Target::Traditional,
-        ]))
-        .await?;
-        let mut preview = f.preview(Proposal::Offset);
-        preview.cues[0].text = "你好".into();
-        let approval = f.check(&[preview]).await?[0].approval;
-        let approval = approval.ok_or(Error::Invalid("Expected an actionable preview"))?;
-        let choose = |target, save| {
-            Command::Publish(vec![Fix {
-                approval,
-                target,
-                save,
-                shift_ms: 0,
-            }])
-        };
-        execute(choose(Target::Simplified, Save::BesideVideo)).await?;
-        let dest = f.video.with_extension("zh.srt");
-        // Both use the name `.zh.srt`, so the second copy goes to the exports folder.
-        let exports = execute(choose(Target::Traditional, Save::BesideVideo)).await?;
-        let local = &exports.items[0].editions[0].publications[0];
-        assert_eq!(local.state, SaveState::Exported);
-        assert_ne!(local.path, dest);
-        let name = local.path.file_name().and_then(OsStr::to_str);
-        assert!(name.is_some_and(|n| n.starts_with("Film (2025) ") && n.ends_with(".zh.srt")));
-        assert_eq!(fs::read_to_string(&local.path)?, short(RETIMED));
-        assert_eq!(fs::read_to_string(dest)?, short(RETIMED));
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
 async fn deleted_copies_can_be_recreated_or_undone_without_losing_a_backup() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;
@@ -777,7 +738,7 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
             target: Target::English,
             verdict: crate::Verdict::Missing,
             files: vec![],
-            name_taken: false,
+            taken: [false; 2],
             downloaded: false,
             gaps: vec![],
             guess: false,
@@ -864,7 +825,7 @@ async fn an_answer_about_needing_subtitles_outlives_the_check() -> Result<(), Er
                 target,
                 verdict: crate::Verdict::Missing,
                 files: vec![],
-                name_taken: false,
+                taken: [false; 2],
                 downloaded: false,
                 gaps: vec![],
                 guess: false,

@@ -86,8 +86,26 @@ async fn an_older_encoding_becomes_unicode_even_if_the_times_fit() -> Test {
 }
 
 #[tokio::test]
+async fn a_name_without_a_language_leaves_it_to_the_text_or_the_reader() -> Test {
+    for (text, late, verdict, guess) in [
+        (SIMPLIFIED, 400, Verdict::InSync, false),
+        (SIMPLIFIED, 3_000, Verdict::Fix(Change::Matched), false),
+        (UNCLEAR, 3_000, Verdict::Fix(Change::Matched), true),
+    ] {
+        let service = Service::start(|_, body| in_order(body)).await?;
+        let mut library = Library::new(&service).await?;
+        let files = [("YYeTs.srt", text, late, Proposal::Inspect)];
+        let id = film(&library, &files, false).await?;
+        let catalog = library.finish().await?;
+        let result = &edition(&catalog, id).results[0];
+        assert_eq!((result.verdict, result.guess), (verdict, guess), "{text}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_file_that_fits_but_cannot_be_saved_is_not_missing() -> Test {
-    // Nothing in this name says which language it is, so only the player can use it.
+    // This name says two languages, so only the player can use it.
     for (gbk, late, verdict, detail) in [
         (false, 400, Verdict::InSync, "AI matched"),
         (false, 3_000, Verdict::Review(Doubt::ReadOnly), "AI matched"),
@@ -101,7 +119,7 @@ async fn a_file_that_fits_but_cannot_be_saved_is_not_missing() -> Test {
     ] {
         let service = Service::start(|_, body| in_order(body)).await?;
         let mut library = Library::new(&service).await?;
-        let files = [("YYeTs.srt", SIMPLIFIED, late, Proposal::Inspect)];
+        let files = [("en-ja.srt", SIMPLIFIED, late, Proposal::Inspect)];
         let id = film(&library, &files, gbk).await?;
         let catalog = library.finish().await?;
         let result = &edition(&catalog, id).results[0];
@@ -113,7 +131,7 @@ async fn a_file_that_fits_but_cannot_be_saved_is_not_missing() -> Test {
     let service = Service::start(|_, body| in_order(body)).await?;
     let mut library = Library::new(&service).await?;
     let files = [
-        ("YYeTs.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
+        ("en-ja.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
         ("chs.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
     ];
     let id = film(&library, &files, false).await?;
@@ -131,7 +149,7 @@ async fn a_file_that_fits_but_cannot_be_saved_is_not_missing() -> Test {
     let mut library = Library::new(&service).await?;
     let files = [
         ("chs.srt", SIMPLIFIED, 9_000, Proposal::Inspect),
-        ("YYeTs.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
+        ("en-ja.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
     ];
     let id = film(&library, &files, false).await?;
     let catalog = library.finish().await?;

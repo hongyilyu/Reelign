@@ -52,11 +52,11 @@ async fn downloaded_srt_survives_restart_but_never_replaces_an_original() -> Res
         let checked = preview
             .approval
             .ok_or(Error::Invalid("Expected approval"))?;
-        let local = execute(save(checked)).await?;
-        assert_eq!(
-            local.items[0].editions[0].publications[0].state,
-            SaveState::Exported
-        );
+        let alternate = preview.alternate_path(&f.video, Target::English);
+        assert_eq!(alternate, f.video.with_extension("reelign.en.srt"));
+        let saved = execute(save(checked)).await?;
+        let copy = &saved.items[0].editions[0].publications[0];
+        assert_eq!((copy.state, &copy.path), (SaveState::Saved, &alternate));
         assert!(
             publish(
                 Fix {
@@ -69,8 +69,6 @@ async fn downloaded_srt_survives_restart_but_never_replaces_an_original() -> Res
             .await
             .is_err()
         );
-        let alternate = preview.alternate_path(&f.video, Target::English);
-        assert_eq!(alternate, f.video.with_extension("reelign.en.srt"));
         publish(
             Fix {
                 save: Save::Alternate,

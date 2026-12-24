@@ -37,7 +37,7 @@ pub(crate) use worker::{
 };
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 10;
+const CHECK_VERSION: i64 = 11;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {

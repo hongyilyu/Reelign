@@ -7,8 +7,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::catalog::{
+    scan::{before_release, is_video},
+    targets::{Hint, language_tag, subtitle_qualifier, tag_parts},
+};
+
 pub(super) struct Name {
+    /// In lower case, like all other parts. `written` keeps the capitals.
     stem: String,
+    written: String,
     series: String,
     prefix: usize,
     episodes: HashSet<(Option<u16>, u16)>,
@@ -16,12 +23,11 @@ pub(super) struct Name {
 
 impl Name {
     pub(super) fn parse(path: &Path) -> Self {
-        let stem = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
-        Self::from_stem(stem)
+        let written = path.file_stem().unwrap_or_default().to_string_lossy();
+        Self {
+            written: written.clone().into_owned(),
+            ..Self::from_stem(written.to_lowercase())
+        }
     }
 
     fn from_stem(stem: String) -> Self {
@@ -68,6 +74,7 @@ impl Name {
             .filter(|c| c.is_alphanumeric())
             .collect();
         Self {
+            written: String::new(),
             stem,
             series,
             prefix,
@@ -118,6 +125,23 @@ impl Name {
             && self.episodes == candidate.episodes
             && (candidate.series == self.series || candidate.series.is_empty());
         same_name || same_episode
+    }
+
+    /// What this name adds to the name of a video.
+    fn after(&self, video: &str) -> Option<&str> {
+        let tail = self.stem.strip_prefix(video)?;
+        (tail.is_empty() || tail.starts_with(SEPARATORS)).then_some(tail)
+    }
+
+    /// Whether only a group name or details of the release tell a subtitle from this video,
+    /// as in `Film.YYeTs.srt`.
+    fn matches_release(&self, candidate: &Self) -> bool {
+        self.episodes == candidate.episodes
+            && candidate.after(&self.stem).is_some_and(|tail| {
+                let start = candidate.written.len().checked_sub(tail.len());
+                let written = start.and_then(|start| candidate.written.get(start..));
+                written.is_some_and(release_suffix)
+            })
     }
 
     // Players may also claim any dotted suffix. Check the underlying video
@@ -216,6 +240,7 @@ pub(super) fn subtitle_folder(path: &Path) -> bool {
 #[derive(Default)]
 pub(super) struct Sidecars {
     paths: Vec<(PathBuf, Name)>,
+    videos: Vec<Name>,
     pub error: Option<std::io::Error>,
 }
 
@@ -257,6 +282,8 @@ impl Sidecars {
                 } else if kind.is_file() && supported(&file) && !crate::catalog::marked(&file) {
                     let name = Name::parse(&file);
                     list.paths.push((file, name));
+                } else if kind.is_file() && dir == parent && is_video(&file) {
+                    list.videos.push(Name::parse(&file));
                 }
             }
         }
@@ -274,9 +301,18 @@ impl Sidecars {
         let name = Name::parse(video);
         let mut found = Vec::new();
         for (path, candidate) in &self.paths {
+            // Of several videos whose names it starts with, the longest has it.
+            let another = || {
+                let mut longer = self
+                    .videos
+                    .iter()
+                    .filter(|v| v.stem.len() > name.stem.len());
+                longer.any(|video| candidate.after(&video.stem).is_some())
+            };
             if !candidate.stem.ends_with(".synced")
                 && !candidate.stem.ends_with(".reviewed")
-                && name.matches_sidecar(candidate)
+                && (name.matches_sidecar(candidate)
+                    || name.matches_release(candidate) && !another())
             {
                 found.push(path.clone());
             }
@@ -285,14 +321,51 @@ impl Sidecars {
     }
 }
 
+const SEPARATORS: [char; 4] = ['.', ' ', '-', '_'];
+
 // A separator can also introduce a sequel or a different movie title.
 fn subtitle_suffix(tail: &str) -> bool {
-    tail.is_empty()
-        || tail.starts_with(['.', ' ', '-', '_'])
-            && crate::catalog::targets::tag_parts(tail).all(|part| {
-                use crate::catalog::targets::{Hint, language_tag, subtitle_qualifier};
-                subtitle_qualifier(part) || language_tag(part) != Hint::Unknown
-            })
+    tail.is_empty() || tail.starts_with(SEPARATORS) && tag_parts(tail).all(subtitle_word)
+}
+
+fn subtitle_word(part: &str) -> bool {
+    subtitle_qualifier(part) || language_tag(part) != Hint::Unknown
+}
+
+/// The one rule for what may follow a video's name besides languages: details of the release
+/// and names of groups. Any other word could belong to the title of another film, and so
+/// could a number. Nobody writes a title like `YYeTs`, but `ALIEN.RESURRECTION` is one.
+fn release_suffix(tail: &str) -> bool {
+    // The first is this app. A copy can lose its mark when it moves to another drive.
+    const KNOWN: &[&str] = &[
+        "reelign",
+        "yyets",
+        "人人影视",
+        "yts",
+        "yify",
+        "rarbg",
+        "sparks",
+        "fgt",
+        "cmct",
+        "frds",
+        "web",
+        "dvd",
+    ];
+    let mixed = |part: &str| {
+        part.chars().skip(1).any(char::is_uppercase) && part.chars().any(char::is_lowercase)
+    };
+    let half = |part: &str| {
+        let mut kinds = ["part", "cd", "disc"].iter();
+        kinds.any(|kind| {
+            part.strip_prefix(kind)
+                .is_some_and(|n| n.parse::<u16>().is_ok())
+        })
+    };
+    !tag_parts(&tail.to_lowercase()).any(half)
+        && tag_parts(before_release(tail)).all(|written| {
+            let part = &*written.to_lowercase();
+            subtitle_word(part) || mixed(written) || KNOWN.contains(&part) || part.contains("字幕")
+        })
 }
 
 #[cfg(test)]
@@ -412,6 +485,99 @@ mod tests {
         }
         expected.sort();
         assert_eq!(nearby(&dir.path().join("Film.mkv")), expected);
+        Ok(())
+    }
+
+    /// The subtitles found for each of these videos, all in one folder.
+    fn found(videos: &[&str], subtitles: &[&str]) -> std::io::Result<Vec<Vec<String>>> {
+        let dir = tempfile::tempdir()?;
+        for name in videos.iter().chain(subtitles) {
+            fs::write(dir.path().join(name), "")?;
+        }
+        let names = |video: &&str| {
+            let paths = nearby(&dir.path().join(video)).into_iter();
+            let name = |path: PathBuf| Some(path.file_name()?.to_string_lossy().into_owned());
+            paths.filter_map(name).collect()
+        };
+        Ok(videos.iter().map(names).collect())
+    }
+
+    #[test]
+    fn a_group_or_release_after_the_name_of_a_film_still_belongs_to_it() -> std::io::Result<()> {
+        let names = [
+            "Film-WiKi.srt",
+            "Film.1080p.BluRay.x264-SPARKS.en.srt",
+            "Film.Extended.srt",
+            "Film.RARBG.srt",
+            "Film.WEB-DL.DDP5.1.H.264-NTb.srt",
+            "Film.YYeTs.srt",
+            "Film.YYeTs.简体.srt",
+            "Film.[YYeTs].chs&eng.srt",
+            "Film.en.ShAaNiG.srt",
+            "Film.reelign.en.srt",
+            "Film.人人影视.srt",
+            "Film.远鉴字幕组.srt",
+            "film.yts.mx.srt",
+        ];
+        let titles = [
+            "Film.2.srt",
+            "Film.Part2.srt",
+            "Film.PART2.srt",
+            "Film.CD1.srt",
+            "Film.720p.BluRay.CD1.srt",
+            "Film.II.srt",
+            "Film.2049.1080p.BluRay.srt",
+            "Film.Returns.srt",
+            "Film.Returns.1080p.YYeTs.srt",
+            "Film.RETURNS.srt",
+            "Film.外传.YYeTs.srt",
+            "Film.S01E02.YYeTs.srt",
+            "FilmYYeTs.srt",
+            "Films.YYeTs.srt",
+        ];
+        let all = [&names[..], &titles[..]].concat();
+        assert_eq!(found(&["Film.mkv"], &all)?, [names]);
+        Ok(())
+    }
+
+    #[test]
+    fn of_two_videos_the_one_with_the_longer_name_has_the_file() -> std::io::Result<()> {
+        let subtitles = [
+            "Alien.Resurrection.YYeTs.srt",
+            "Alien.Resurrection.srt",
+            "Alien.YYeTs.srt",
+        ];
+        for sequel in ["Alien.Resurrection.mkv", "Alien.Resurrection.1997.mkv"] {
+            let [first, second] = &found(&["Alien.mkv", sequel], &subtitles)?[..] else {
+                panic!("two videos");
+            };
+            assert_eq!(first[..], subtitles[2..]);
+            // A year in the name of the video is missing from both files.
+            let own = if sequel.contains("1997") { 0 } else { 2 };
+            assert_eq!(second[..], subtitles[..own]);
+        }
+        let releases = ["Film.YYeTs.mkv", "Film.mkv"];
+        let subtitles = ["Film.WiKi.srt", "Film.YYeTs.WiKi.srt"];
+        let own = [vec![subtitles[1].to_owned()], vec![subtitles[0].to_owned()]];
+        assert_eq!(found(&releases, &subtitles)?, own);
+        let numbered = ["Film.2.mkv", "Film.mkv"];
+        let own = [vec!["Film.2.srt".to_owned()], vec![]];
+        assert_eq!(found(&numbered, &["Film.2.srt", "Film.Part2.srt"])?, own);
+        Ok(())
+    }
+
+    #[test]
+    fn capitals_alone_never_make_a_group() -> std::io::Result<()> {
+        let subtitles = [
+            "ALIEN.1080P.BLURAY.srt",
+            "ALIEN.RARBG.srt",
+            "ALIEN.RESURRECTION.srt",
+            "ALIEN.人人影视.srt",
+        ];
+        for video in ["ALIEN.mkv", "Alien.mkv"] {
+            let own = [subtitles[0], subtitles[1], subtitles[3]];
+            assert_eq!(found(&[video], &subtitles)?, [own]);
+        }
         Ok(())
     }
 

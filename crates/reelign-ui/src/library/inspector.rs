@@ -54,15 +54,24 @@ fn options(
             .find(|p| p.replaces(path, target))
             .map(|p| p.id)
     };
-    let primary = target.sidecar_path(&edition.path);
+    let usual = target.sidecar_path(&edition.path);
+    let second = target.alternate_path(&edition.path);
     let alternate = file.alternate_path(&edition.path, target);
-    choices(
+    let beside = prior(&usual).or_else(|| prior(&second));
+    let place = edition.copy_path(target);
+    let mut actions = choices(
         file.proposal,
-        file.occupies_destination(&edition.path, target),
-        prior(&primary),
+        file.occupies_destination(&edition.path, target) || beside.is_none() && place.is_none(),
+        beside,
         prior(&alternate),
         preferred,
-    )
+    );
+    // Beside the video, an alternate has the second name too.
+    actions.dedup_by_key(|(_, action)| *action);
+    if alternate == second && place.is_none() {
+        actions.retain(|(_, action)| *action != Save::Alternate);
+    }
+    actions
 }
 
 fn choices(
@@ -272,7 +281,7 @@ impl Library {
                     "This download needs a file for playback. Copy its text and timing unchanged."
                 }
                 Proposal::Unchanged => {
-                    "This subtitle is stored separately. Copy its text and timing unchanged."
+                    "Players may not find this subtitle. Copy its text and timing unchanged."
                 }
                 Proposal::Encoded => {
                     "Some players can’t read the text format of this file. Save a copy that they can read. The words and timing stay the same."
@@ -429,7 +438,11 @@ impl Library {
                 ),
                 Save::BesideVideo => (
                     "Save the copy",
-                    target.sidecar_path(&edition.path).display().to_string(),
+                    edition
+                        .copy_path(target)
+                        .unwrap_or_default()
+                        .display()
+                        .to_string(),
                 ),
             };
             let publish = self.folder_action(

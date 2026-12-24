@@ -13,7 +13,7 @@ use super::{
     series::Series,
     targets::{Reading, Target},
 };
-use crate::text::{Script, Timed, script};
+use crate::text::{Script, Timed, language, script};
 
 /// Catalog operations. Only explicit publication commands can modify sidecars.
 #[derive(Debug)]
@@ -342,6 +342,20 @@ impl Edition {
         self.results.iter().find(|r| r.target == target)
     }
 
+    /// Where a new copy beside the video would go. `None` means that it has to be exported.
+    pub fn copy_path(&self, target: Target) -> Option<PathBuf> {
+        let taken = self.outcome(target)?.taken;
+        let ours = |path: &Path| {
+            let mut copies = self.publications.iter();
+            copies.any(|p| {
+                p.path == path && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
+            })
+        };
+        let paths = target.copy_paths(&self.path).into_iter().zip(taken);
+        let mut free = paths.filter(|(path, taken)| !taken && !ours(path));
+        free.next().map(|(path, _)| path)
+    }
+
     /// Permission to save this candidate, while its check is current.
     pub fn approval(&self, candidate: usize) -> Option<Approval> {
         self.current.then_some(Approval {
@@ -371,8 +385,9 @@ pub struct Outcome {
     pub verdict: Verdict,
     /// Positions of the previews behind the verdict, best first.
     pub files: Vec<usize>,
-    /// A file of the user's already has the name a player looks for.
-    pub name_taken: bool,
+    /// Which names a copy beside the video cannot have: the one a player looks for, and the
+    /// second one for when that is taken. Noted at the end of a check.
+    pub taken: [bool; 2],
     /// A proposed file comes from a provider and needs individual review.
     #[serde(default)]
     pub downloaded: bool,
@@ -564,11 +579,16 @@ impl Preview {
         script(self.timed())
     }
 
+    /// The language other than Chinese that the text is clearly in.
+    pub(super) fn language(&self) -> Option<Target> {
+        language(self.timed())
+    }
+
     pub(super) fn reading(&self, video: &Path) -> Reading {
         Reading::new(self.origin.hint(video), self.timed())
     }
 
-    fn timed(&self) -> impl Iterator<Item = Timed<'_>> {
+    fn timed(&self) -> impl Iterator<Item = Timed<'_>> + Clone {
         self.cues
             .iter()
             .map(|line| (&line.original, line.text.as_str()))

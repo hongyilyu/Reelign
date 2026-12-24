@@ -692,7 +692,9 @@ fn settle(
         };
         result.files = vec![file];
         result.downloaded = preview.downloaded();
-        result.guess = guess || unclear && result.verdict != Verdict::Review(Doubt::Script);
+        result.guess = guess
+            || unclear && result.verdict != Verdict::Review(Doubt::Script)
+            || matches!(result.verdict, Verdict::Fix(_)) && preview.unproven(video, result.target);
         // Files that could not be read no longer matter. A failed search still can.
         result.gaps.retain(Gap::is_search);
         result.detail = format!("AI matched the lines to the speech · {}", preview.source);

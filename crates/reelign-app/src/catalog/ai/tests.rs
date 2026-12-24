@@ -108,7 +108,7 @@ impl Library {
             target: Target::English,
             verdict: Verdict::Review(Doubt::Timing),
             files: vec![0],
-            name_taken: false,
+            taken: [false; 2],
             downloaded: false,
             gaps: vec![],
             guess: false,

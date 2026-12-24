@@ -1,8 +1,62 @@
 //! What lists, headlines and sentences call things.
 
-use reelign_app::{AiTiming, Change, Doubt, Gap, Item, Outcome, Problem, SaveState, Verdict};
+use reelign_app::{
+    AiTiming, Change, Doubt, Gap, Item, Outcome, Problem, Save, SavePreference, SaveState, Verdict,
+};
 
-use super::{Mark, mark};
+use super::{Case, Mark, Place, Shelf, mark};
+
+impl Shelf {
+    /// Where a fix will go. The original always stays as it is.
+    pub fn destination(
+        &self,
+        case: Case,
+        save: Save,
+        many: bool,
+        chosen: SavePreference,
+    ) -> String {
+        if matches!(
+            case.problem,
+            Problem::Result(_, Verdict::Review(Doubt::Cut))
+        ) {
+            return "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
+                .into();
+        }
+        let place = match (save, self.place(case)) {
+            (Save::Alternate, _) => {
+                return "Keeps an alternate beside the subtitle or, for downloads, the video. \
+                        An occupied name sends the copy to exports."
+                    .into();
+            }
+            (Save::Export, _) if chosen == SavePreference::Export => {
+                return "Saves to Reelign’s exports folder as selected in Settings.".into();
+            }
+            (Save::Export, _) if many => {
+                "Nothing can be saved next to these videos, so the copies go to Reelign’s exports folder.".into()
+            }
+            (Save::Export, _) => {
+                "Nothing can be saved next to this video, so the copy goes to Reelign’s exports folder.".into()
+            }
+            (_, Place::Usual) if many => "Saves a new file next to each video.".into(),
+            _ if many => {
+                "The names a player looks for are taken, so each copy gets another name next to its video.".into()
+            }
+            (_, place) => {
+                let target = case.problem.target();
+                let path = target.and_then(|target| self.edition(case).copy_path(target));
+                let path = path.unwrap_or_default();
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                match place {
+                    Place::Usual => format!("Saves {name} next to the video."),
+                    _ => format!(
+                        "The name a player looks for is taken, so this saves {name} next to the video."
+                    ),
+                }
+            }
+        };
+        format!("{place} Your files stay as they are.")
+    }
+}
 
 pub(in crate::library) fn season_name(season: Option<u16>) -> String {
     match season {

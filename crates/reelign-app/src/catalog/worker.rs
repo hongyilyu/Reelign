@@ -350,7 +350,10 @@ impl CheckEdition {
                         return Ok(());
                     }
                 };
-                let found = results;
+                let video = source.video.clone();
+                let found = super::publication::note_names(id, source.root.clone(), video, results)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 let results = serde_json::to_string(&found).map_err(std::io::Error::other)?;
                 let files = previews;
                 let previews = (!files.is_empty())
@@ -769,7 +772,7 @@ pub(super) fn summarize(
                 if within_reach {
                     "may show the wrong characters until the file is saved as UTF-8."
                 } else {
-                    "need it beside the video."
+                    "need it beside the video and named after it."
                 }
             );
         }
@@ -878,7 +881,7 @@ pub(super) fn summarize(
                     target,
                     verdict,
                     files,
-                    name_taken: false,
+                    taken: [false; 2],
                     downloaded: false,
                     gaps,
                     guess: false,
@@ -909,6 +912,8 @@ pub(super) fn summarize(
                 downloaded: files.iter().any(|&i| previews[i].downloaded()),
                 gaps,
                 guess: guesses.contains(&first)
+                    || matches!(verdict, Verdict::Fix(_) | Verdict::Review(Doubt::Choice))
+                        && files.iter().any(|&i| previews[i].unproven(video, target))
                     || verdict != Verdict::Review(Doubt::Script)
                         && readings[first].hint(target) == targets::Hint::Chinese,
                 untimed: (untimed.into_iter())
@@ -919,9 +924,7 @@ pub(super) fn summarize(
                     .collect(),
                 ai: false,
                 files,
-                name_taken: previews
-                    .iter()
-                    .any(|file| file.occupies_destination(video, target)),
+                taken: [false; 2],
                 detail: if verdict == Verdict::InSync && identity.is_none() {
                     format!(
                         "Available for playback. Verify the edition, language and timing · {name}"

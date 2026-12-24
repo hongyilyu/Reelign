@@ -187,9 +187,10 @@ pub(super) fn merge_local_copies(
     }
 }
 
-/// A file without a label stands for one language: the first requested one that no labeled
-/// file covers and that its writing allows. Chinese goes by the text instead. A language with an
-/// unreadable file of its own comes last. Returns the files that fit several languages.
+/// A file without a label stands for one language: the one its text is clearly in, or else the
+/// first requested one that no labeled file covers and that its writing allows. Chinese goes by
+/// the text instead. A language with an unreadable file of its own comes last. Returns the files
+/// that fit several languages.
 pub(super) fn assign_languages(
     readings: &mut [Reading],
     previews: &[Preview],
@@ -211,7 +212,13 @@ pub(super) fn assign_languages(
             continue;
         }
         let script = file.script();
-        let fits = |t: &&Target| !t.chinese() && expected(**t) == script;
+        // One that already fits stays available, whatever it is in.
+        let known = file
+            .language()
+            .filter(|language| targets.contains(language) || file.proposal != Proposal::InSync);
+        let fits = |&&target: &&Target| {
+            !target.chinese() && known.map_or(expected(target) == script, |known| known == target)
+        };
         if targets.iter().filter(fits).count() > 1 {
             guesses.push(i);
         }

@@ -1,3 +1,5 @@
+mod places;
+
 use super::*;
 use reelign_app::{Episode, Gap, Outcome, Series, Shared, Target};
 
@@ -12,7 +14,7 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
             target: Target::English,
             verdict,
             files: vec![0],
-            name_taken: false,
+            taken: [false; 2],
             downloaded: false,
             gaps: vec![],
             guess: false,
@@ -241,7 +243,7 @@ fn two_languages_of_one_film_are_separate_decisions() {
         target: Target::French,
         verdict: late(900),
         files: vec![1],
-        name_taken: false,
+        taken: [false; 2],
         downloaded: false,
         gaps: vec![],
         guess: false,
@@ -283,19 +285,6 @@ fn a_result_from_an_outdated_check_offers_no_fix() {
     item.editions[0].current = false;
     let stale = shelf(vec![item]);
     assert!(stale.fix(case(&stale), None, 0).is_none());
-}
-
-#[test]
-fn a_taken_name_is_saved_apart_and_decided_apart() {
-    let mut taken = episode(2, "Harbor", 1, 2, late(2_400));
-    taken.editions[0].results[0].name_taken = true;
-    let shelf = shelf(vec![episode(1, "Harbor", 1, 1, late(2_400)), taken]);
-    let saves: Vec<_> = shelf
-        .decisions
-        .iter()
-        .filter_map(|d| Some(shelf.fix(d.cases[0], None, 0)?.save))
-        .collect();
-    assert_eq!(saves, [Save::BesideVideo, Save::Export]);
 }
 
 #[test]
@@ -744,14 +733,16 @@ fn a_text_can_be_accepted_at_once_if_there_is_nothing_to_open() {
 fn a_copy_for_an_older_text_format_goes_where_players_will_use_it() {
     let encode = Verdict::Fix(Change::Encode);
     let mut taken = film(2, "Dog (2018)", encode);
-    taken.editions[0].results[0].name_taken = true;
+    taken.editions[0].results[0].taken = [true, false];
     let shelf = shelf(vec![film(1, "Moon (2009)", encode), taken]);
-    let saves = shelf.decisions.iter().map(|d| {
+    let places = shelf.decisions.iter().map(|d| {
         assert!(shelf.sentence(d).contains("text format"));
         assert_eq!(shelf.topic(d.cases[0]), Topic::Copy);
-        shelf.fix(d.cases[0], None, 0).map(|fix| fix.save)
+        let save = shelf.fix(d.cases[0], None, 0).map(|fix| fix.save);
+        assert_eq!(save, Some(Save::BesideVideo));
+        shelf.place(d.cases[0])
     });
-    assert!(saves.eq([Some(Save::Alternate), Some(Save::BesideVideo)]));
+    assert!(places.eq([Place::Second, Place::Usual]));
 }
 
 fn timed_by_ai(id: i64, title: &str, verdict: Verdict) -> Item {

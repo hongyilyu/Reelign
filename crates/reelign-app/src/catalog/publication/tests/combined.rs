@@ -309,7 +309,7 @@ fn actual_episode_conflicts_and_disagreeing_image_guides_are_inspection_only()
 }
 
 #[test]
-fn a_check_records_language_identity_and_a_taken_name() -> Result<(), Box<dyn std::error::Error>> {
+fn a_check_records_language_and_identity() -> Result<(), Box<dyn std::error::Error>> {
     use crate::{Change, Doubt, Outcome, Verdict};
     let video = Path::new("/fixture/Film (2025).mkv");
     let targets = [Target::English, Target::French];
@@ -351,9 +351,7 @@ fn a_check_records_language_identity_and_a_taken_name() -> Result<(), Box<dyn st
     let unlabeled = check("srt", true)?;
     let verdicts: Vec<_> = unlabeled.iter().map(|r| r.verdict).collect();
     assert_eq!(verdicts, [fix, Verdict::Missing]);
-    assert!(!unlabeled[0].name_taken);
-    let named = &check("en.srt", true)?[0];
-    assert_eq!((named.verdict, named.name_taken), (fix, true));
+    assert_eq!(check("en.srt", true)?[0].verdict, fix);
     assert_eq!(
         check("en.srt", false)?[0].verdict,
         Verdict::Review(Doubt::Identity)

@@ -107,6 +107,17 @@ pub(super) fn mark(item: &Item) -> Mark {
     }
 }
 
+/// Where a copy goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// Beside the video, under the name a player looks for.
+    Usual,
+    /// Beside the video, under another name.
+    Second,
+    /// Nothing can be saved beside the video.
+    Exports,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Count {
     /// Titles that take part in checks.
@@ -341,7 +352,7 @@ impl Shelf {
                 Problem::Result(y, two),
             ) => (x, one) == (y, two) && !self.needs_own_look(a) && !self.needs_own_look(b),
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
-                let same = |case| self.outcome(case).map(|o| (o.name_taken, o.ai));
+                let same = |case| (self.place(case), self.by_ai(case));
                 x == y
                     && !self.needs_own_look(a)
                     && !self.needs_own_look(b)
@@ -386,6 +397,18 @@ impl Shelf {
         let compared = |o: &Outcome| o.ai && matches!(o.verdict, Verdict::Fix(_));
         self.outcome(case)
             .is_some_and(|o| o.guess || o.downloaded && !compared(o) || unasked(o))
+    }
+
+    /// Where a copy for this case goes.
+    pub fn place(&self, case: Case) -> Place {
+        let edition = self.edition(case);
+        let target = case.problem.target();
+        let path = target.and_then(|target| Some((target, edition.copy_path(target)?)));
+        match path {
+            None => Place::Exports,
+            Some((target, path)) if path == target.sidecar_path(&edition.path) => Place::Usual,
+            Some(_) => Place::Second,
+        }
     }
 
     pub fn by_ai(&self, case: Case) -> bool {
@@ -595,7 +618,7 @@ impl Shelf {
                     "The download needs a file for playback. Check the text and timing before copying.".into()
                 }
                 Verdict::Fix(Change::Copy) => {
-                    "The subtitle is stored separately. Check it before copying without a shift.".into()
+                    "Players may not find this subtitle. Check it before copying without a shift.".into()
                 }
                 Verdict::Fix(Change::Encode) => {
                     "The timing fits, but some players can’t read this text format. A new copy fixes that."
@@ -675,11 +698,11 @@ impl Shelf {
         let edition = self.edition(case);
         let outcome = edition.outcome(target)?;
         let save = match verdict {
-            Verdict::Fix(_) | Verdict::Review(Doubt::Choice) if !outcome.name_taken => {
+            Verdict::Fix(_) | Verdict::Review(Doubt::Choice)
+                if self.place(case) != Place::Exports =>
+            {
                 Save::BesideVideo
             }
-            // Players would keep showing the file that holds the name.
-            Verdict::Fix(Change::Encode) => Save::Alternate,
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut) => Save::Export,
             _ => return None,
         };
