@@ -161,6 +161,24 @@ async fn a_second_video_with_the_same_name_is_noticed_before_saving() -> Result<
 }
 
 #[tokio::test]
+async fn a_video_that_claims_only_the_usual_name_leaves_the_second() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        fs::write(f.video.with_extension("en.mkv"), "another film")?;
+        let approval = f.result(Proposal::Offset).await?;
+        let place = Place::Second(f.second());
+        assert_eq!(f.state(&execute(Command::List).await?), (1, place));
+        let saved = execute(save(approval)).await?;
+        let copy = &saved.items[0].editions[0].publications[0];
+        assert_eq!((copy.state, &copy.path), (SaveState::Saved, &f.second()));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn undo_does_not_bring_back_a_promise_that_a_second_video_broke() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;

@@ -261,6 +261,25 @@ fn a_clear_text_counts_beside_a_file_with_the_language_in_its_name() -> Result<(
             [1],
         ),
         (group(ENGLISH_TALK), fitting(), InSync, [1]),
+        // Unless it is clearly in another language.
+        (
+            group(ENGLISH_TALK),
+            written("srt", FITS, SPANISH_TALK),
+            FIX,
+            [0],
+        ),
+        (
+            group(ENGLISH_TALK),
+            written("srt", FITS, RUSSIAN_TALK),
+            FIX,
+            [0],
+        ),
+        (
+            group("Yes."),
+            written("srt", FITS, SPANISH_TALK),
+            InSync,
+            [1],
+        ),
         // But a player shows the one with the language in its name.
         (late(), fitting(), earlier, [0]),
     ] {
@@ -268,6 +287,11 @@ fn a_clear_text_counts_beside_a_file_with_the_language_in_its_name() -> Result<(
         assert_eq!(verdicts(&checked), [expected]);
         assert_eq!(checked.results[0].files, files);
     }
+    // The unclear one could still be in the other language.
+    let files = vec![fitting(), written("srt", LATE, "Yes.")];
+    let checked = check(files, &[English, French], Report::default())?;
+    assert_eq!(verdicts(&checked), [InSync, FIX]);
+    assert!(checked.results[1].guess);
     // To pick one of these, the reader has to see the lines.
     let files = vec![
         written("YYeTs.srt", LATE, "Yes."),

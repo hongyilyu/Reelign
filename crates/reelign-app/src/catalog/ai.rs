@@ -548,7 +548,8 @@ impl Lane {
         let error = unanswered.then_some(UNUSABLE);
         // The check can be hours old by now.
         let results = note_names(id, root, video, results).await;
-        let results = results.map_err(|error| error.to_string())?;
+        let results =
+            results.map_err(|error| format!("Cannot read or store the timing ({error})."))?;
         store(film, &results, &json, &revision, error).await
     }
 

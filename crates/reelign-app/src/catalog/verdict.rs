@@ -188,9 +188,10 @@ pub(super) fn merge_local_copies(
 }
 
 /// If neither its name nor its text shows the language, a file stands for one language: the
-/// first requested one that no other file shows and that its writing allows. A file that already
-/// plays only makes way for a name, and it counts whatever its text says. A language with an
-/// unreadable file of its own comes last. Returns the files that fit several languages.
+/// first requested one that no other file shows and that its writing allows. A language with an
+/// unreadable file of its own comes last. One that already plays needs nothing, so it only makes
+/// way for a name, or for a clear text if its own is clearly in another language. Returns the
+/// files that fit several languages.
 pub(super) fn assign_languages(
     readings: &mut [Reading],
     previews: &[Preview],
@@ -198,51 +199,38 @@ pub(super) fn assign_languages(
     unreadable: &[Hint],
 ) -> Vec<usize> {
     let labeled = |target: Target, tag: &Hint| *tag == Hint::Tagged(target);
-    let open = |playing: bool| {
-        let covered = |target: Target| {
-            readings.iter().zip(previews).any(|(reading, file)| {
-                let by_name = playing || file.proposal == Proposal::InSync;
-                let shown = if by_name {
-                    reading.name
-                } else {
-                    reading.hint(target)
-                };
-                labeled(target, &shown) && !inspection_fallback(file)
-            })
-        };
-        let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
-        open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));
-        open
-    };
-    let (playing, others) = (open(true), open(false));
+    let useful = readings.iter().zip(previews);
+    let useful = useful.filter(|(_, file)| !inspection_fallback(file));
+    let useful = useful.map(|(reading, _)| *reading).collect::<Vec<_>>();
+    let named = |target| useful.iter().any(|r| labeled(target, &r.name));
+    let written = |target| (useful.iter()).any(|r| labeled(target, &r.hint(target)));
+    let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !named(t)).collect();
+    open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));
     let mut guesses = vec![];
     for (i, (reading, file)) in readings.iter_mut().zip(previews).enumerate() {
         if reading.name != Hint::Unknown {
             continue;
         }
+        let plays = file.proposal == Proposal::InSync;
         let clear = !reading.text.chinese() && reading.text != Hint::Unknown;
-        if clear && file.proposal != Proposal::InSync {
+        if clear && !plays {
             continue;
         }
         let script = file.script();
-        let asked = |target: &Target| reading.text == Hint::Tagged(*target);
-        let fits = |target: &&Target| {
+        let asked = clear && targets.iter().any(|&t| labeled(t, &reading.text));
+        let fits = |&&target: &&Target| {
             !target.chinese()
-                && if clear && targets.iter().any(asked) {
-                    asked(target)
-                } else {
-                    expected(**target) == script
+                && match asked {
+                    true => labeled(target, &reading.text),
+                    false => expected(target) == script,
                 }
         };
         if targets.iter().filter(fits).count() > 1 {
             guesses.push(i);
         }
-        let open = match file.proposal {
-            Proposal::InSync => &playing,
-            _ => &others,
-        };
-        reading.name = open
-            .iter()
+        let stays = plays && (asked || !clear);
+        reading.name = (open.iter())
+            .filter(|&&target| stays || !written(target))
             .find(fits)
             .map_or(Hint::Other, |&t| Hint::Tagged(t));
     }
