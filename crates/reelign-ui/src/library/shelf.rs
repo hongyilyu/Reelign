@@ -767,6 +767,18 @@ pub(super) fn item_name(item: &Item) -> String {
     }
 }
 
+/// A failed search in a title with nothing left to decide, one at a time since a retry
+/// covers one. Files and details lists them all.
+pub(super) fn open_search(item: &Item) -> Option<(&Edition, &Outcome)> {
+    let settled = mark(item) == Mark::Fine;
+    let wanted = item.editions.iter().filter(|e| settled && e.wanted());
+    let mut results = wanted.flat_map(|e| e.results.iter().map(move |r| (e, r)));
+    results.find(|(edition, result)| {
+        result.gaps.iter().any(Gap::is_search)
+            && edition.needs.languages.get(&result.target) != Some(&false)
+    })
+}
+
 /// The language of a result, and whether that is a guess.
 pub(super) fn label(result: &Outcome) -> String {
     let label = result.target.label();

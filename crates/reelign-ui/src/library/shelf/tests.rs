@@ -562,3 +562,24 @@ fn a_guessed_language_is_never_fixed_with_the_rest_of_the_season() {
     assert_eq!(apart.decisions.len(), 2);
     assert!(apart.needs_own_look(apart.decisions[1].cases[0]));
 }
+
+#[test]
+fn a_failed_search_stays_in_view_once_its_title_is_settled() {
+    let found = |verdict| {
+        let mut film = film(1, "Moon (2009)", verdict);
+        film.editions[0].results[0].gaps = vec![Gap::Search("Plex is unavailable.".into())];
+        film
+    };
+    let open = |film: &Item| open_search(film).is_some();
+    assert!(open(&found(Verdict::InSync)));
+    // Its panel says so while there is something to decide.
+    let mut late = found(late(500));
+    assert!(!open(&late));
+    // Another source found this file, and it was settled.
+    late.editions[0].left.push(Some(Target::English));
+    assert!(open(&late));
+    // Nobody asks for it any more.
+    let needs = &mut late.editions[0].needs.languages;
+    needs.insert(Target::English, false);
+    assert!(!open(&late));
+}

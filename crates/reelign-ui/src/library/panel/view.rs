@@ -17,8 +17,8 @@ use crate::{
     library::{
         map::group_name,
         shelf::{
-            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number, plural,
-            reasons, seconds, status, subject,
+            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number,
+            open_search, plural, reasons, seconds, status, subject,
         },
         summary::choice,
     },
@@ -29,7 +29,8 @@ use crate::{
 const ANSWER: &str = "answer";
 
 impl Library {
-    /// What there is to read scrolls. Controls stay below it, in view at any height.
+    /// What there is to read scrolls. Controls stay below it, in view at any height,
+    /// except those of a guess, see `decision`.
     /// `alone` means that the panel fills a small window.
     pub(in crate::library) fn side(&self, alone: bool, cx: &Context<Self>) -> Option<AnyElement> {
         // Room for the picture matters most while the subtitles are being moved.
@@ -290,8 +291,8 @@ impl Library {
             let doubt = "The file could be in another of your languages. Read the lines first.";
             content = content.child(soft(doubt).mt_2());
         } else if matches!(case.problem, Problem::Result(_, Verdict::Missing)) {
-            let guess = edition.results.iter().find(|r| r.guess).map(guess_note);
-            content = content.children(guess.map(|note| soft(note).mt_2()));
+            let note = edition.results.iter().find(|r| r.guess).map(guess_note);
+            content = content.children(note.map(|note| soft(note).mt_2()));
         }
         let candidates = case
             .problem
@@ -722,27 +723,28 @@ impl Library {
                     .mt_2(),
             );
         }
-        let wanted = item.editions.iter().filter(|e| e.wanted());
-        let fine = wanted
-            .flat_map(|e| e.results.iter().map(move |r| (e, r)))
-            .filter(|(_, r)| r.verdict == Verdict::InSync && state == Mark::Fine);
-        if let Some((_, result)) = fine.clone().find(|(_, r)| r.guess) {
+        let mut results = item
+            .editions
+            .iter()
+            .filter(|e| e.wanted())
+            .flat_map(|e| &e.results);
+        if state == Mark::Fine
+            && let Some(result) = results.find(|r| r.verdict == Verdict::InSync && r.guess)
+        {
             content = content.child(soft(guess_note(result)).mt_2());
         }
-        // One search at a time, with the retry for it. Files and details lists them all.
-        let open = fine.clone().find(|(_, r)| !r.gaps.is_empty());
+        let open = open_search(item);
         if let Some((edition, result)) = open {
             let mut text = reasons(&result.gaps);
             if edition.results.len() > 1 {
                 text = format!("{}. {text}", result.target.label());
             }
             if item.editions.len() > 1 {
-                content = content.child(soft(file_name(edition)).text_sm());
+                text = format!("{}. {text}", file_name(edition));
             }
             content = content.child(soft(text).mt_2());
         }
         let retry = open
-            .filter(|(_, result)| result.gaps.iter().any(Gap::is_search))
             .filter(|_| self.backend.has_sources())
             .map(|(edition, result)| edition.question(Some(result.target)));
         if let Some(evidence) = &self.evidence
