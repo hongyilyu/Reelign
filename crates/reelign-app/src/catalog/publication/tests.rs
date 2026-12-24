@@ -1,5 +1,7 @@
 mod combined;
+mod downloads;
 mod evaluation;
+mod plex_refresh;
 use crate::export::time;
 
 use super::*;
@@ -23,7 +25,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Result<Self, Error> {
-        let root = tempfile::tempdir()?;
+        Self::in_root(tempfile::tempdir()?).await
+    }
+
+    async fn in_root(root: tempfile::TempDir) -> Result<Self, Error> {
         let video = root.path().join("Film (2025).mkv");
         let source = root.path().join("Subs/Film (2025).en.srt");
         let output = video.with_extension("en.srt");
@@ -47,7 +52,7 @@ impl Fixture {
             source: self.source.display().to_string(),
             detail: "fixture".into(),
             proposal,
-            origin: self.source.as_os_str().as_bytes().to_vec(),
+            origin: self.source.clone().into(),
             approval: None,
             cues: vec![Line {
                 original: 2000..3000,
@@ -64,9 +69,17 @@ impl Fixture {
     async fn check(&self, candidates: &[Preview]) -> Result<Vec<Preview>, Error> {
         let id = self.edition;
         let files = inputs::current(&self.video)?;
-        let revision =
-            serde_json::to_string(&Revision::capture(self.root.path(), &self.video, &files)?)?;
         let previews = serde_json::to_vec(candidates)?;
+        let mut revision = Revision::capture(self.root.path(), &self.video, &files)?;
+        if candidates
+            .iter()
+            .any(|p| matches!(p.origin, Provenance::Download(_)))
+        {
+            let lookup = crate::services::Lookup::from_title("Film (2025)", None)
+                .ok_or(Error::Invalid("Missing film identity"))?;
+            revision.download_digest = Some(download_digest(&lookup, &previews, None)?);
+        }
+        let revision = serde_json::to_string(&revision)?;
         db::query!("UPDATE editions SET state='done',generation=generation+1,revision={revision},previews={previews} WHERE id={id}")
             .update().await?;
         Ok(inspect(id).await?.files)
@@ -143,9 +156,11 @@ async fn read_only_media_retains_a_verified_local_export() -> Result<(), Error> 
         let f = Fixture::new().await?;
         let approval = f.approve(Proposal::Offset).await?;
         fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o555))?;
-        let result = execute(save(approval)).await;
+        let result = execute(save(approval)).await?;
+        let retry = execute(save(approval)).await;
         fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700))?;
-        let catalog = result?;
+        let catalog = retry?;
+        assert_eq!(catalog, result);
         let edition = &catalog.items[0].editions[0];
         assert_eq!(edition.state, EditionState::Checked);
         let local = &edition.publications[0];
@@ -154,6 +169,10 @@ async fn read_only_media_retains_a_verified_local_export() -> Result<(), Error> 
         assert_eq!(fs::read_to_string(&local.path)?, RETIMED);
         assert!(!f.output.exists());
         let undone = execute(Command::Undo(vec![local.id])).await?;
+        assert_eq!(
+            undone.items[0].editions[0].publications[0].state,
+            SaveState::Undone
+        );
         assert!(undone.items[0].editions[0].publications[0].detail.is_none());
         assert!(!local.path.exists());
         Ok(())
@@ -336,8 +355,16 @@ async fn refresh_failure_retries_only_the_verified_item_after_restart() -> Resul
         calls: Mutex<Vec<u64>>,
     }
     impl Plex for Server {
-        fn verified_item(&self, video: &Path) -> Option<refresh::Item> {
-            (video == self.video).then(|| self.item.clone())
+        fn verify<'a>(
+            &'a self,
+            video: &'a Path,
+            item: &'a refresh::Item,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + 'a>> {
+            Box::pin(async move {
+                (video == self.video && *item == self.item)
+                    .then_some(())
+                    .ok_or(())
+            })
         }
         fn refresh(&self, key: u64) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + '_>> {
             Box::pin(async move {
@@ -358,6 +385,7 @@ async fn refresh_failure_retries_only_the_verified_item_after_restart() -> Resul
                 video: f.video.clone(),
                 item: refresh::Item {
                     server: "local double".into(),
+                    remote: "/mapped/Film (2025).mkv".into(),
                     section: 7,
                     id: crate::services::plex::PartId {
                         rating_key: 741,
@@ -731,6 +759,7 @@ async fn a_result_left_as_is_stays_settled_until_the_next_check() -> Result<(), 
             verdict: crate::Verdict::Missing,
             files: vec![],
             name_taken: false,
+            downloaded: false,
             detail: String::new(),
         }])?;
         f.approve(Proposal::Offset).await?;
@@ -813,6 +842,7 @@ async fn an_answer_about_needing_subtitles_outlives_the_check() -> Result<(), Er
                 verdict: crate::Verdict::Missing,
                 files: vec![],
                 name_taken: false,
+                downloaded: false,
                 detail: String::new(),
             };
             let results = targets.iter().map(outcome).collect::<Vec<_>>();
@@ -934,7 +964,7 @@ async fn the_inspector_can_warn_about_source_names_and_unconfirmed_languages() -
         assert!(file.tagged_for(&f.video, Target::English));
         assert!(!file.tagged_for(&f.video, Target::French));
         assert!(!file.occupies_destination(&f.video, Target::English));
-        file.origin = f.output.as_os_str().as_bytes().to_vec();
+        file.origin = f.output.clone().into();
         assert!(file.occupies_destination(&f.video, Target::English));
         assert!(!file.occupies_destination(&f.video, Target::French));
         Ok(())

@@ -4,11 +4,12 @@ use std::path::Path;
 
 use super::{
     model::{Doubt, Preview, Verdict},
-    publication::Proposal,
+    publication::{Proposal, Provenance},
     targets::{Hint, Target},
 };
 
-/// `tags` describes each preview in order. Files with the closest language tag decide alone.
+/// Choose among the closest language matches, falling back to read-only sources.
+/// `tags` describes each preview in order.
 pub(super) fn judge(
     video: &Path,
     target: Target,
@@ -16,10 +17,17 @@ pub(super) fn judge(
     tags: &[Hint],
     identified: bool,
 ) -> (Verdict, Vec<usize>) {
-    let rank = |i: &usize| tags.get(*i).and_then(|tag| target.rank(tag));
-    let best = (0..previews.len()).filter_map(|i| rank(&i)).min();
+    let rank = |i: usize| {
+        Some((
+            inspection_fallback(&previews[i]),
+            target.rank(tags.get(i)?)?,
+        ))
+    };
+    let Some(best) = (0..previews.len()).filter_map(rank).min() else {
+        return (Verdict::Missing, vec![]);
+    };
     let files: Vec<usize> = (0..previews.len())
-        .filter(|i| best.is_some() && rank(i) == best)
+        .filter(|&i| rank(i) == Some(best))
         .collect();
     let with = |proposal| {
         let found = files.iter().copied();
@@ -55,6 +63,15 @@ pub(super) fn judge(
     if !sections.is_empty() {
         return (Verdict::Review(Doubt::Cut), sections);
     }
+    let mut conflicts: Vec<_> = files
+        .iter()
+        .copied()
+        .filter(|&i| matches!(previews[i].proposal, Proposal::Conflict(_)))
+        .collect();
+    if !conflicts.is_empty() {
+        conflicts.sort_by_key(|&i| !previews[i].supports_target(video, target));
+        return (Verdict::Review(Doubt::Timing), conflicts);
+    }
     let timed = |i: &&usize| {
         let cues = &previews[**i].cues;
         !cues.is_empty() && cues.iter().all(|line| line.proposed.is_some())
@@ -66,12 +83,50 @@ pub(super) fn judge(
     (Verdict::Review(Doubt::Timing), files)
 }
 
+fn inspection_fallback(file: &Preview) -> bool {
+    file.proposal == Proposal::Inspect && matches!(file.origin, Provenance::Unknown)
+}
+
+fn embedded_playback(file: &Preview) -> bool {
+    file.proposal == Proposal::InSync && matches!(file.origin, Provenance::Unknown)
+}
+
+/// An exact download can identify a playable or writable local track whose
+/// name alone leaves the language or script uncertain. Keep the local path.
+pub(super) fn merge_local_copies(video: &Path, previews: &mut Vec<Preview>, tags: &mut Vec<Hint>) {
+    for i in (0..previews.len()).rev() {
+        let Hint::Tagged(language) = tags[i] else {
+            continue;
+        };
+        let download = &previews[i];
+        if !download.downloaded() || download.proposal == Proposal::Inspect {
+            continue;
+        }
+        // The stable comparison sort keeps local files ahead of equally timed downloads.
+        let Some(j) = (0..i).find(|&j| {
+            let local = &previews[j];
+            matches!(tags[j], Hint::Unknown | Hint::Chinese)
+                && local.proposal != Proposal::Inspect
+                && local.cues == download.cues
+                && (local.supports_target(video, language) || embedded_playback(local))
+                && Script::of(local) == Script::expected(language)
+        }) else {
+            continue;
+        };
+        let source = previews.remove(i).source;
+        previews[j].source.push_str(" · ");
+        previews[j].source.push_str(&source);
+        tags[j] = tags.remove(i);
+    }
+}
+
 /// A file without a clear label stands for one language: the first requested one
 /// that no labeled file covers and that its writing allows.
 pub(super) fn assign_languages(tags: &mut [Hint], previews: &[Preview], targets: &[Target]) {
     let covered = |target: Target| {
-        let labeled = |tag: &Hint| matches!(target.rank(tag), Some(0 | 1));
-        tags.iter().any(labeled)
+        tags.iter().zip(previews).any(|(tag, file)| {
+            matches!(target.rank(tag), Some(0 | 1)) && !inspection_fallback(file)
+        })
     };
     let open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
     for (tag, file) in tags.iter_mut().zip(previews) {
@@ -165,7 +220,7 @@ mod tests {
             source: name.into(),
             detail: String::new(),
             proposal,
-            origin: path.clone().into_os_string().into_encoded_bytes(),
+            origin: path.clone().into(),
             approval: None,
             cues: vec![line(5_000), line(9_000)],
         };

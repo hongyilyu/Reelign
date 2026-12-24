@@ -13,7 +13,10 @@ mod export;
 pub use export::CopyKind;
 mod video;
 
-use std::{fs::File, io, num::NonZeroU16, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    fs::File, io, num::NonZeroU16, os::unix::fs::DirBuilderExt, path::PathBuf, process::ExitCode,
+    sync::Arc,
+};
 
 use laravel::{
     Application,
@@ -32,6 +35,10 @@ pub use catalog::{
 };
 pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
 pub use reelign_core::{Alignment, Cue, EditionState, Fit, LibraryRoot, ReviewReason};
+pub use services::{
+    PAUSE_BEFORE_CHANGING_SOURCES, ProviderKey, ProviderKeys, SavePreference, SettingsSnapshot,
+    SourceChoices, WorkflowSettings,
+};
 pub use video::Video;
 
 db::migrations!(fn migrations = "database/migrations");
@@ -103,13 +110,20 @@ fn data_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("no local application data directory"))
 }
 
+fn create_data_dir(dir: &std::path::Path) -> io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
 enum Mode {
     Desktop,
     Worker { expected_count: Option<NonZeroU16> },
 }
 
 fn application(dir: PathBuf, mode: Mode) -> laravel::Result<Application> {
-    std::fs::create_dir_all(&dir)?;
+    create_data_dir(&dir)?;
     let library = matches!(mode, Mode::Worker { .. }).then(|| services::LibrarySources::load(&dir));
     Application::configure()
         .with_services(move |app| {
@@ -181,7 +195,7 @@ pub fn worker_mode() -> Result<Option<ExitCode>, Error> {
         return Ok(None);
     }
     let dir = data_dir()?;
-    std::fs::create_dir_all(&dir)?;
+    create_data_dir(&dir)?;
     let worker_lock = dir.join("worker.lock");
     let expected_count =
         catalog::managed_worker_count().map_err(|err| Error::Startup(err.to_string()))?;
@@ -257,7 +271,7 @@ async fn update_folders(lock: Arc<Mutex<PathBuf>>, command: Command) -> Snapshot
 
 /// Catalog commands and a separate lane for potentially slow filesystem scans.
 pub struct Backend {
-    sources: Arc<Result<Option<services::Sources>, services::Failure>>,
+    video_sources: Arc<services::VideoSources>,
     requests: mpsc::Sender<Request>,
     runtime: Runtime,
 }
@@ -278,7 +292,7 @@ impl Backend {
             .worker_threads(1)
             .enable_all()
             .build()?;
-        let sources = Arc::new(services::Sources::load(&dir));
+        let video_sources = Arc::new(services::VideoSources::new(dir.clone()));
         let (requests, mut inbox) = mpsc::channel::<Request>(8);
         runtime.spawn(async move {
             let folders = Arc::new(Mutex::new(dir.join("folders.lock")));
@@ -342,7 +356,7 @@ impl Backend {
         Ok(Self {
             requests,
             runtime,
-            sources,
+            video_sources,
         })
     }
 

@@ -32,8 +32,8 @@ pub(crate) fn marked(path: &Path) -> bool {
         .is_ok_and(|n| n == value.len() && value.iter().all(u8::is_ascii_hexdigit))
 }
 
-pub(super) fn digest(bytes: &[u8]) -> Vec<u8> {
-    Sha256::digest(bytes).to_vec()
+pub(in crate::catalog) fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
 fn read(file: &File) -> io::Result<Vec<u8>> {
@@ -54,6 +54,14 @@ pub(super) fn subtitle(path: &Path) -> io::Result<Vec<u8>> {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::catalog) struct Revision {
+    #[serde(flatten)]
+    media: MediaRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::catalog) download_digest: Option<[u8; 32]>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MediaRevision {
     video: Vec<u8>,
     root: (u64, u64),
     folder: (u64, u64),
@@ -61,6 +69,27 @@ pub(in crate::catalog) struct Revision {
     #[cfg(target_os = "linux")]
     mount: u64,
     inputs: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    subtitle_folders: Vec<SubtitleFolder>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SubtitleFolder {
+    path: Vec<u8>,
+    identity: (u64, u64),
+    #[cfg(target_os = "linux")]
+    mount: u64,
+}
+
+pub(in crate::catalog) fn download_digest(
+    lookup: &crate::services::Lookup,
+    previews: &[u8],
+    item: Option<&str>,
+) -> Result<[u8; 32], serde_json::Error> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(lookup, item))?);
+    hash.update(previews);
+    Ok(hash.finalize().into())
 }
 
 impl Revision {
@@ -76,6 +105,27 @@ impl Revision {
             return Err(io::Error::other("The library path changed."));
         }
         let folder = File::open(parent)?;
+        let mut subtitle_folders = Vec::new();
+        for dir in files
+            .candidates
+            .iter()
+            .filter_map(|p| p.parent())
+            .filter(|p| *p != parent)
+        {
+            if subtitle_folders
+                .last()
+                .is_some_and(|last: &SubtitleFolder| last.path == dir.as_os_str().as_bytes())
+            {
+                continue;
+            }
+            let file = File::open(dir)?;
+            subtitle_folders.push(SubtitleFolder {
+                path: dir.as_os_str().as_bytes().to_owned(),
+                identity: (filesystem(&file)?, file.metadata()?.ino()),
+                #[cfg(target_os = "linux")]
+                mount: mount_id(&file)?,
+            });
+        }
         let mut hash = Sha256::new();
         hash.update(&files.stamp);
         for path in std::iter::once(video).chain(files.candidates.iter().map(|p| p.as_path())) {
@@ -95,7 +145,7 @@ impl Revision {
             hash.update(meta.ctime_nsec().to_le_bytes());
             if path != video && meta.len() <= FILE_LIMIT {
                 match subtitle(path) {
-                    Ok(bytes) => hash.update(digest(&bytes)),
+                    Ok(bytes) => hash.update(sha256(&bytes)),
                     // The comparison still needs to retain the other candidates' previews.
                     Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                         hash.update(b"unreadable")
@@ -105,31 +155,44 @@ impl Revision {
             }
         }
         Ok(Self {
-            video: video.as_os_str().as_bytes().to_vec(),
-            root: inputs::identity(root)?,
-            folder: (filesystem(&folder)?, folder.metadata()?.ino()),
-            video_identity: identity(&File::from(rustix::fs::open(video, READ, Mode::empty())?))?,
-            #[cfg(target_os = "linux")]
-            mount: mount_id(&folder)?,
-            inputs: hash.finalize().to_vec(),
+            download_digest: None,
+            media: MediaRevision {
+                video: video.as_os_str().as_bytes().to_vec(),
+                root: inputs::identity(root)?,
+                folder: (filesystem(&folder)?, folder.metadata()?.ino()),
+                video_identity: identity(&File::from(rustix::fs::open(
+                    video,
+                    READ,
+                    Mode::empty(),
+                )?))?,
+                #[cfg(target_os = "linux")]
+                mount: mount_id(&folder)?,
+                inputs: hash.finalize().to_vec(),
+                subtitle_folders,
+            },
         })
     }
 
     pub(super) fn verify_video(&self, video: &Path) -> io::Result<()> {
         let file = File::from(rustix::fs::open(video, READ, Mode::empty())?);
-        if self.video != video.as_os_str().as_bytes() || self.video_identity != identity(&file)? {
+        if self.media.video != video.as_os_str().as_bytes()
+            || self.media.video_identity != identity(&file)?
+        {
             return Err(io::Error::other("The checked video changed."));
         }
         Ok(())
     }
 
-    pub(super) fn verify(&self, root: &Path, video: &Path, source: &[u8]) -> io::Result<()> {
+    pub(super) fn verify(
+        &self,
+        root: &Path,
+        video: &Path,
+        source: Option<&Path>,
+    ) -> io::Result<()> {
         let files = inputs::current(video)?;
-        if !files
-            .candidates
-            .iter()
-            .any(|p| p.as_os_str().as_bytes() == source)
-            || *self != Self::capture(root, video, &files)?
+        let live = Self::capture(root, video, &files)?;
+        if source.is_some_and(|source| !files.candidates.iter().any(|p| p == source))
+            || self.media != live.media
         {
             return Err(io::Error::other(
                 "The files changed since the last check. Look for new videos in Settings, then check this title again.",
@@ -145,6 +208,50 @@ fn mount_id(dir: &File) -> io::Result<u64> {
     Ok(statx(dir, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?.stx_mnt_id)
 }
 
+pub(super) fn check_video_name(
+    root: &Path,
+    video: &Path,
+    output: &Path,
+) -> Result<(), crate::Error> {
+    use crate::discovery::{Name, subtitle_folder};
+    let parent = video
+        .parent()
+        .ok_or(crate::Error::Invalid("Missing video folder."))?;
+    let output_name = Name::parse(output);
+    let video_name = Name::parse(video);
+    let destination = output
+        .parent()
+        .ok_or(crate::Error::Invalid("Missing output folder."))?;
+    // Discovery also looks down one level into Subs and Subtitles.
+    let above = destination
+        .parent()
+        .filter(|dir| subtitle_folder(destination) && *dir != parent);
+    let other = (destination != parent).then_some(destination);
+    for folder in std::iter::once(parent).chain(other).chain(above) {
+        if !folder.starts_with(root) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Cannot check video names outside the library folder.",
+            )
+            .into());
+        }
+        for entry in fs::read_dir(folder)? {
+            let path = entry?.path();
+            if path == video || !crate::catalog::scan::is_video(&path) {
+                continue;
+            }
+            if Name::parse(&path).could_claim(&video_name, &output_name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Another video can use this subtitle name.",
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Directory(File);
 
 impl Directory {
@@ -158,12 +265,23 @@ impl Directory {
             Mode::empty(),
         )?);
         let meta = dir.metadata()?;
-        if let Some(revision) = expected
-            && revision.folder != (filesystem(&dir)?, meta.ino())
-        {
-            return Err(io::Error::other(
-                "Reconnect the original folder before continuing.",
-            ));
+        if let Some(revision) = expected {
+            let revision = &revision.media;
+            let video = Path::new(OsStr::from_bytes(&revision.video));
+            let identity = if video.parent() == Some(path) {
+                Some(revision.folder)
+            } else {
+                revision
+                    .subtitle_folders
+                    .iter()
+                    .find(|dir| dir.path == path.as_os_str().as_bytes())
+                    .map(|dir| dir.identity)
+            };
+            if identity != Some((filesystem(&dir)?, meta.ino())) {
+                return Err(io::Error::other(
+                    "Reconnect the original folder before continuing.",
+                ));
+            }
         }
         Ok(Self(dir))
     }
@@ -225,7 +343,7 @@ impl Directory {
             || record.identity.as_ref().is_some_and(|id| *id != actual)
             || length != value.len()
             || value != record.token.as_bytes()
-            || digest(&read(&file)?) != record.digest
+            || sha256(&read(&file)?).as_slice() != record.digest
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, CHANGED));
         }

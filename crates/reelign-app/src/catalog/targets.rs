@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{ffi::OsStr, path::Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +66,7 @@ impl Target {
         }
     }
 
-    pub(super) fn languages(self) -> &'static [&'static str] {
+    pub(crate) fn languages(self) -> &'static [&'static str] {
         match self {
             Self::English => &["en"],
             Self::Simplified => &["zh-cn"],
@@ -105,15 +105,6 @@ impl Target {
             .then_some(2),
             _ => None,
         }
-    }
-
-    /// The closest match among the discovered tracks.
-    pub(super) fn closest(self, hints: &[(Hint, String)]) -> Option<&str> {
-        hints
-            .iter()
-            .filter_map(|(hint, name)| Some((self.rank(hint)?, name)))
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, name)| name.as_str())
     }
 }
 
@@ -163,24 +154,113 @@ pub(crate) fn language_tag(part: &str) -> Hint {
     })
 }
 
-pub(crate) fn bilingual_filename(path: &Path) -> bool {
-    let stem = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    let suffix = stem
-        .rsplit(|c: char| !c.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .take_while(|part| {
-            language_tag(part) != Hint::Unknown
-                || matches!(*part, "cn" | "tw" | "hk" | "sg" | "sdh")
-        })
-        .collect::<Vec<_>>();
-    language_hint(&suffix.join(".")) == Hint::Tagged(Target::Bilingual)
+/// Region and role tags that can follow a subtitle language.
+pub(crate) fn subtitle_qualifier(part: &str) -> bool {
+    matches!(
+        part,
+        "default"
+            | "sdh"
+            | "cc"
+            | "hi"
+            | "full"
+            | "hearing"
+            | "impaired"
+            | "dub"
+            | "foreign"
+            | "und"
+            | "latam"
+            | "ca"
+            | "au"
+            | "mx"
+            | "us"
+            | "gb"
+            | "br"
+            | "cn"
+            | "hk"
+            | "sg"
+            | "tw"
+    )
 }
 
-pub(super) fn hint(video: &Path, path: &Path) -> Hint {
+// Read trailing tags or a language with qualifiers alone, as in fr-CA.srt.
+// A title like "It" in It.en.srt can also be a language code.
+pub(crate) fn download_language(path: &Path, language: &str) -> Option<Hint> {
+    use Target::*;
+    let declared = language_hint(&language.to_lowercase());
+    let name = path.file_stem()?.to_string_lossy().to_lowercase();
+    let Some((_, suffix)) = name.split_once(['.', ' ', '_', '-', '[', '(']) else {
+        return Some(declared);
+    };
+    let mut parts = tag_parts(&name);
+    let language_only = parts.next().is_some_and(|part| {
+        matches!(
+            language_tag(part),
+            Hint::Tagged(_) | Hint::Chinese | Hint::Other
+        )
+    }) && parts.all(subtitle_qualifier);
+    let tags: Vec<_> = tag_parts(if language_only { &name } else { suffix }).collect();
+    let start = tags
+        .iter()
+        .rposition(|part| language_tag(part) == Hint::Unknown && !subtitle_qualifier(part))
+        .map_or(0, |i| i + 1);
+    let suffix = &tags[start..];
+    if !suffix
+        .iter()
+        .any(|part| language_tag(part) != Hint::Unknown)
+    {
+        return Some(declared);
+    }
+    let tagged = language_hint(&suffix.join("."));
+    if suffix.iter().any(|part| match language_tag(part) {
+        Hint::Other | Hint::Forced => true,
+        Hint::Chinese => !matches!(
+            tagged,
+            Hint::Chinese | Hint::Tagged(Simplified | Traditional | Bilingual)
+        ),
+        Hint::Tagged(t) if tagged == Hint::Tagged(Bilingual) => {
+            !matches!(t, English | Simplified | Traditional | Bilingual)
+        }
+        _ => false,
+    }) {
+        return None;
+    }
+    match (&tagged, &declared) {
+        (Hint::Other | Hint::Forced | Hint::Unknown, _) => None,
+        (
+            Hint::Tagged(Bilingual),
+            Hint::Chinese | Hint::Tagged(English | Simplified | Traditional),
+        ) => Some(tagged),
+        (Hint::Chinese, Hint::Tagged(Simplified | Traditional)) => Some(declared),
+        _ if tagged == declared => Some(declared),
+        _ => None,
+    }
+}
+
+/// Reject conflicting local names. Only an exact stem may lack a language tag.
+pub(crate) fn local_name(video: &Path, source: &Path, hint: Hint) -> bool {
+    if !source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
+    {
+        return false;
+    }
+    let Some(name) = source.file_stem().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let stem = video
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    let name = name.to_lowercase();
+    let suffix = name.strip_prefix(&stem.to_lowercase()).unwrap_or(&name);
+    // tr-DE describes a region. It does not establish a German track.
+    (hint != Hint::Unknown || suffix.is_empty())
+        && !tag_parts(suffix).any(|part| {
+            language_tag(part) == Hint::Other || matches!(part.parse::<u16>(), Ok(1888..=2099))
+        })
+}
+
+pub(crate) fn hint(video: &Path, path: &Path) -> Hint {
     let stem = |p: &Path| {
         p.file_stem()
             .unwrap_or_default()
@@ -229,7 +309,7 @@ fn is_region(previous: Hint, part: &str) -> bool {
         || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn language_hint(suffix: &str) -> Hint {
+pub(crate) fn language_hint(suffix: &str) -> Hint {
     use Target::*;
     let mut tags = Vec::new();
     let mut chinese = false;
@@ -294,6 +374,54 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn downloaded_names_must_agree_with_the_requested_language() {
+        let tag = |name: &str, code| super::download_language(Path::new(name), code);
+        for name in [
+            "fr.CA.srt",
+            "fr-CA.srt",
+            "pt-BR.SDH.srt",
+            "fr_CA.hi.srt",
+            "fr.SDH.srt",
+            "It.SDH.srt",
+            "Film.fr.HI.srt",
+            "Show.S02E04.pt.BR.srt",
+            "Show.S02E04.fr.CA.srt",
+            "Show.S02E04.pt.BR.dub.srt",
+            "Show.S02E04.fr.CA.foreign.HI.srt",
+            "Show.S02E04.es.latam.und.srt",
+            "Film.ru.en.srt",
+            "Film.zh.en.fr.srt",
+            "Film.en.ru.srt",
+            "Film.fr.cc.srt",
+            "Film_fr_SDH.srt",
+            "Film [fr] (hearing impaired).srt",
+            "Show.S01E01.fr.srt",
+            "Film.en.ja.srt",
+            "Film.forced.en.srt",
+            "Show.ru.srt",
+        ] {
+            assert_eq!(tag(name, "en"), None);
+        }
+        assert_eq!(tag("Film.zh.fr.srt", "fr"), None);
+        assert_eq!(tag("Film.fr.CA.SDH.srt", "fr"), Some(Hint::Tagged(French)));
+        assert_eq!(
+            tag("Film.pt.BR.dub.srt", "pt"),
+            Some(Hint::Tagged(Portuguese))
+        );
+        assert_eq!(tag("Film.en.HI.srt", "en"), Some(Hint::Tagged(English)));
+        assert_eq!(tag("It.en.srt", "en"), Some(Hint::Tagged(English)));
+        assert_eq!(tag("It.srt", "en"), Some(Hint::Tagged(English)));
+        assert_eq!(tag("zh-TW.srt", "zh-cn"), None);
+        assert_eq!(tag("zh-TW.srt", "zh-tw"), Some(Hint::Tagged(Traditional)));
+        assert_eq!(tag("fr-CA.srt", "fr"), Some(Hint::Tagged(French)));
+        assert_eq!(tag("Film.zh-cn.srt", "zh-tw"), None);
+        assert_eq!(
+            tag("Film.zh.en.srt", "zh-cn"),
+            Some(Hint::Tagged(Bilingual))
+        );
+    }
+
+    #[test]
     fn tags_describe_the_track_and_not_the_series() {
         let video = Path::new("It.S01E01.1080p.mp4");
         for (filename, expected) in [
@@ -329,17 +457,13 @@ mod tests {
 
     #[test]
     fn independent_targets_can_have_different_results_for_one_edition() {
-        let mut hints = vec![
-            (Hint::Tagged(Bilingual), "both".into()),
-            (Hint::Forced, "forced".into()),
-            (Hint::Other, "dutch".into()),
-        ];
-        assert_eq!(English.closest(&hints), None);
-        assert_eq!(Bilingual.closest(&hints), Some("both"));
-        assert_eq!(PreferSimplified.closest(&hints), Some("both"));
-        hints.push((Hint::Tagged(Simplified), "preferred".into()));
-        assert_eq!(PreferSimplified.closest(&hints), Some("preferred"));
-        hints.push((Hint::Chinese, "unclear script".into()));
-        assert_eq!(Traditional.closest(&hints), Some("unclear script"));
+        let both = Hint::Tagged(Bilingual);
+        for tag in [both, Hint::Forced, Hint::Other] {
+            assert_eq!(English.rank(&tag), None);
+        }
+        assert_eq!(Bilingual.rank(&both), Some(0));
+        assert_eq!(PreferSimplified.rank(&both), Some(1));
+        assert_eq!(PreferSimplified.rank(&Hint::Tagged(Simplified)), Some(0));
+        assert_eq!(Traditional.rank(&Hint::Chinese), Some(2));
     }
 }

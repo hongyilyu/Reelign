@@ -196,8 +196,8 @@ impl Topic {
             Self::Speed if one => format!("{n} drifts as it plays"),
             Self::Speed => format!("{n} drift as they play"),
             Self::Copy => format!(
-                "{n} {}, but in another folder",
-                if one { "fits" } else { "fit" }
+                "{n} {} be copied without shifting the timing",
+                if one { "file can" } else { "files can" }
             ),
             Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
             Self::Ask(_) => format!(
@@ -279,13 +279,19 @@ impl Shelf {
     /// Episodes from one release are off by nearly the same amount. Each keeps its own measurement.
     fn alike(&self, a: Case, b: Case) -> bool {
         match (a.problem, b.problem) {
-            (Problem::Blocked, Problem::Blocked) => self.edition(a).error == self.edition(b).error,
+            (Problem::Blocked, Problem::Blocked) => {
+                self.edition(a).search_target.is_none()
+                    && self.edition(b).search_target.is_none()
+                    && self.edition(a).error == self.edition(b).error
+            }
             (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => {
                 x == y && self.topic(a) == self.topic(b)
             }
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
                 let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
                 x == y
+                    && !self.downloaded(a)
+                    && !self.downloaded(b)
                     && taken(a) == taken(b)
                     && match (one, two) {
                         (Change::Copy, Change::Copy) => true,
@@ -301,6 +307,13 @@ impl Shelf {
             }
             _ => false,
         }
+    }
+
+    pub fn downloaded(&self, case: Case) -> bool {
+        case.problem
+            .target()
+            .and_then(|target| self.edition(case).outcome(target))
+            .is_some_and(|outcome| outcome.downloaded)
     }
 
     pub fn topic(&self, case: Case) -> Topic {
@@ -469,9 +482,11 @@ impl Shelf {
                     "Subtitles run {} and drift further off.",
                     if scale_ppm > 1_000_000 { "fast" } else { "slow" }
                 ),
+                Verdict::Fix(Change::Copy) if self.downloaded(case) => {
+                    "The download needs a file for playback. Check the text and timing before copying.".into()
+                }
                 Verdict::Fix(Change::Copy) => {
-                    "A subtitle file in another folder already fits. Your player may not look there."
-                        .into()
+                    "The subtitle is stored separately. Check it before copying without a shift.".into()
                 }
                 Verdict::Missing => {
                     if matches!(self.topic(case), Topic::Ask(_)) {
@@ -479,15 +494,15 @@ impl Shelf {
                         let what = language.map_or_else(String::new, |name| format!("{name} "));
                         format!("No matching subtitle file. Do you need {what}subtitles?")
                     } else {
-                        "Still no matching subtitle file. Put one next to the video, then check again."
+                        "Still no matching subtitle file. Add one beside this video or check your sources."
                             .into()
                     }
                 }
                 Verdict::Review(doubt) => match doubt {
                     Doubt::Choice => "More than one subtitle file fits. Pick the one you want.",
                     Doubt::Cut => "The subtitles were made for a different cut. Parts of the video need different shifts.",
-                    Doubt::Timing => "The speech doesn’t confirm any timing for this file. Open the video to adjust it yourself.",
-                    Doubt::ReadOnly => "The subtitles that fit are inside the video, were found online or have fixed styling. Open the video to work with them.",
+                    Doubt::Timing => "Check the timing against the video before using this track.",
+                    Doubt::ReadOnly => "This track is embedded, styled or lacks verified source text. Open the video to work with it.",
                     Doubt::Identity => "The file name doesn’t say clearly which title this is. Open the video to check it yourself.",
                 }
                 .into(),
@@ -724,7 +739,7 @@ pub(super) fn brief(problem: Problem) -> String {
         Problem::Blocked => "couldn’t check".into(),
         Problem::Unconfirmed(_) => "save unconfirmed".into(),
         Problem::Result(_, verdict) => match verdict {
-            Verdict::InSync => "in sync".into(),
+            Verdict::InSync => "available for playback".into(),
             Verdict::Missing => "no subtitles".into(),
             Verdict::Fix(change) => brief_change(change),
             Verdict::Review(doubt) => match doubt {
@@ -747,7 +762,7 @@ pub(super) fn brief_change(change: Change) -> String {
             if ms < 0 { "late" } else { "early" }
         ),
         Change::Speed { .. } => "drifting".into(),
-        Change::Copy => "in another folder".into(),
+        Change::Copy => "copy as is".into(),
     }
 }
 
@@ -783,7 +798,7 @@ fn settled(item: &Item) -> &'static str {
     } else if editions().any(|e| !e.left.is_empty()) {
         "left as it was"
     } else {
-        "in sync"
+        "available for playback"
     }
 }
 

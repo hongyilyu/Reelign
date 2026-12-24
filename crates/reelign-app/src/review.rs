@@ -88,6 +88,45 @@ pub struct Review {
 }
 
 impl Review {
+    /// Keep the global estimate, but let the user nudge the disputed line alone.
+    pub(super) fn disputed(
+        alignment: Alignment,
+        line: usize,
+        count: usize,
+        duration: Option<u32>,
+    ) -> Option<Self> {
+        let (offset, scale_ppm) = match alignment {
+            Alignment::Unchanged => (0, None),
+            Alignment::Offset(ms) => (ms, None),
+            Alignment::Drift {
+                scale_ppm,
+                offset_ms,
+            } => (offset_ms, Some(scale_ppm)),
+            Alignment::Review(_) => return None,
+        };
+        let shift_ms = i32::try_from(offset).ok()?;
+        let mut sections = vec![Section { first: 0, shift_ms }];
+        if line > 1 {
+            sections.push(Section {
+                first: line - 1,
+                shift_ms,
+            });
+        }
+        if line < count {
+            sections.push(Section {
+                first: line,
+                shift_ms,
+            });
+        }
+        Some(Self {
+            original: sections.clone(),
+            sections,
+            source: Some("Detected speech".into()),
+            scale_ppm,
+            duration,
+        })
+    }
+
     pub(super) fn new(cues: &[Cue], guides: &[Guide], duration: Option<u32>) -> Self {
         let intervals: Vec<_> = cues.iter().map(|c| c.timing.clone()).collect();
         let (source, sections, scale_ppm) = match agreed_estimate(&intervals, guides) {
@@ -151,6 +190,11 @@ impl Review {
         &self.sections
     }
 
+    /// Section to adjust for a zero-based cue index.
+    pub fn section_for_cue(&self, index: usize) -> usize {
+        self.sections.partition_point(|s| s.first <= index) - 1
+    }
+
     /// Whether any section differs from its initial estimate.
     pub fn edited(&self) -> bool {
         self.sections != self.original
@@ -188,8 +232,7 @@ impl Review {
     /// Mapped time shown in the inspector and used verbatim for export.
     pub fn preview(&self, cues: &[Cue], index: usize) -> Option<Range<u32>> {
         let line = &cues.get(index)?.timing;
-        let section = self.sections.partition_point(|s| s.first <= index) - 1;
-        let map = self.timing(section);
+        let map = self.timing(self.section_for_cue(index));
         let start = map.map_ms(line.start)?;
         let mut end = map.map_ms(line.end)?;
         if let Some(stop) = self.duration
@@ -258,6 +301,35 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disputed_first_or_last_line_keeps_the_speed_and_only_moves_that_line()
+    -> Result<(), &'static str> {
+        let cues = [2000..3000, 4000..5000, 6000..7000].map(|timing| Cue {
+            timing,
+            text: "test".into(),
+        });
+        let drift = Alignment::Drift {
+            scale_ppm: 960_000,
+            offset_ms: -1000,
+        };
+        for line in [1, 3] {
+            let mut review =
+                Review::disputed(drift, line, cues.len(), None).ok_or("missing review")?;
+            let section = review.section_for_cue(line - 1);
+            review.adjust(section, 50);
+            assert!(review.validate(&cues).is_ok());
+            for (i, cue) in cues.iter().enumerate() {
+                let delta = if i + 1 == line { 50 } else { 0 };
+                let map = |ms| ms * 96 / 100 - 1000 + delta;
+                assert_eq!(
+                    review.preview(&cues, i),
+                    Some(map(cue.timing.start)..map(cue.timing.end))
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn checks_manual_changes_and_shortens_only_the_last_line() {

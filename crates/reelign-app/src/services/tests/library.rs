@@ -239,7 +239,7 @@ async fn delayed_discovery_cannot_finish_a_canceled_or_changed_edition() -> Test
 
 #[tokio::test]
 #[ignore = "requires REELIGN_BIN pointing at a Linux desktop build plus FFmpeg"]
-async fn a_partial_search_keeps_new_cues_and_all_tags_for_duplicate_text() -> Test {
+async fn a_partial_search_keeps_distinct_languages_even_for_identical_text() -> Test {
     for duplicate in [false, true] {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -289,7 +289,7 @@ async fn a_partial_search_keeps_new_cues_and_all_tags_for_duplicate_text() -> Te
                     .contains("Plex selection · eng #81")
             );
             let preview = inspect(id).await?.files;
-            assert_eq!(preview.len(), if duplicate { 1 } else { 2 });
+            assert_eq!(preview.len(), 2);
             assert!(preview.iter().any(|p| p.source.contains(".fr.srt")));
             assert!(
                 preview
@@ -530,7 +530,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             assert_eq!(rapid.cues.len(), 36);
             assert!(files.iter().any(|p| p.source.contains("Plex selection")
                 && p.approval.is_none()
-                && p.origin.is_empty()));
+                && p.origin.path().is_none()));
             let reviewed = rapid.approval.ok_or("missing explicit review action")?;
             for save in [Save::BesideVideo, Save::Replace(1)] {
                 assert!(
@@ -565,4 +565,312 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             Ok::<_, Box<dyn Error>>(())
         })
         .await
+}
+
+pub(super) async fn spoken_episode(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    assert!(
+        Process::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/dialogue.py"
+            ))
+            .current_dir(root)
+            .status()
+            .await?
+            .success()
+    );
+    let media = root.join("TV");
+    fs::create_dir(&media)?;
+    let video = media.join("Show.S02E04.mp4");
+    fs::copy(root.join("Show.S01E02.mp4"), &video)?;
+    Ok((media, video))
+}
+
+#[tokio::test]
+#[ignore = "requires FFmpeg, Python 3 and eSpeak NG"]
+async fn direct_download_requires_complete_search_and_current_edition_before_saving() -> Test {
+    use crate::{Proposal, Save, catalog::run_pending};
+    let data = tempfile::tempdir()?;
+    let root = data.path();
+    let (media, video) = spoken_episode(root).await?;
+    let late = fs::read(root.join("late.srt"))?;
+    let mixed = video.with_extension("ru.en.srt");
+    fs::write(&mixed, &late)?;
+    let truth: Vec<(u32, u32)> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
+    let server = Server::serve(|url| {
+        vec![
+            open_hit(),
+            ok(json!({"link":format!("{url}ticket"), "file_name":"Show.S02E04.en.srt"})),
+            response("200 OK", &late),
+            response("503 Offline", ""),
+            ok(json!({"status":true, "results":[], "subtitles":[]})),
+        ]
+    })
+    .await?;
+    let sources = Arc::new(LibrarySources {
+        automatic: true,
+        sources: Ok(Some(
+            server.sources(json!({"opensubtitles":true,"subdl":true}))?,
+        )),
+        revision: Default::default(),
+        discovery: Default::default(),
+    });
+    let output = video.with_extension("en.srt");
+    let app = boot(root.join("reelign"))
+        .await
+        .map_err(crate::Error::from)?;
+    app.scope(async || {
+        let list = execute(Command::Add(vec![media])).await?;
+        let id = list.items[0].editions[0].id;
+        let queue = || Command::Check {
+            editions: vec![id],
+            recheck: false,
+        };
+        execute(queue()).await?;
+        run_pending(sources.clone()).await?;
+        let partial = inspect(id).await?.files;
+        assert!(partial.iter().any(|file| file.downloaded()));
+        assert!(partial.iter().all(|file| file.approval.is_none()));
+        assert!(!output.exists());
+        execute(queue()).await?;
+        run_pending(sources).await?;
+        assert_eq!(server.requests().len(), 5);
+        let list = execute(Command::List).await?;
+        let result = list.items[0].editions[0]
+            .outcome(Target::English)
+            .ok_or("missing English result")?;
+        assert!(result.downloaded);
+        let files = inspect(id).await?.files;
+        assert_eq!(files.len(), 2);
+        let local = files
+            .iter()
+            .find(|f| f.origin.path() == Some(mixed.as_path()))
+            .ok_or("missing mixed-language file")?;
+        assert!(local.approval.is_none());
+        let file = &files[result.files[0]];
+        assert!(file.downloaded());
+        assert_eq!(file.proposal, Proposal::Offset);
+        let approval = file.approval.ok_or("missing checked file")?;
+        assert!(!output.exists());
+        execute(Command::Publish(vec![crate::Fix {
+            approval,
+            target: Target::English,
+            save: Save::BesideVideo,
+            shift_ms: 0,
+        }]))
+        .await?;
+        let actual = reelign_core::parse_srt(&fs::read_to_string(&output)?)?;
+        assert_eq!(fs::read(&mixed)?, late);
+        assert_eq!(actual.len(), truth.len());
+        for (index, (cue, (a, b))) in actual.iter().zip(truth).enumerate() {
+            assert_eq!(cue.timing, a..b);
+            assert_eq!(cue.text, format!("Line {}\n对白", index + 1));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires the Linux desktop worker, FFmpeg, Python 3 and eSpeak NG"]
+async fn isolated_line_edits_stay_visible_in_the_library_even_when_the_global_fit_is_good() -> Test
+{
+    use crate::{Change, Doubt, Proposal, export::time};
+    use laravel::db;
+
+    let area = tempfile::tempdir()?;
+    let root = area.path();
+    let (media, video) = spoken_episode(root).await?;
+    let truth: Vec<[u32; 2]> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
+    let source = video.with_extension("en.srt");
+    let app = boot(root.join("reelign"))
+        .await
+        .map_err(crate::Error::from)?;
+    app.scope(async || {
+        let catalog = execute(Command::Add(vec![media])).await?;
+        let id = catalog.items[0].editions[0].id;
+        for (delay, edit) in [(0, 0), (0, 120), (1500, 0), (1500, 120)] {
+            let mut text = String::new();
+            for (i, [start, end]) in truth.iter().enumerate() {
+                let shift = delay + if i == 27 { edit } else { 0 };
+                text.push_str(&format!(
+                    "{}\n{} --> {}\nLine {}\n\n",
+                    i + 1,
+                    time(start + shift),
+                    time(end + shift),
+                    i + 1
+                ));
+            }
+            fs::write(&source, &text)?;
+            for ambiguous in [false, true] {
+                db::query!("UPDATE editions SET ambiguous={ambiguous} WHERE id={id}")
+                    .update()
+                    .await
+                    .map_err(crate::Error::from)?;
+                execute(Command::Check {
+                    editions: vec![id],
+                    recheck: true,
+                })
+                .await?;
+                assert!(worker(root)?.status().await?.success());
+                let catalog = execute(Command::List).await?;
+                let edition = &catalog.items[0].editions[0];
+                let preview = inspect(id).await?.files.remove(0);
+                let verdict = edition
+                    .outcome(Target::English)
+                    .ok_or("missing verdict")?
+                    .verdict;
+                if edit != 0 {
+                    assert_eq!(verdict, Verdict::Review(Doubt::Timing));
+                    assert_eq!(preview.proposal, Proposal::Conflict(28));
+                } else if delay == 0 {
+                    assert_eq!(verdict, Verdict::InSync);
+                } else if ambiguous {
+                    assert_eq!(verdict, Verdict::Review(Doubt::Identity));
+                } else {
+                    assert_eq!(verdict, Verdict::Fix(Change::Shift(-1500)));
+                }
+                assert_eq!(
+                    edition.problems().count(),
+                    usize::from(verdict != Verdict::InSync)
+                );
+                assert_eq!(
+                    preview.approval.is_some(),
+                    !ambiguous && edit == 0 && delay != 0
+                );
+                assert!(edition.publications.is_empty());
+                assert_eq!(fs::read_to_string(&source)?, text);
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn a_region_or_role_does_not_hide_a_conflicting_provider_language() -> Test {
+    for (tag, language, target) in [
+        ("pt.BR", "pt", Target::Portuguese),
+        ("fr.CA", "fr", Target::French),
+        ("pt.BR.dub", "pt", Target::Portuguese),
+        ("fr.CA.foreign.SDH", "fr", Target::French),
+    ] {
+        let name = format!("Show.S02E04.{tag}.srt");
+        for declared in ["en", language] {
+            let Outcome::Track(track) =
+                Track::read(&name, "42".into(), declared, SRT.as_bytes().to_vec())?
+            else {
+                panic!("missing track")
+            };
+            assert_eq!(track.language_conflict, declared != language);
+            let hint = if declared == language {
+                Hint::Tagged(target)
+            } else {
+                Hint::Other
+            };
+            assert_eq!(track.hint(), hint, "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a Linux worker, FFmpeg, Python 3 and eSpeak NG"]
+async fn equivalent_and_conflicting_provider_languages_preserve_the_local_fix() -> Test {
+    use crate::{Proposal, catalog::run_pending};
+    let data = tempfile::tempdir()?;
+    let root = data.path();
+    let (media, video) = spoken_episode(root).await?;
+    let local = video.with_extension("srt");
+    let english = fs::read_to_string(root.join("late.srt"))?.replace("\n对白", "");
+    fs::write(&local, &english)?;
+    let foreign = english.replace("Line", "Ligne");
+    let suffixes = [
+        "en",
+        "fr",
+        "pt.BR",
+        "fr.CA",
+        "pt.BR.dub",
+        "fr.CA.foreign.HI",
+    ];
+    let server = Server::serve(|url| {
+        let mut responses = vec![];
+        for suffix in suffixes {
+            responses.push(open_hit());
+            responses.push(ok(json!({
+                "link": format!("{url}ticket"),
+                "file_name": format!("Show.S02E04.{suffix}.srt"),
+            })));
+            let text = if suffix == "en" { &english } else { &foreign };
+            responses.push(response("200 OK", text.as_bytes()));
+        }
+        responses
+    })
+    .await?;
+    let sources = Arc::new(LibrarySources {
+        automatic: true,
+        sources: Ok(Some(server.sources(json!({"opensubtitles":true}))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    });
+    let app = boot(root.join("reelign"))
+        .await
+        .map_err(crate::Error::from)?;
+    app.scope(async || {
+        let list = execute(Command::Add(vec![media])).await?;
+        let id = list.items[0].editions[0].id;
+        for suffix in suffixes {
+            execute(Command::Check {
+                editions: vec![id],
+                recheck: true,
+            })
+            .await?;
+            run_pending(sources.clone()).await?;
+            let list = execute(Command::List).await?;
+            let outcome = list.items[0].editions[0]
+                .outcome(Target::English)
+                .ok_or("missing result")?;
+            assert_eq!(
+                outcome.verdict,
+                Verdict::Fix(crate::Change::Shift(-2700)),
+                "{suffix}"
+            );
+            assert!(!outcome.downloaded);
+            let files = inspect(id).await?.files;
+            let selected = &files[outcome.files[0]];
+            assert_eq!(selected.origin.path(), Some(local.as_path()));
+            assert!(selected.approval.is_some());
+            if suffix == "en" {
+                assert_eq!(files.len(), 1);
+                assert!(selected.source.contains("OpenSubtitles"));
+                continue;
+            }
+            assert_eq!(files.len(), 2);
+            let conflict = files
+                .iter()
+                .find(|f| f.source.contains("Language tags disagree"))
+                .ok_or("missing conflict")?;
+            assert_eq!(conflict.proposal, Proposal::Inspect);
+            assert!(conflict.approval.is_none());
+            assert!(conflict.cues[0].text.starts_with("Ligne"));
+        }
+        assert_eq!(server.requests().len(), suffixes.len() * 3);
+        let files = inspect(id).await?.files;
+        let approval = files
+            .iter()
+            .find_map(|f| f.approval)
+            .ok_or("missing local fix")?;
+        execute(Command::Publish(vec![crate::Fix {
+            approval,
+            target: Target::English,
+            save: crate::Save::BesideVideo,
+            shift_ms: 0,
+        }]))
+        .await?;
+        let saved = fs::read_to_string(video.with_extension("en.srt"))?;
+        assert!(saved.contains("Line 1\n") && !saved.contains("Ligne"));
+        assert_eq!(fs::read_to_string(local)?, english);
+        Ok(())
+    })
+    .await
 }

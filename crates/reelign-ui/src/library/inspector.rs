@@ -1,9 +1,12 @@
 use gpui::{Context, Div, ListState, Role, Task, Window, div, list, prelude::*};
-use reelign_app::{Approval, Command, Cue, Edition, Fix, Preview, Proposal, Save, Target};
+use reelign_app::{
+    Approval, Command, Cue, Edition, Fix, Inspection, Preview, Proposal, Save, SavePreference,
+    Target, WorkflowSettings,
+};
 
 use super::{
     Library,
-    comparison::{cue_row, interval},
+    comparison::{cue_row, highlight_dispute, interval},
     details::{Page, note, panel, path_title, row},
 };
 use crate::theme::{primary, secondary};
@@ -15,18 +18,126 @@ pub(super) enum Inspector {
     Message(String),
     Ready {
         name: String,
-        files: Vec<Preview>,
+        inspection: Inspection,
         current: usize,
         target: Option<Target>,
         confirm: Option<Save>,
     },
 }
 
+struct Selection<'a> {
+    file: &'a Preview,
+    target: Target,
+    approval: Approval,
+}
+
+fn show_lines(rows: &ListState, file: &Preview) {
+    rows.reset(file.cues.len() + 1);
+    if let Some(line) = file.disputed_line() {
+        rows.scroll_to(gpui::ListOffset {
+            item_ix: line,
+            ..Default::default()
+        });
+    }
+}
+
+fn options(
+    file: &Preview,
+    edition: &Edition,
+    target: Target,
+    preferred: SavePreference,
+) -> Vec<(&'static str, Save)> {
+    let prior = |path: &std::path::Path| {
+        edition
+            .publications
+            .iter()
+            .find(|p| p.replaces(path, target))
+            .map(|p| p.id)
+    };
+    let primary = target.sidecar_path(&edition.path);
+    let alternate = file.alternate_path(&edition.path, target);
+    choices(
+        file.proposal,
+        file.occupies_destination(&edition.path, target),
+        prior(&primary),
+        prior(&alternate),
+        preferred,
+    )
+}
+
+fn choices(
+    proposal: Proposal,
+    occupied: bool,
+    primary: Option<i64>,
+    alternate: Option<i64>,
+    preferred: SavePreference,
+) -> Vec<(&'static str, Save)> {
+    if matches!(proposal, Proposal::Conflict(_)) {
+        return vec![("Review local export", Save::Export)];
+    }
+    let mut actions = vec![];
+    if proposal != Proposal::Sections {
+        if !occupied {
+            actions.push(match primary {
+                Some(id) => ("Replace the saved copy", Save::Replace(id)),
+                None => ("Save next to the video", Save::BesideVideo),
+            });
+        }
+        actions.push(match alternate {
+            Some(id) => ("Review alternate replacement", Save::Replace(id)),
+            None => ("Keep an alternate", Save::Alternate),
+        });
+    }
+    actions.push(("Save to exports", Save::Export));
+    actions.sort_by_key(|(_, action)| !preferred_action(preferred, *action));
+    actions
+}
+
+fn preferred_action(preferred: SavePreference, action: Save) -> bool {
+    matches!(
+        (preferred, action),
+        (SavePreference::BesideVideo, Save::BesideVideo)
+            | (SavePreference::Alternate, Save::Alternate)
+            | (SavePreference::Export, Save::Export)
+            | (SavePreference::Replace, Save::Replace(_))
+    )
+}
+
+fn prepared(preferred: SavePreference, actions: &[(&str, Save)]) -> Option<Save> {
+    let action = actions.first()?.1;
+    (preferred_action(preferred, action) && !matches!(action, Save::Replace(_))).then_some(action)
+}
+
 impl Library {
-    pub(super) fn inspect_edition(
+    fn prepared_save(&self, files: &[Preview], id: i64) -> Option<Save> {
+        let [file] = files else { return None };
+        let [target] = self.shelf.catalog.targets.as_slice() else {
+            return None;
+        };
+        let workflow = self.workflow()?;
+        if !workflow.prepare
+            || !matches!(
+                file.proposal,
+                Proposal::Unchanged | Proposal::Offset | Proposal::Drift
+            )
+        {
+            return None;
+        }
+        file.approval?;
+        let (_, edition) = self.shelf.find(id)?;
+        if !file.tagged_for(&edition.path, *target) || !file.supports_target(&edition.path, *target)
+        {
+            return None;
+        }
+        let preferred = workflow.destination;
+        prepared(preferred, &options(file, edition, *target, preferred))
+    }
+
+    pub(super) fn inspect_candidate(
         &mut self,
         id: i64,
         name: String,
+        current: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -34,21 +145,26 @@ impl Library {
         let task = cx.spawn(async move |this, cx| {
             let result = response.await;
             let _ = this.update(cx, |view, cx| {
+                let prepared = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|inspection| view.prepared_save(&inspection.files, id));
                 let Page::Inspect {
                     rows, inspector, ..
                 } = &mut view.page
                 else {
                     return;
                 };
-                *inspector = match result.map(|inspection| inspection.files) {
-                    Ok(files) => {
-                        rows.reset(files[0].cues.len() + 1);
+                *inspector = match result {
+                    Ok(inspection) => {
+                        let current = current.min(inspection.files.len() - 1);
+                        show_lines(rows, &inspection.files[current]);
                         Inspector::Ready {
                             name,
-                            files,
-                            current: 0,
+                            inspection,
+                            current,
                             target: None,
-                            confirm: None,
+                            confirm: prepared,
                         }
                     }
                     Err(error) => Inspector::Message(error.to_string()),
@@ -69,7 +185,7 @@ impl Library {
         let body = div().flex().flex_col().flex_1().min_h_0();
         let Inspector::Ready {
             name,
-            files,
+            inspection,
             current,
             target,
             confirm,
@@ -82,6 +198,7 @@ impl Library {
             });
             return body.child(panel().child(title)).child(message);
         };
+        let files = &inspection.files;
         let mut title = self.title_bar(name.clone(), cx).child(note(format!(
             "File {} of {}",
             current + 1,
@@ -96,7 +213,7 @@ impl Library {
                             rows,
                             inspector:
                                 Inspector::Ready {
-                                    files,
+                                    inspection,
                                     current,
                                     target,
                                     confirm,
@@ -107,18 +224,24 @@ impl Library {
                         {
                             *confirm = None;
                             *target = None;
-                            *current = (*current + 1) % files.len();
-                            rows.reset(files[*current].cues.len() + 1);
+                            *current = (*current + 1) % inspection.files.len();
+                            show_lines(rows, &inspection.files[*current]);
                             cx.notify();
                         }
                     })),
             );
         }
         let file = &files[*current];
+        let approval = file.approval.or_else(|| inspection.timing_review(*current));
         let mut header = panel().child(title).child(path_title(file.source.clone()));
         if let Some((_, edition)) = self.shelf.find(id) {
             let selected = match self.shelf.catalog.targets.as_slice() {
-                [only] if file.tagged_for(&edition.path, *only) => Some(*only),
+                [only]
+                    if file.tagged_for(&edition.path, *only)
+                        && file.supports_target(&edition.path, *only) =>
+                {
+                    Some(*only)
+                }
                 targets => target.filter(|target| {
                     targets.contains(target) && file.supports_target(&edition.path, *target)
                 }),
@@ -132,13 +255,27 @@ impl Library {
             }
             let description = match file.proposal {
                 _ if file.approval.is_none()
-                    && !matches!(file.proposal, Proposal::Inspect | Proposal::InSync) =>
+                    && !matches!(
+                        file.proposal,
+                        Proposal::Inspect | Proposal::InSync | Proposal::Conflict(_)
+                    ) =>
                 {
                     "To save from here, check this file again."
                 }
+                Proposal::Conflict(_) if approval.is_some() => {
+                    "Check the highlighted line against the video. The proposed times may still be wrong."
+                }
+                Proposal::Conflict(_) => {
+                    "This timing needs review. Recheck the edition and source before exporting."
+                }
                 Proposal::Inspect => "Open the video to work with this file.",
-                Proposal::InSync => "Already in sync. No copy needed.",
-                Proposal::Unchanged => "Fits as it is. Saving copies it next to the video.",
+                Proposal::InSync => "Available for playback. Check the timing before watching.",
+                Proposal::Unchanged if file.downloaded() => {
+                    "This download needs a file for playback. Copy its text and timing unchanged."
+                }
+                Proposal::Unchanged => {
+                    "This subtitle is stored separately. Copy its text and timing unchanged."
+                }
                 Proposal::Sections => {
                     "Check the lines around each cut before saving these estimated shifts."
                 }
@@ -146,7 +283,19 @@ impl Library {
                 Proposal::Drift => "Saving corrects the speed of every line.",
             };
             header = header.child(note(description));
-            if file.approval.is_some() && selected.is_none() {
+            if approval.is_some()
+                && selected.is_none()
+                && !self
+                    .shelf
+                    .catalog
+                    .targets
+                    .iter()
+                    .any(|&t| file.supports_target(&edition.path, t))
+            {
+                header = header.child(note(
+                    "No compatible target. Check the language and recheck the edition.",
+                ));
+            } else if approval.is_some() && selected.is_none() {
                 let mut choices = div()
                     .id("target-choices")
                     .track_focus(&self.review_focus)
@@ -181,9 +330,20 @@ impl Library {
                 }
                 header = header.child(choices);
             }
-            if let (Some(approval), Some(target)) = (file.approval, selected) {
-                header =
-                    header.child(self.save_controls(file, edition, target, approval, *confirm, cx));
+            if let (Some(workflow), Some(approval), Some(target)) =
+                (self.workflow(), approval, selected)
+            {
+                header = header.child(self.save_controls(
+                    edition,
+                    Selection {
+                        file,
+                        target,
+                        approval,
+                    },
+                    workflow,
+                    *confirm,
+                    cx,
+                ));
             }
         }
         body.child(header).child(
@@ -191,13 +351,18 @@ impl Library {
                 rows.clone(),
                 cx.processor(|view, index: usize, _, _| {
                     let Page::Inspect {
-                        inspector: Inspector::Ready { files, current, .. },
+                        inspector:
+                            Inspector::Ready {
+                                inspection,
+                                current,
+                                ..
+                            },
                         ..
                     } = &view.page
                     else {
                         return div().into_any_element();
                     };
-                    let file = &files[*current];
+                    let file = &inspection.files[*current];
                     if index == 0 {
                         return row()
                             .child(file.detail.clone())
@@ -214,6 +379,7 @@ impl Library {
                         .as_ref()
                         .map(|time| interval(time.start, time.end));
                     row()
+                        .when(file.disputed_line() == Some(index), highlight_dispute)
                         .child(cue_row(index - 1, &cue, proposed))
                         .into_any_element()
                 }),
@@ -226,10 +392,13 @@ impl Library {
 
     fn save_controls(
         &self,
-        file: &Preview,
         edition: &Edition,
-        target: Target,
-        approval: Approval,
+        Selection {
+            file,
+            target,
+            approval,
+        }: Selection<'_>,
+        workflow: WorkflowSettings,
         confirm: Option<Save>,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
@@ -245,10 +414,27 @@ impl Library {
             .role(Role::Group);
         if let Some(save) = confirm {
             let (label, destination) = match save {
-                Save::Export => ("Save the copy", "Reelign’s exports folder".to_string()),
-                Save::Replace(_) => (
-                    "Back up and replace",
-                    target.sidecar_path(&edition.path).display().to_string(),
+                Save::Export => {
+                    let label = if file.disputed_line().is_some() {
+                        "Export reviewed timing"
+                    } else {
+                        "Save the copy"
+                    };
+                    (label, "Reelign’s exports folder".to_string())
+                }
+                Save::Replace(id) => {
+                    let Some(prior) = edition.publications.iter().find(|p| p.id == id) else {
+                        return group
+                            .child(note("The saved version changed."))
+                            .child(self.review_button("Cancel", None, cx));
+                    };
+                    ("Back up and replace", prior.path.display().to_string())
+                }
+                Save::Alternate => (
+                    "Save alternate",
+                    file.alternate_path(&edition.path, target)
+                        .display()
+                        .to_string(),
                 ),
                 Save::BesideVideo => (
                     "Save the copy",
@@ -281,6 +467,11 @@ impl Library {
             return group
                 .aria_label(format!("Confirm {} · {destination}", target.label()))
                 .child(path_title(destination))
+                .when(workflow.refresh && save != Save::Export, |header| {
+                    header.child(note(
+                        "Reelign will request a refresh if this check matched a Plex item.",
+                    ))
+                })
                 .child(
                     controls
                         .child(note("Check the video, language and times."))
@@ -304,25 +495,32 @@ impl Library {
                 },
             ));
         }
-        if file.proposal == Proposal::Sections {
+        if let Some(line) = file.disputed_line() {
+            controls = controls.child(note(format!(
+                "Line {line} needs review. Local export only."
+            )));
+        } else if file.proposal == Proposal::Sections {
             controls = controls.child(note("Estimated cuts can only go to the exports folder."));
         } else if file.occupies_destination(&edition.path, target) {
             controls = controls.child(note("Your own file already uses this name."));
-        } else {
-            let previous = edition
-                .publications
+        }
+        let actions = options(file, edition, target, workflow.destination);
+        if workflow.destination == SavePreference::Replace
+            && !matches!(file.proposal, Proposal::Sections | Proposal::Conflict(_))
+            && !actions
                 .iter()
-                .find(|p| p.can_replace(&edition.path, target));
-            controls = controls.child(match previous {
-                Some(p) => {
-                    self.review_button("Replace the saved copy", Some(Save::Replace(p.id)), cx)
-                }
-                None => self.review_button("Save next to the video", Some(Save::BesideVideo), cx),
-            });
+                .any(|(_, save)| matches!(save, Save::Replace(_)))
+        {
+            controls = controls.child(note(
+                "Only a copy saved by Reelign can be replaced. Choose a new destination.",
+            ));
+        }
+        for (label, action) in actions {
+            controls = controls.child(self.review_button(label, Some(action), cx));
         }
         group
             .aria_label(format!("Review {} subtitle", target.label()))
-            .child(controls.child(self.review_button("Save to exports", Some(Save::Export), cx)))
+            .child(controls)
     }
 
     fn review_button(
@@ -341,5 +539,35 @@ impl Library {
                 *confirm = save;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_requires_review_and_estimates_can_only_be_exported() {
+        let preference = SavePreference::Replace;
+        for (primary, alternate, id) in [(Some(5), None, 5), (None, Some(6), 6)] {
+            let actions = choices(Proposal::Offset, false, primary, alternate, preference);
+            assert_eq!(actions[0].1, Save::Replace(id));
+            assert_eq!(prepared(preference, &actions), None);
+        }
+        let sections = choices(Proposal::Sections, false, Some(5), Some(6), preference);
+        assert_eq!(sections, vec![("Save to exports", Save::Export)]);
+        let occupied = choices(
+            Proposal::Unchanged,
+            true,
+            None,
+            None,
+            SavePreference::BesideVideo,
+        );
+        assert_eq!(prepared(SavePreference::BesideVideo, &occupied), None);
+        assert_eq!(
+            prepared(SavePreference::Alternate, &occupied),
+            Some(Save::Alternate)
+        );
+        assert_eq!(prepared(preference, &occupied), None);
     }
 }

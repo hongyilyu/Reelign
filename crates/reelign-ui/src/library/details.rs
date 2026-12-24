@@ -159,7 +159,7 @@ impl Library {
                         .cursor_pointer()
                         .on_click(cx.listener(move |view, _, window, cx| {
                             window.focus(&view.focus, cx);
-                            view.read_video(path.clone(), false, cx);
+                            view.read_video(path.clone(), cx);
                             cx.notify();
                         })),
                 )
@@ -170,7 +170,7 @@ impl Library {
                     .cursor_pointer()
                     .aria_label(format!("See every line for {name}"))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.inspect_edition(id, name.clone(), window, cx);
+                        view.inspect_candidate(id, name.clone(), 0, window, cx);
                     })),
             );
         }
@@ -211,8 +211,9 @@ impl Library {
     pub(super) fn publication_row(&self, publication: &Publication, cx: &Context<Self>) -> Div {
         let id = publication.id;
         let state = publication.state;
+        let refresh = self.workflow().map(|workflow| workflow.refresh);
         let status = match state {
-            SaveState::Saved => "Saved next to the video",
+            SaveState::Saved => "Saved in the library",
             SaveState::Unverified => {
                 "The saved copy could not be verified. Check the file and its backup"
             }
@@ -227,6 +228,15 @@ impl Library {
                 .min_w_0()
                 .child(note(format!("{}: {status}", publication.target.label())))
                 .child(path_title(publication.path.display().to_string()))
+                .when(publication.has_backup, |el| {
+                    el.child(note("Undo restores the previous copy."))
+                })
+                .when(publication.refreshed, |el| {
+                    el.child(note("Plex refresh requested."))
+                })
+                .when(publication.needs_refresh && refresh == Some(false), |el| {
+                    el.child(note("Enable refresh in Settings to retry."))
+                })
                 .when_some(publication.detail.as_ref(), |el, detail| {
                     el.child(note(detail.clone()))
                 }),
@@ -257,10 +267,13 @@ impl Library {
                 },
             ));
         }
-        if publication.needs_refresh {
+        if publication.needs_refresh && refresh == Some(true) {
             line = line.child(self.folder_action(
                 secondary(("retry-refresh", id as usize), "Retry Plex refresh").aria_label(
-                    format!("Retry Plex refresh for {}", publication.path.display()),
+                    format!(
+                        "Retry Plex refresh without saving {} again",
+                        publication.path.display()
+                    ),
                 ),
                 cx,
                 move |view, window, cx| {

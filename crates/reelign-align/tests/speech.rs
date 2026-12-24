@@ -391,3 +391,59 @@ fn speech_review_requires_distinct_held_out_matches_and_a_clear_boundary() {
     delayed[15].start += 500;
     assert!(audio.review_sections(&delayed).is_empty());
 }
+
+#[test]
+fn local_boundaries_survive_a_distant_pause_or_continuous_speech()
+-> Result<(), reelign_align::ReviewReason> {
+    let mut lines = dialogue();
+    for line in &mut lines {
+        line.start -= line.start % 10;
+        line.end -= line.end % 10;
+    }
+    let mut split = lines.clone();
+    let middle = split[34].start.midpoint(split[34].end);
+    let tail = middle + 250..split[34].end;
+    split[34].end = middle - 250;
+    split.insert(35, tail);
+    let mut continuous = lines.clone();
+    continuous[34].end = continuous[35].end;
+    continuous.remove(35);
+    for (regions, merged) in [(&lines, false), (&split, false), (&continuous, true)] {
+        let track = speech(regions);
+        let clean = track.assess(&lines)?;
+        assert_eq!(clean.unmatched, merged.then_some(35));
+        assert_eq!(clean.worst_boundary, Some((1, 0)));
+        for i in [0, 27, lines.len() - 1] {
+            for delay in [0, 1500] {
+                let mut edited = retime(&lines, |ms| ms + delay);
+                edited[i].start += 120;
+                edited[i].end += 120;
+                let fit = track.assess(&edited)?;
+                assert_eq!(fit.worst_boundary, Some((i + 1, 120)));
+                assert_eq!(fit.unmatched, clean.unmatched);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_silent_cue_or_lingering_caption_still_needs_review()
+-> Result<(), reelign_align::ReviewReason> {
+    let mut lines = dialogue();
+    for line in &mut lines {
+        line.start -= line.start % 10;
+        line.end -= line.end % 10;
+    }
+    let mut unvoiced = lines.clone();
+    unvoiced.remove(27);
+    let mut lingering = lines.clone();
+    lingering[27].end += 500;
+    for delay in [0, 1500] {
+        let silent = speech(&unvoiced).assess(&retime(&lines, |ms| ms + delay))?;
+        assert_eq!(silent.unmatched, Some(28));
+        let late_end = speech(&lines).assess(&retime(&lingering, |ms| ms + delay))?;
+        assert_eq!(late_end.worst_boundary, Some((28, 500)));
+    }
+    Ok(())
+}

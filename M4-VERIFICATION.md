@@ -1,13 +1,13 @@
 # Assisted saving on Linux
 
-The desktop requires explicit review. Automatic decisions run only in the test build. These checks use the combined timing engine, catalog and discovery code. Independent timing labels, write verification on SMB and NFS and an opted-in live Plex refresh client remain release gates.
+The desktop can prepare a clear result and leave playable tracks alone. Writing a new file requires explicit review. Only the test build evaluates unattended saves. These checks use the combined timing engine, catalog and discovery code. Independent timing labels, write verification on SMB and NFS and live Plex compatibility remain unverified.
 
 ## Reproduce the isolated tests
 
 ```sh
 cargo test --locked -p reelign-app --lib publication -- --nocapture
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib retained_cues_never -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored
 ```
 
 The [publication suite](crates/reelign-app/src/catalog/publication/tests.rs) uses private temporary directories and SQLite catalogs. Run it as a regular user on a filesystem with extended attributes and exclusive rename support. It tests stale generations, same-length edits with restored modification times, disconnection, read-only permissions, conflicting targets, concurrent file creation, stage corruption, restart, backup, replacement and undo. A Plex double fails the first request. After restart it rejects changes to the server, section, item, media, part and lookup metadata. Retrying only the verified item leaves the output inode and modification time unchanged.
@@ -52,6 +52,16 @@ The local clips lasted about 15 to 112 seconds. The worker checked the default a
 
 The sample has no independent alignment labels. It measures how the worker handled the clips. It cannot establish full-edition timing error, eligible coverage, incorrect automatic saves or safety of network writes. The private sample and test catalogs were discarded after verification.
 
+## Download and timing checks
+
+The Linux workflow tests use generated dialogue and loopback services. The direct-provider test retains a successful search across a partial failure and compares the saved SRT with the authored cues. On a private Linux display the desktop saved a corrected 72-line download, retried an item refresh after a simulated 503 and restart without rewriting the file, then installed a second unchanged download with a backup. Undo restored the first file exactly. A separate keyboard check enabled preparation, saved an alternate and sent no refresh.
+
+The [one-time search test](crates/reelign-app/src/services/tests/manual.rs) uses `Show/Season 02/E04.mp4` with online library checks off. It verifies the episode query, rejects outdated selections, pauses and restarts, retries a simulated outage and keeps the English download through a French search. It verifies every saved cue against the generated source, undoes the copy and checks that a regular check stays offline.
+
+The worker test `isolated_line_edits_stay_visible_in_the_library_even_when_the_global_fit_is_good` uses the same spoken video and local subtitle location for all cases. With and without a 1,500 ms global delay, moving one cue by 120 ms produced a timing review. The clean controls remained playable or received a −1,500 ms proposal. Ambiguous editions could not authorize a save. In **Open video** the clean delay offered a synced copy. The edited case opened review at line 28. A separate library test confirmed a local export of the disputed download, preserving the displayed timing without changing the video folder or contacting Plex for a refresh. The excerpt test covers first and last lines.
+
+Additional desktop checks inserted a 600 ms pause inside a distant line or joined two distant speech intervals. With or without the global delay, the same 120 ms edit still required review. Clean split controls retained their original results. Clean merged controls required review because two cues shared speech. The default tests cover edits at the edges and the 100 ms threshold. A speech detector or guide that shares the subtitle’s timing error can still miss an edit. When the test shifted both speech evidence and text together, the worker missed an authored error of 110–120 ms. All eight playable controls with unknown identity and all eight with known identity looked in sync. Unknown identity still prevented a new copy. The synthetic evaluation requires a guide marked independent even for leaving a track alone. That fixture assumption supplies no independent labels for real media. The earlier coverage figures do not authorize unattended writes.
+
 ## Limits
 
-The reviewed writer preserves SRT text and styling. ASS and SSA stay inspection-only. The destination must support exclusive creation, extended attributes, directory sync and no-replace rename. Local exports are private to the app user. Verify read access for any separate player account. A changed filesystem ID or inode blocks recovery, including when device numbers change on a filesystem that uses a device-derived ID. The private bind mount and read-only permission tests cannot establish SMB or NFS write behavior. The desktop makes no automatic saves or live refresh requests.
+The reviewed writer preserves SRT text and styling. ASS and SSA stay inspection-only. The destination must support exclusive creation, extended attributes, directory sync and no-replace rename. Local exports are private to the app user. Verify read access for any separate player account. A changed filesystem ID or inode blocks recovery, including when device numbers change on a filesystem that uses a device-derived ID. The private bind mount and read-only permission tests cannot establish SMB or NFS write behavior. The desktop makes no unattended saves. Live refresh is available by opt-in and has only been tested with loopback servers.

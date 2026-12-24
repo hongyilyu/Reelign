@@ -1,6 +1,7 @@
 //! Local, bounded media decoding. Only the speech decisions survive a batch.
 
 use std::{
+    collections::BTreeSet,
     io::{self, BufReader, Read},
     os::unix::fs::MetadataExt,
     path::PathBuf,
@@ -21,7 +22,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 use webrtc_vad::{SampleRate, Vad, VadMode};
 
-use crate::{Backend, Comparison, comparison, discovery};
+use crate::{Backend, Comparison, Target, comparison, discovery};
 pub(super) mod subtitles;
 
 /// A local video and the audio stream to use as its timing source.
@@ -185,7 +186,7 @@ impl Backend {
 
     /// Show the optional search action only after the user supplies source settings.
     pub fn has_sources(&self) -> bool {
-        !matches!(self.sources.as_ref(), Ok(None))
+        self.video_sources.enabled()
     }
 
     /// Run an explicit search or retry for an open video, retaining existing evidence.
@@ -193,8 +194,19 @@ impl Backend {
         &self,
         video: Video,
         previous: Option<Arc<Comparison>>,
+        defaults: &[Target],
     ) -> impl Future<Output = Result<Comparison, String>> + use<> {
-        let sources = self.sources.clone();
+        let video_sources = self.video_sources.clone();
+        let defaults = if defaults.is_empty() {
+            &[Target::English]
+        } else {
+            defaults
+        };
+        let defaults: BTreeSet<_> = defaults
+            .iter()
+            .flat_map(|t| t.languages())
+            .map(|s| s.to_string())
+            .collect();
         self.background(async move {
             let mut batch = match previous {
                 Some(batch) if batch.reference == video.path => {
@@ -205,16 +217,26 @@ impl Backend {
                 Some(_) => return Err("Choose the original video to retry.".into()),
                 None => Comparison::empty(video.path.clone()),
             };
+            let (revision, sources) = video_sources.current();
             let mut report = std::mem::take(&mut batch.report);
+            if report.revision != revision {
+                report = Default::default();
+                report.revision = revision;
+            }
             match sources.as_ref() {
                 Ok(Some(sources)) => {
                     let lookup = discovery::Name::parse(&video.path).lookup();
+                    let languages = if sources.languages.is_empty() {
+                        &defaults
+                    } else {
+                        &sources.languages
+                    };
                     report = sources
-                        .discover(&video.path, lookup.as_ref(), &sources.languages, report)
+                        .discover(&video.path, lookup.as_ref(), languages, report)
                         .await;
                 }
                 Err(err) => report.record(crate::services::Source::Settings, "", Err(*err)),
-                Ok(None) => return Ok(batch),
+                Ok(None) => {}
             }
             if batch.candidates.is_empty() {
                 match analyze_if_needed(video, &report).await {

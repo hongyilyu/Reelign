@@ -1,7 +1,10 @@
-use super::{Error, Preview, Proposal, Target, files};
-use crate::catalog::targets::{Hint, hint, language_tag, tag_parts};
+use super::{Error, Preview, Proposal, Provenance, Target};
+use crate::catalog::targets::{Hint, local_name};
 use crate::{comparison::FILE_LIMIT, export::time};
-use std::{ffi::OsStr, io::Write, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 fn language(target: Target) -> &'static str {
     match target {
@@ -21,42 +24,56 @@ fn language(target: Target) -> &'static str {
 
 impl Target {
     /// Plex-compatible library destination displayed for review and used at installation.
-    pub fn sidecar_path(self, video: &Path) -> std::path::PathBuf {
+    pub fn sidecar_path(self, video: &Path) -> PathBuf {
         video.with_extension(format!("{}.srt", language(self)))
     }
 }
 
+impl Provenance {
+    pub(super) fn alternate_path(&self, video: &Path, target: Target) -> PathBuf {
+        let mut path = video.with_extension(format!("reelign.{}.srt", language(target)));
+        if let Some(folder) = self.path().and_then(Path::parent)
+            && let Some(name) = path.file_name()
+        {
+            path = folder.join(name);
+        }
+        path
+    }
+}
+
 impl Preview {
+    /// The one-based line that needs review, if it exists in the stored preview.
+    pub fn disputed_line(&self) -> Option<usize> {
+        match self.proposal {
+            Proposal::Conflict(line) if (1..=self.cues.len()).contains(&line) => Some(line),
+            _ => None,
+        }
+    }
+
+    /// Whether this preview is backed by a verified provider response.
+    pub fn downloaded(&self) -> bool {
+        matches!(self.origin, Provenance::Download(_))
+    }
+
+    /// The alternate keeps the original in place, including in a subtitle subfolder.
+    pub fn alternate_path(&self, video: &Path, target: Target) -> PathBuf {
+        self.origin.alternate_path(video, target)
+    }
+
     /// A configured target may still be inconsistent with this particular candidate.
     pub fn supports_target(&self, video: &Path, target: Target) -> bool {
-        let source = Path::new(OsStr::from_bytes(&self.origin));
-        if !source
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
-        {
-            return false;
-        }
-        let Some(name) = source.file_stem().and_then(OsStr::to_str) else {
-            return false;
+        let matches_tag = |tag| {
+            tag == target
+                || (target == Target::PreferSimplified
+                    && matches!(tag, Target::Simplified | Target::Bilingual))
         };
-        let stem = video
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .unwrap_or_default();
-        let name = name.to_lowercase();
-        let suffix = name.strip_prefix(&stem.to_lowercase()).unwrap_or(&name);
-        // tr-DE describes a region. It does not establish a German track.
-        if tag_parts(suffix).any(|part| {
-            language_tag(part) == Hint::Other || matches!(part.parse::<u16>(), Ok(1888..=2099))
-        }) {
+        let hint = self.origin.hint(video);
+        let local = self.origin.path();
+        if local.is_some_and(|path| !local_name(video, path, hint)) {
             return false;
         }
-        match hint(video, source) {
-            Hint::Tagged(tag) => {
-                tag == target
-                    || (target == Target::PreferSimplified
-                        && matches!(tag, Target::Simplified | Target::Bilingual))
-            }
+        match hint {
+            Hint::Tagged(tag) => matches_tag(tag),
             Hint::Chinese => matches!(
                 target,
                 Target::Simplified
@@ -64,15 +81,14 @@ impl Preview {
                     | Target::PreferSimplified
                     | Target::Bilingual
             ),
-            Hint::Unknown => suffix.is_empty(),
+            Hint::Unknown => local.is_some(),
             Hint::Forced | Hint::Other => false,
         }
     }
 
     /// A filename hint can prompt the reviewer but cannot authorize a save.
     pub fn tagged_for(&self, video: &Path, target: Target) -> bool {
-        let source = Path::new(OsStr::from_bytes(&self.origin));
-        hint(video, source) == Hint::Tagged(target)
+        self.origin.hint(video) == Hint::Tagged(target)
     }
 
     /// Move every proposed time by the reviewer's adjustment.
@@ -99,15 +115,15 @@ impl Preview {
         Ok(())
     }
 
-    /// A candidate already at the destination can only be exported separately.
+    /// Whether the candidate already occupies the primary sidecar path.
     pub fn occupies_destination(&self, video: &Path, target: Target) -> bool {
         let output = target.sidecar_path(video);
-        output.as_os_str().as_bytes() == self.origin
+        self.origin.path() == Some(output.as_path())
     }
 }
 
 pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
-    let original = files::subtitle(Path::new(OsStr::from_bytes(&file.origin)))?;
+    let original = file.origin.original()?;
     let cues = str::from_utf8(&original)
         .ok()
         .and_then(|text| reelign_core::parse_srt(text).ok())

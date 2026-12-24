@@ -28,6 +28,12 @@ impl Drop for Server {
     }
 }
 
+impl VideoSources {
+    fn inject(&self, sources: Sources) {
+        self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).1 = Arc::new(Ok(Some(sources)));
+    }
+}
+
 impl Server {
     async fn serve(replies: impl FnOnce(&Url) -> Vec<Vec<u8>>) -> Result<Self, Box<dyn Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -518,7 +524,7 @@ fn comparison_keeps_sources_on_retry_and_when_adding_files() -> Test {
             .status()?
             .success()
     );
-    let mut backend = Backend::start_in(root.join("catalog"))?;
+    let backend = Backend::start_in(root.join("catalog"))?;
     assert!(!backend.has_sources());
     let rt = &backend.runtime;
     let selected = || {
@@ -543,12 +549,13 @@ fn comparison_keeps_sources_on_retry_and_when_adding_files() -> Test {
     config["opensubtitles"] = true.into();
     config["subdl"] = true.into();
     config["languages"] = json!(["en"]);
-    backend.sources = Arc::new(Ok(Some(server.sources(config)?)));
+    backend.video_sources.inject(server.sources(config)?);
     let video = rt.block_on(backend.open_video(path.clone()))?;
     let batch = Arc::new(rt.block_on(backend.sync_video(video.clone(), video.nearby().to_vec()))?);
     assert!(server.requests().is_empty());
     assert_eq!(batch.candidates.len(), 2);
-    let first = Arc::new(rt.block_on(backend.search_sources(video.clone(), Some(batch.clone())))?);
+    let first =
+        Arc::new(rt.block_on(backend.search_sources(video.clone(), Some(batch.clone()), &[]))?);
     assert!(first.retryable() && first.source_summary().contains("Service unavailable"));
     assert_eq!(first.candidates.len(), 2);
     assert!(batch.candidates.iter().all(|c| c.sources.is_empty()));
@@ -567,7 +574,7 @@ fn comparison_keeps_sources_on_retry_and_when_adding_files() -> Test {
     check_origins(&first);
     let offline = root.join("offline.mkv");
     fs::rename(&path, &offline)?;
-    let next = Arc::new(rt.block_on(backend.search_sources(video.clone(), Some(first)))?);
+    let next = Arc::new(rt.block_on(backend.search_sources(video.clone(), Some(first), &[]))?);
     fs::rename(&offline, &path)?;
     assert!(!next.retryable() && next.source_summary().contains("SubDL en · no match"));
     check_origins(&next);
@@ -677,7 +684,7 @@ fn online_text_can_be_the_only_candidate() -> Test {
             .status()?
             .success()
     );
-    let mut backend = crate::Backend::start_in(dir.path().join("catalog"))?;
+    let backend = crate::Backend::start_in(dir.path().join("catalog"))?;
     let rt = &backend.runtime;
     let script =
         "[Events]\nFormat: Start,End,Text\nDialogue: 0:00:00.12,0:00:01.04,{\\i1}Hello, world!";
@@ -688,16 +695,16 @@ fn online_text_can_be_the_only_candidate() -> Test {
             response("200 OK", script),
         ]
     }))?;
-    backend.sources = Arc::new(Ok(Some(
-        server.sources(json!({"opensubtitles":true,"languages":["en"]}))?,
-    )));
+    backend
+        .video_sources
+        .inject(server.sources(json!({"opensubtitles":true,"languages":["en"]}))?);
     let video = rt.block_on(backend.open_video(path.clone()))?;
     assert_eq!(video.found_count(), 0);
-    let batch = rt.block_on(backend.search_sources(video.clone(), None))?;
+    let batch = rt.block_on(backend.search_sources(video.clone(), None, &[]))?;
     let [candidate] = batch.candidates.as_slice() else {
         panic!("expected one retrieved track")
     };
-    assert_eq!(candidate.origin, crate::Origin::Download);
+    assert!(matches!(candidate.origin, crate::Origin::Download(_)));
     assert_eq!(candidate.sources, ["OpenSubtitles · en #42"]);
     assert!(!candidate.path.exists());
     let assessment = candidate.result.as_ref().map_err(String::as_str)?;
@@ -718,13 +725,14 @@ fn online_text_can_be_the_only_candidate() -> Test {
             ok(json!({"status":true,"results":[],"subtitles":[]})),
         ]
     }))?;
-    backend.sources = Arc::new(Ok(Some(server.sources(json!({
-        "opensubtitles":true,"subdl":true,"languages":["en"]}))?)));
+    backend.video_sources.inject(server.sources(json!({
+        "opensubtitles":true,"subdl":true,"languages":["en"]}))?);
     let offline = dir.path().join("offline.mkv");
     fs::rename(&path, &offline)?;
-    let no_text = rt.block_on(backend.search_sources(video.clone(), None))?;
+    let no_text = rt.block_on(backend.search_sources(video.clone(), None, &[]))?;
     assert!(no_text.candidates.is_empty() && no_text.retryable());
-    let failed = rt.block_on(backend.search_sources(video.clone(), Some(Arc::new(no_text))))?;
+    let failed =
+        rt.block_on(backend.search_sources(video.clone(), Some(Arc::new(no_text)), &[]))?;
     assert!(failed.retryable() && failed.analysis_error.is_some());
     assert!(
         failed
@@ -732,7 +740,8 @@ fn online_text_can_be_the_only_candidate() -> Test {
             .contains("OpenSubtitles en · en #42")
     );
     fs::rename(&offline, &path)?;
-    let mut first = rt.block_on(backend.search_sources(video.clone(), Some(Arc::new(failed))))?;
+    let mut first =
+        rt.block_on(backend.search_sources(video.clone(), Some(Arc::new(failed)), &[]))?;
     assert!(first.analysis_error.is_none());
     assert!(first.retryable());
     first.candidates[0]
@@ -743,7 +752,7 @@ fn online_text_can_be_the_only_candidate() -> Test {
         .as_mut()
         .ok_or("missing review")?
         .adjust(0, 50);
-    let retried = rt.block_on(backend.search_sources(video, Some(Arc::new(first))))?;
+    let retried = rt.block_on(backend.search_sources(video, Some(Arc::new(first)), &[]))?;
     let review = retried.candidates[0]
         .result
         .as_ref()
@@ -760,6 +769,7 @@ fn online_text_can_be_the_only_candidate() -> Test {
 mod library;
 
 mod library_sources;
+mod manual;
 
 #[tokio::test]
 async fn a_changed_plex_identity_invalidates_previous_provider_matches() -> Test {

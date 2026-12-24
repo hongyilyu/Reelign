@@ -21,12 +21,17 @@ struct EvidenceSet<'a> {
     edition_verified: bool,
     target_verified: bool,
     searches_complete: bool,
+    independent_guide: bool,
     speech: &'a [Range<u32>],
     guide: &'a [Range<u32>],
 }
 
 fn decide(files: &[Preview], evidence: EvidenceSet<'_>) -> Decision {
-    if !evidence.edition_verified || !evidence.target_verified || !evidence.searches_complete {
+    if !evidence.independent_guide
+        || !evidence.edition_verified
+        || !evidence.target_verified
+        || !evidence.searches_complete
+    {
         return Decision::Review;
     }
     let Some(winner) = files.first() else {
@@ -55,9 +60,6 @@ fn decide(files: &[Preview], evidence: EvidenceSet<'_>) -> Decision {
     {
         return Decision::Review;
     }
-    if winner.proposal == Proposal::InSync {
-        return Decision::Leave;
-    }
     // A short cut can fit the speech mask as a single offset or drift.
     // Require a second cue timeline in the synthetic pilot.
     let original: Vec<_> = winner
@@ -71,7 +73,7 @@ fn decide(files: &[Preview], evidence: EvidenceSet<'_>) -> Decision {
                 winner.proposal,
                 reelign_core::compare(evidence.guide, &original)
             ),
-            (Proposal::Unchanged, Alignment::Unchanged)
+            (Proposal::InSync | Proposal::Unchanged, Alignment::Unchanged)
                 | (Proposal::Offset, Alignment::Offset(_))
                 | (Proposal::Drift, Alignment::Drift { .. })
         )
@@ -82,6 +84,9 @@ fn decide(files: &[Preview], evidence: EvidenceSet<'_>) -> Decision {
         })
     {
         return Decision::Review;
+    }
+    if winner.proposal == Proposal::InSync {
+        return Decision::Leave;
     }
     match winner.approval {
         Some(selection) => Decision::Save(selection),
@@ -178,6 +183,7 @@ fn verified(speech: &[Range<u32>]) -> EvidenceSet<'_> {
         edition_verified: true,
         target_verified: true,
         searches_complete: true,
+        independent_guide: true,
         speech,
         guide: &[],
     }
@@ -329,17 +335,17 @@ async fn evaluate(
     }
     let checked = f.check(&previews).await?;
     let decision = decide(&checked, facts);
-    if case != Playable {
-        assert_eq!(
-            decide(
-                &checked,
-                EvidenceSet {
-                    guide: &[],
-                    ..facts
-                }
-            ),
-            Decision::Review
-        );
+    for evidence in [
+        EvidenceSet {
+            guide: &[],
+            ..facts
+        },
+        EvidenceSet {
+            independent_guide: false,
+            ..facts
+        },
+    ] {
+        assert_eq!(decide(&checked, evidence), Decision::Review);
     }
     let mut errors = vec![];
     if let Decision::Save(approval) = decision {
@@ -450,7 +456,13 @@ async fn a_short_edit_or_cut_across_silence_needs_review_even_with_a_close_speec
     app.scope(async || {
         let f = Fixture::new().await?;
         let (truth, frames) = title(903317);
-        for (gap, count) in [(true, 54), (false, 1), (false, 3), (false, 6)] {
+        for (gap, count, extra) in [
+            (true, 54, 40),
+            (false, 1, 40),
+            (false, 3, 40),
+            (false, 6, 40),
+            (false, 1, 120),
+        ] {
             let mut edited = truth.clone();
             let mut mask = frames.clone();
             if gap {
@@ -468,7 +480,7 @@ async fn a_short_edit_or_cut_across_silence_needs_review_even_with_a_close_speec
                 .enumerate()
                 .map(|(i, line)| {
                     let shift = if (27..27 + count).contains(&i) {
-                        1540
+                        1500 + extra
                     } else {
                         1500
                     };
@@ -499,11 +511,24 @@ async fn a_short_edit_or_cut_across_silence_needs_review_even_with_a_close_speec
                     }
                 })
                 .collect();
-            assert!(preview.cues.iter().zip(&speech).all(|(line, s)| {
-                line.proposed.as_ref().is_some_and(|p| {
-                    p.start.abs_diff(s.start) <= 100 && p.end.abs_diff(s.end) <= 100
-                })
-            }));
+            let mut errors = Vec::new();
+            for (line, reference) in preview.cues.iter().zip(&edited) {
+                let p = line
+                    .proposed
+                    .as_ref()
+                    .ok_or(Error::Invalid("Missing proposed timing"))?;
+                errors.extend([
+                    p.start.abs_diff(reference.start),
+                    p.end.abs_diff(reference.end),
+                ]);
+            }
+            errors.sort_unstable();
+            if extra == 120 {
+                assert!(errors[errors.len() * 95 / 100] <= 10);
+                assert!(errors.last().is_some_and(|e| *e > 100));
+            } else {
+                assert!(errors.iter().all(|e| *e <= 100));
+            }
             let checked = f.check(&[preview]).await?;
             assert!(checked[0].approval.is_some());
             assert_eq!(
@@ -517,6 +542,46 @@ async fn a_short_edit_or_cut_across_silence_needs_review_even_with_a_close_speec
                 Decision::Review
             );
             assert!(!f.output.exists());
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn conflicting_or_shared_timing_cannot_verify_a_playable_track_or_download()
+-> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let (guide, _) = title(903317);
+        let mut shared = guide.clone();
+        shared[27].end += 120;
+        for proposal in [Proposal::InSync, Proposal::Unchanged] {
+            let mut preview = f.preview(proposal);
+            preview.cues = shared
+                .iter()
+                .map(|r| Line {
+                    original: r.clone(),
+                    proposed: Some(r.clone()),
+                    text: "Line".into(),
+                })
+                .collect();
+            let files = f.check(&[preview]).await?;
+            for evidence in [
+                EvidenceSet {
+                    guide: &guide,
+                    ..verified(&shared)
+                },
+                EvidenceSet {
+                    guide: &shared,
+                    independent_guide: false,
+                    ..verified(&shared)
+                },
+            ] {
+                assert_eq!(decide(&files, evidence), Decision::Review);
+            }
         }
         Ok(())
     })

@@ -18,6 +18,24 @@ pub enum CopyKind {
     Reviewed,
 }
 
+impl Assessment {
+    /// Export mode for this preview. Reviewed adjustments still need validation.
+    pub fn copy_kind(&self) -> Option<CopyKind> {
+        if self.script.is_some() {
+            return None;
+        }
+        if self.review.is_some() {
+            return Some(CopyKind::Reviewed);
+        }
+        (self.disputed_boundary().is_none()
+            && matches!(
+                self.alignment(),
+                Alignment::Offset(_) | Alignment::Drift { .. }
+            ))
+        .then_some(CopyKind::Synced)
+    }
+}
+
 impl Backend {
     /// Save the chosen preview as a new UTF-8 SRT. Existing paths are refused.
     pub fn save_copy(
@@ -27,6 +45,7 @@ impl Backend {
         kind: CopyKind,
     ) -> impl Future<Output = Result<PathBuf, String>> + use<> {
         let styled = assessment.script.is_some();
+        let available = assessment.copy_kind();
         let alignment = assessment.alignment();
         let cues = assessment.cues.clone();
         let review = assessment.review.clone();
@@ -34,6 +53,9 @@ impl Backend {
         async move {
             if styled {
                 return Err("ASS/SSA is read-only. Saving as SRT would discard styling.".into());
+            }
+            if available != Some(kind) {
+                return Err("Choose the export shown in the timing preview.".into());
             }
             if path.extension().is_none() {
                 path.set_extension("srt");

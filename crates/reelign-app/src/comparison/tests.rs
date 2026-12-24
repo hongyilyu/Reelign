@@ -403,9 +403,15 @@ fn only_speech_verified_text_can_guide_another_track() -> Result<(), Box<dyn Err
         alignment: Alignment::Offset(-2700),
         sections: 15,
         max_lag_ms: 0,
+        worst_boundary: Some((1, 0)),
+        unmatched: None,
     }));
     let verified = super::text_guide(&a).ok_or("missing verified timing guide")?;
     assert_eq!(verified.starts[0], a.cues[0].timing.start - 2700);
+    if let Ok(Evidence::Speech(fit)) = &mut a.timing {
+        fit.worst_boundary = Some((1, 101));
+    }
+    assert!(super::text_guide(&a).is_none());
     let mut cut = a;
     cut.timing = Err(ReviewReason::SpeechMismatch);
     for cue in &mut cut.cues[72..] {
@@ -484,5 +490,92 @@ fn bom_marked_styled_files_preserve_unicode_and_reject_broken_encodings()
     }
     assert_eq!(fs::read(&ass)?, le);
     assert_eq!(fs::read(&ssa)?, be);
+    Ok(())
+}
+
+#[test]
+fn one_disputed_line_requires_review_before_export() -> Result<(), Box<dyn Error>> {
+    use super::{Analysis, Assessment, Cue, Evidence, SpeechTrack, timings};
+    use crate::CopyKind;
+    use std::ops::Range;
+
+    let dir = tempfile::tempdir()?;
+    let backend = Backend::start_in(dir.path().join("catalog"))?;
+    let save = |a: &Assessment, name: &str, kind| {
+        backend
+            .runtime
+            .block_on(backend.save_copy(a, dir.path().join(name), kind))
+    };
+    let intervals: Vec<Range<u32>> = (0..72)
+        .map(|i| {
+            let start = 5000 + 3800 * i + (310 * i * i + 370 * i) % 1800;
+            start..start + 850 + (i * 420) % 1400
+        })
+        .collect();
+    let mut frames = vec![false; 28500];
+    for t in &intervals {
+        frames[t.start as usize / 10..t.end as usize / 10].fill(true);
+    }
+    // A pause in a distant line does not explain the edit at line 28.
+    let middle = intervals[53].start.midpoint(intervals[53].end) as usize / 10;
+    frames[middle - 25..middle + 25].fill(false);
+    let check = |frames: &[bool], delay: u32, edit: u32| {
+        let analysis = Analysis {
+            track: SpeechTrack::new(frames),
+            guides: vec![],
+            duration: Some(285_000),
+        };
+        let cues: Vec<_> = intervals
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let delay = delay + if i == 27 { edit } else { 0 };
+                Cue {
+                    timing: t.start + delay..t.end + delay,
+                    text: format!("Line {}", i + 1),
+                }
+            })
+            .collect();
+        let mut a = Assessment {
+            timing: analysis.track.assess(&timings(&cues)).map(Evidence::Speech),
+            cues,
+            script: None,
+            review: None,
+        };
+        analysis.prepare_review(&mut a);
+        a
+    };
+    let clean = check(&frames, 1500, 0);
+    assert_eq!(clean.alignment(), Alignment::Offset(-1500));
+    assert_eq!(clean.copy_kind(), Some(CopyKind::Synced));
+    save(&clean, "clean.srt", CopyKind::Synced)?;
+
+    let mut edited = check(&frames, 1500, 120);
+    assert_eq!(edited.disputed_boundary(), Some((28, Some(120))));
+    assert_eq!(edited.copy_kind(), Some(CopyKind::Reviewed));
+    assert!(save(&edited, "edited.srt", CopyKind::Synced).is_err());
+    assert!(!dir.path().join("edited.srt").exists());
+    let draft = edited
+        .review
+        .as_mut()
+        .ok_or("missing disputed line review")?;
+    draft.adjust(draft.section_for_cue(27), -100);
+    let copy = save(&edited, "edited.srt", CopyKind::Reviewed)?;
+    let output = reelign_core::parse_srt(&std::fs::read_to_string(copy)?)?;
+    assert_eq!(output.len(), intervals.len());
+    for (i, (line, t)) in output.iter().zip(&intervals).enumerate() {
+        let residual = if i == 27 { 20 } else { 0 };
+        assert_eq!(line.timing, t.start + residual..t.end + residual);
+        assert_eq!(line.text, edited.cues[i].text);
+    }
+    frames[intervals[55].end as usize / 10..intervals[56].start as usize / 10].fill(true);
+    let shared = check(&frames, 1500, 0);
+    assert_eq!(shared.disputed_boundary(), Some((56, None)));
+    assert_eq!(shared.copy_kind(), Some(CopyKind::Reviewed));
+    for delay in [0, 1500] {
+        let edit = check(&frames, delay, 120);
+        assert_eq!(edit.disputed_boundary(), Some((28, Some(120))));
+        assert_eq!(edit.copy_kind(), Some(CopyKind::Reviewed));
+    }
     Ok(())
 }

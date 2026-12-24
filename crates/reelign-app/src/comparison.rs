@@ -48,8 +48,8 @@ pub enum Origin {
     File,
     /// An extracted text track with its container stream index.
     Embedded(u32),
-    /// A display name for an in-memory download.
-    Download,
+    /// Index of the retrieved track in this comparison’s source report.
+    Download(usize),
 }
 
 /// The outcome for one selected subtitle file.
@@ -75,6 +75,18 @@ pub enum Evidence {
 }
 
 impl Evidence {
+    /// One-based cue and its error in ms, or no measurement if speech edges are indistinct.
+    pub(crate) fn disputed_boundary(self) -> Option<(usize, Option<u32>)> {
+        const MAX_ERROR_MS: u32 = 100;
+        let Self::Speech(fit) = self else { return None };
+        if let Some((line, error)) = fit.worst_boundary
+            && error > MAX_ERROR_MS
+        {
+            return Some((line, Some(error)));
+        }
+        fit.unmatched.map(|line| (line, None))
+    }
+
     fn alignment(self) -> Alignment {
         match self {
             Self::Speech(fit) => fit.alignment,
@@ -104,10 +116,15 @@ pub struct Assessment {
 }
 
 impl Assessment {
-    /// Preview map, or the reason no suggestion is safe.
+    /// Global preview map. A disputed line still requires a reviewed export.
     pub fn alignment(&self) -> Alignment {
         self.timing
             .map_or_else(Alignment::Review, Evidence::alignment)
+    }
+
+    /// One-based line to review and its difference from speech in ms, if measurable.
+    pub fn disputed_boundary(&self) -> Option<(usize, Option<u32>)> {
+        self.timing.ok()?.disputed_boundary()
     }
 }
 
@@ -215,8 +232,12 @@ struct Analysis {
 
 impl Analysis {
     fn prepare_review(&self, a: &mut Assessment) {
-        if a.script.is_none()
-            && let Err(reason) = a.timing
+        if a.script.is_some() {
+            return;
+        }
+        if let Some((line, _)) = a.disputed_boundary() {
+            a.review = crate::Review::disputed(a.alignment(), line, a.cues.len(), self.duration);
+        } else if let Err(reason) = a.timing
             && reason != ReviewReason::EpisodeMismatch
         {
             if self.guides.is_empty() && reason == ReviewReason::SpeechMismatch {
@@ -229,7 +250,11 @@ impl Analysis {
 }
 
 fn text_guide(a: &Assessment) -> Option<Guide> {
-    let alignment = a.timing.ok()?.alignment();
+    let evidence = a.timing.ok()?;
+    if evidence.disputed_boundary().is_some() {
+        return None;
+    }
+    let alignment = evidence.alignment();
     let starts = a
         .cues
         .iter()
@@ -437,19 +462,20 @@ impl Comparison {
     pub(crate) fn attach(&mut self, mut report: Report) {
         let mut downloads: Vec<_> = self
             .candidates
-            .extract_if(.., |c| c.origin == Origin::Download)
+            .extract_if(.., |c| matches!(c.origin, Origin::Download(_)))
             .collect();
         for candidate in &mut self.candidates {
             candidate.sources.clear();
         }
-        for attempt in &mut report.attempts {
-            if let Ok(Outcome::Embedded(index)) = attempt.result {
+        for index in 0..report.attempts.len() {
+            let attempt = &report.attempts[index];
+            if let Ok(Outcome::Embedded(stream)) = attempt.result {
                 let Some(file) = self
                     .candidates
                     .iter_mut()
-                    .find(|c| c.origin == Origin::Embedded(index))
+                    .find(|c| c.origin == Origin::Embedded(stream))
                 else {
-                    attempt.result = Err(Failure::Unmapped);
+                    report.attempts[index].result = Err(Failure::Unmapped);
                     continue;
                 };
                 file.sources.push(attempt.source.label().to_owned());
@@ -471,15 +497,39 @@ impl Comparison {
             ));
             let mut budget = FILE_LIMIT;
             let Ok(parsed) = parse(&path, track.text.as_bytes(), &mut budget) else {
-                attempt.result = Err(Failure::InvalidResponse);
+                report.attempts[index].result = Err(Failure::InvalidResponse);
                 continue;
             };
+            let incoming = track.hint();
             if let Some(same) = self.candidates.iter_mut().find(|c| {
-                c.result.as_ref().is_ok_and(|a| {
-                    a.cues == parsed.cues
-                        && a.script == parsed.script
-                        && a.timing != Err(ReviewReason::EpisodeMismatch)
-                })
+                use crate::catalog::targets::{hint, local_name};
+                let Ok(a) = &c.result else { return false };
+                if a.timing == Err(ReviewReason::EpisodeMismatch)
+                    || a.cues != parsed.cues
+                    || a.script != parsed.script
+                {
+                    return false;
+                }
+                // Keep a writable download if the same cues belong to an
+                // ineligible sidecar or a stream that still needs correction.
+                match c.origin {
+                    Origin::Download(previous) => {
+                        let Ok(Outcome::Track(other)) = &report.attempts[previous].result else {
+                            return false;
+                        };
+                        other.hint() == incoming
+                    }
+                    Origin::File => {
+                        hint(&self.reference, &c.path) == incoming
+                            && (a.script.is_some()
+                                || local_name(&self.reference, &c.path, incoming))
+                    }
+                    Origin::Embedded(_) => {
+                        a.alignment() == Alignment::Unchanged
+                            && a.disputed_boundary().is_none()
+                            && hint(&self.reference, &c.path) == incoming
+                    }
+                }
             }) {
                 same.sources.push(label);
                 continue;
@@ -492,13 +542,14 @@ impl Comparison {
                         .is_ok_and(|a| a.cues == parsed.cues && a.script == parsed.script)
             }) {
                 let mut retained = downloads.swap_remove(i);
+                retained.origin = Origin::Download(index);
                 retained.sources = vec![label];
                 retained.path = path;
                 self.candidates.push(retained);
                 continue;
             }
             let Some(analysis) = &self.speech else {
-                attempt.result = Err(Failure::InvalidResponse);
+                report.attempts[index].result = Err(Failure::InvalidResponse);
                 continue;
             };
             let mut assessment = Assessment {
@@ -513,7 +564,7 @@ impl Comparison {
             analysis.prepare_review(&mut assessment);
             self.candidates.push(Candidate {
                 path,
-                origin: Origin::Download,
+                origin: Origin::Download(index),
                 sources: vec![label],
                 result: Ok(assessment),
             });

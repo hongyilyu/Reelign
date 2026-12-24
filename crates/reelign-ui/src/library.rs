@@ -25,7 +25,9 @@ use gpui::{
 };
 use map::Entry;
 use panel::{Answer, Evidence, Panel, Step, alert};
-use reelign_app::{Backend, Catalog, Command, Error, Target};
+use reelign_app::{
+    Backend, Catalog, Command, Error, Problem, SettingsSnapshot, Target, Verdict, WorkflowSettings,
+};
 use settings::Settings;
 use shelf::{Key, Kind, Shelf, Subject, Topic};
 
@@ -59,6 +61,12 @@ struct Pace {
     done: usize,
 }
 
+enum Preferences {
+    Loading { _task: Task<()> },
+    Ready(WorkflowSettings),
+    Invalid(String),
+}
+
 pub struct Library {
     backend: Backend,
     focus: FocusHandle,
@@ -71,6 +79,7 @@ pub struct Library {
     view: View,
     find: Find,
     panel: Option<Panel>,
+    prepare_panel: bool,
     evidence: Option<Evidence>,
     /// Files the panel is about.
     chosen: Vec<i64>,
@@ -90,6 +99,7 @@ pub struct Library {
     page: Page,
     screen: Screen,
     settings: Option<Settings>,
+    preferences: Preferences,
     /// Languages picked but not applied yet, while the picker is open.
     languages: Option<Vec<Target>>,
     request: Request,
@@ -110,6 +120,7 @@ impl Library {
         })
         .detach();
         let mut view = Self {
+            preferences: Self::load_preferences(&backend, cx),
             backend,
             focus,
             review_focus: cx.focus_handle(),
@@ -119,6 +130,7 @@ impl Library {
             view: View::Map,
             find: Find::new(cx),
             panel: None,
+            prepare_panel: false,
             evidence: None,
             chosen: vec![],
             ticking: None,
@@ -160,13 +172,40 @@ impl Library {
                             view.screen = Screen::Library;
                             view.send(Command::Add(vec![path]), cx);
                         } else {
-                            view.read_video(path, false, cx);
+                            view.read_video(path, cx);
                         }
                     });
                 }),
             };
         }
         view
+    }
+
+    fn load_preferences(backend: &Backend, cx: &mut Context<Self>) -> Preferences {
+        let settings = backend.workflow_settings();
+        Preferences::Loading {
+            _task: cx.spawn(async move |this, cx| {
+                let result = settings.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_preferences(&result);
+                    cx.notify();
+                });
+            }),
+        }
+    }
+
+    fn apply_preferences(&mut self, result: &Result<SettingsSnapshot, Error>) {
+        self.preferences = match result {
+            Ok(snapshot) => Preferences::Ready(snapshot.workflow),
+            Err(err) => Preferences::Invalid(err.to_string()),
+        };
+    }
+
+    fn workflow(&self) -> Option<WorkflowSettings> {
+        match self.preferences {
+            Preferences::Ready(workflow) => Some(workflow),
+            Preferences::Loading { .. } | Preferences::Invalid(_) => None,
+        }
     }
 
     fn busy(&self) -> bool {
@@ -177,10 +216,29 @@ impl Library {
         self.folder_work == Some(FolderWork::Scanning)
     }
 
+    fn should_prepare(&self) -> bool {
+        let [decision] = self.shelf.decisions.as_slice() else {
+            return false;
+        };
+        let [case] = decision.cases.as_slice() else {
+            return false;
+        };
+        self.workflow().is_some_and(|workflow| workflow.prepare)
+            && matches!(case.problem, Problem::Result(_, Verdict::Fix(_)))
+            && self.panel.is_none()
+            && self.settings.is_none()
+            && matches!(self.page, Page::Overview)
+            && matches!(self.screen, Screen::Library)
+            && self.languages.is_none()
+            && self.ticking.is_none()
+    }
+
     fn receive(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
         self.loaded = true;
         if catalog != self.shelf.catalog {
+            let finished = self.shelf.catalog.active && !catalog.active && !catalog.paused;
             self.shelf = Shelf::new(catalog);
+            self.prepare_panel = finished && self.should_prepare();
             self.rows.remeasure();
             self.settle_panel(cx);
         }
@@ -242,10 +300,13 @@ impl Library {
             Command::Forget(_) => Request::Writing("Removing the folder…"),
             Command::RemoveUnavailable(_) => Request::Writing("Removing missing videos…"),
             Command::Targets(_) => Request::Writing("Updating languages…"),
-            Command::Check { .. } => Request::Writing("Starting the check…"),
-            Command::Publish(_) => Request::Writing("Saving…"),
+            Command::Check { .. } | Command::Search(_) => Request::Writing("Starting the check…"),
+            Command::Publish(_) if self.workflow().is_some() => Request::Writing("Saving…"),
+            Command::RetryRefresh(_) if self.workflow().is_some_and(|s| s.refresh) => {
+                Request::Writing("Asking Plex to refresh…")
+            }
+            Command::Publish(_) | Command::RetryRefresh(_) => return,
             Command::Undo(_) => Request::Writing("Undoing…"),
-            Command::RetryRefresh(_) => Request::Writing("Asking Plex to refresh…"),
             Command::Recover(_) => Request::Writing("Checking what was saved…"),
             Command::Cancel => Request::Writing("Pausing…"),
             Command::Resume => Request::Writing("Resuming…"),
@@ -455,6 +516,9 @@ impl Library {
     }
 
     fn check_one_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.as_ref().is_some_and(Settings::saving) {
+            return;
+        }
         window.focus(&self.focus, cx);
         self.settings = None;
         self.screen = Screen::setup(None);
@@ -617,6 +681,9 @@ fn panel_width(window: Pixels) -> Pixels {
 
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.prepare_panel) && self.should_prepare() {
+            self.show_decision(0, window, cx);
+        }
         let size = window.viewport_size();
         let compact = size.height < px(COMPACT);
         let narrow = size.width < px(720.);
@@ -650,6 +717,15 @@ impl Render for Library {
                 .child(self.comparison(compact, cx));
         }
         let body = body.on_key_down(cx.listener(Self::library_key));
+        let body = match &self.preferences {
+            Preferences::Loading { .. } => body.child(soft("Loading save preferences…").mx_4()),
+            Preferences::Invalid(reason) => body.child(
+                alert(&format!("Subtitle saving is unavailable. {reason}"))
+                    .mx_4()
+                    .mt_2(),
+            ),
+            Preferences::Ready(_) => body,
+        };
         if !matches!(self.page, Page::Overview) {
             return body
                 .child(self.bar(narrow, window, cx))

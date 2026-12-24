@@ -26,6 +26,7 @@ fn library(paths: &[&str]) -> Vec<Item> {
                     has_preview: false,
                     publications: vec![],
                     audio: None,
+                    search_target: None,
                     source_summary: None,
                     generation: 0,
                     current: false,

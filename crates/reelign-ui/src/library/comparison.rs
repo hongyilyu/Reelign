@@ -1,5 +1,7 @@
 mod review;
 mod setup;
+#[cfg(test)]
+mod tests;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -13,7 +15,7 @@ use gpui::{
 use reelign_app::{Alignment, Candidate, Comparison, CopyKind, Cue, Evidence, Origin, Video};
 
 use super::Library;
-use crate::theme::{INK, LINE, SOFT, primary, quiet, secondary};
+use crate::theme::{HOVER, INK, LINE, SOFT, TODO, primary, quiet, secondary};
 
 pub(super) enum Screen {
     Library,
@@ -212,7 +214,7 @@ impl Library {
                     let error = match selection {
                         Ok(Ok(Some(mut paths))) if !paths.is_empty() => {
                             match role {
-                                FileRole::Video => view.read_video(paths.remove(0), false, cx),
+                                FileRole::Video => view.read_video(paths.remove(0), cx),
                                 FileRole::Candidates => {
                                     view.screen = previous;
                                     match &view.screen {
@@ -264,8 +266,7 @@ impl Library {
         cx.notify();
     }
 
-    /// `search` goes straight to the configured online sources.
-    pub(super) fn read_video(&mut self, path: PathBuf, search: bool, cx: &mut Context<Self>) {
+    pub(super) fn read_video(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let response = self.backend.open_video(path);
         let previous = match self.screen {
             Screen::Library => Screen::Library,
@@ -278,11 +279,6 @@ impl Library {
                 let result = response.await;
                 let _ = this.update(cx, |view, cx| {
                     view.screen = match result {
-                        Ok(video) if search => {
-                            view.screen = Screen::setup(Some(video));
-                            view.search_sources(cx);
-                            return;
-                        }
                         Ok(video) if video.found_count() > 0 && !video.multiple_tracks() => {
                             let paths = video.nearby().to_vec();
                             view.compare_files(video, paths, cx);
@@ -318,7 +314,9 @@ impl Library {
             } => (video.clone(), None),
             _ => return,
         };
-        let response = self.backend.search_sources(video.clone(), previous);
+        let response =
+            self.backend
+                .search_sources(video.clone(), previous, &self.shelf.catalog.targets);
         self.await_comparison(video, response, "Checking subtitle sources…", cx);
     }
 
@@ -371,16 +369,15 @@ impl Library {
         if matches!(current.save, Save::Pending { .. }) {
             return;
         }
-        let path = &comparison.candidates[current.candidate].path;
+        let candidate = &comparison.candidates[current.candidate];
+        let path = &candidate.path;
         let Some(folder) = path.parent() else { return };
-        let reviewed = comparison.candidates[current.candidate]
-            .result
-            .as_ref()
-            .is_ok_and(|a| a.review.is_some());
-        let (suffix, kind) = if reviewed {
-            ("reviewed", CopyKind::Reviewed)
-        } else {
-            ("synced", CopyKind::Synced)
+        let Some(kind) = candidate.result.as_ref().ok().and_then(|a| a.copy_kind()) else {
+            return;
+        };
+        let suffix = match kind {
+            CopyKind::Reviewed => "reviewed",
+            CopyKind::Synced => "synced",
         };
         let name = format!(
             "{}.{suffix}.srt",
@@ -674,7 +671,11 @@ impl Library {
         } else {
             mapped(cue, assessment.alignment())
         };
+        let disputed = assessment
+            .disputed_boundary()
+            .is_some_and(|(line, _)| line == index + 1);
         result_row()
+            .when(disputed, highlight_dispute)
             .child(cue_row(index, cue, proposed))
             .into_any_element()
     }
@@ -745,7 +746,10 @@ impl Library {
             .when_some(
                 buttons[index].as_ref().zip(candidate.result.as_ref().ok()),
                 |el, (handle, assessment)| {
-                    let count = assessment.cues.len();
+                    let mut label = format!("{action} · {name}");
+                    if let Some((line, error)) = assessment.disputed_boundary() {
+                        label.push_str(&format!(" · {}", review::warning(line, error)));
+                    }
                     el.child(
                         secondary(("inspect", index), action)
                             .track_focus(handle)
@@ -759,16 +763,17 @@ impl Library {
                                     },
                                 ))
                             })
-                            .aria_label(format!("{action} · {name}"))
+                            .aria_label(label)
                             .cursor_pointer()
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                if let Screen::Results { inspection, .. } = &mut view.screen {
-                                    *inspection = Some(Inspection {
-                                        candidate: index,
-                                        section: 0,
-                                        cues: rows(count),
-                                        save: Save::Ready,
-                                    });
+                                if let Screen::Results {
+                                    comparison,
+                                    inspection,
+                                    ..
+                                } = &mut view.screen
+                                    && let Ok(a) = &comparison.candidates[index].result
+                                {
+                                    *inspection = Some(Inspection::new(index, a));
                                     window.focus(&view.focus, cx);
                                     cx.notify();
                                 }
@@ -869,8 +874,7 @@ fn file_header(label: &'static str, path: &Path) -> Div {
 
 fn summary(candidate: &Candidate) -> Div {
     div().child(match &candidate.result {
-        Ok(assessment) if assessment.review.is_some() => review::explanation(assessment),
-        Ok(assessment) => proposal(assessment.alignment()),
+        Ok(assessment) => review::explanation(assessment),
         Err(error) => format!("File error · {error}"),
     })
 }
@@ -888,6 +892,13 @@ fn proposal(alignment: Alignment) -> String {
         ),
         Alignment::Review(reason) => format!("Review · {reason}"),
     }
+}
+
+pub(super) fn highlight_dispute(row: Div) -> Div {
+    row.bg(rgb(HOVER))
+        .border_l_4()
+        .border_color(rgb(TODO))
+        .font_weight(FontWeight::SEMIBOLD)
 }
 
 pub(super) fn cue_row(index: usize, cue: &Cue, proposed: Option<String>) -> Div {
@@ -936,57 +947,4 @@ pub(super) fn interval(start: u32, end: u32) -> String {
         )
     };
     format!("{} → {}", time(start), time(end))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timing_labels_include_the_full_multiplier_and_signed_milliseconds() {
-        assert_eq!(proposal(Alignment::Unchanged), "Unchanged");
-        assert_eq!(proposal(Alignment::Offset(1200)), "Shift by +1200 ms");
-        assert_eq!(proposal(Alignment::Offset(-1800)), "Shift by -1800 ms");
-        let drift = Alignment::Drift {
-            scale_ppm: 1_041_667,
-            offset_ms: -1000,
-        };
-        assert_eq!(proposal(drift), "Drift · ×1.041667 then -1000 ms");
-    }
-
-    #[test]
-    fn inspector_maps_both_endpoints_without_replacing_the_original() {
-        let cue = Cue {
-            timing: 3_599_999..3_601_250,
-            text: "Two\nlines".into(),
-        };
-        assert_eq!(
-            mapped(&cue, Alignment::Offset(1)).as_deref(),
-            Some("01:00:00.000 → 01:00:01.251")
-        );
-        assert_eq!(
-            mapped(&cue, Alignment::Unchanged).as_deref(),
-            Some("00:59:59.999 → 01:00:01.250")
-        );
-        assert_eq!(mapped(&cue, Alignment::Offset(-3_600_000)), None);
-    }
-
-    #[test]
-    fn cancel_while_probing_returns_to_video_selection() {
-        let mut screen = Screen::Waiting {
-            previous: Box::new(Screen::setup(None)),
-            activity: "Looking for subtitles and audio tracks…",
-            _task: Task::ready(()),
-        };
-        screen.back();
-        assert!(matches!(
-            &screen,
-            Screen::Setup {
-                video: None,
-                error: None
-            }
-        ));
-        screen.back();
-        assert!(matches!(screen, Screen::Library));
-    }
 }

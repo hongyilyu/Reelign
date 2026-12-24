@@ -24,6 +24,18 @@ pub(super) struct Config {
     pub languages: std::collections::BTreeSet<String>,
 }
 
+// Serde also accepts positional arrays for named structs. Settings must have field names.
+pub(super) fn object(path: &Path) -> io::Result<String> {
+    let json = private_file(path)?;
+    if !json.trim_start().starts_with('{') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected a JSON object.",
+        ));
+    }
+    Ok(json)
+}
+
 impl Config {
     pub fn load(dir: &Path, library_only: bool) -> Remote<Self> {
         #[derive(Deserialize)]
@@ -31,7 +43,7 @@ impl Config {
             #[serde(default)]
             library: bool,
         }
-        match private_file(&dir.join("sources.json")) {
+        match object(&dir.join("sources.json")) {
             Ok(json) => {
                 if library_only
                     && matches!(serde_json::from_str(&json), Ok(Scope { library: false }))
@@ -47,16 +59,21 @@ impl Config {
 }
 
 pub(super) fn secret(dir: &Path, name: &str) -> Remote<SecretString> {
-    let mut value = private_file(&dir.join(name)).map_err(|_| Failure::Configuration)?;
+    parse_secret(private_file(&dir.join(name)).map_err(|_| Failure::Configuration)?)
+}
+
+pub(super) const MAX_BYTES: usize = 65536;
+
+pub(super) fn parse_secret(mut value: String) -> Remote<SecretString> {
     value.truncate(value.trim_end().len());
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+    if value.len() > MAX_BYTES || value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(Failure::Configuration);
     }
     Ok(SecretString::from(value))
 }
 
 // Verify the opened descriptor, including for the file that chooses the Plex token's destination.
-fn private_file(path: &Path) -> io::Result<String> {
+pub(super) fn private_file(path: &Path) -> io::Result<String> {
     let file = File::from(open(
         path,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -67,17 +84,17 @@ fn private_file(path: &Path) -> io::Result<String> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let mut input = String::new();
-    file.take(65537).read_to_string(&mut input)?;
-    if input.len() > 65536 {
+    file.take(MAX_BYTES as u64 + 1).read_to_string(&mut input)?;
+    if input.len() > MAX_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(input)
 }
 
 // A retry belongs to one configuration and set of credential files. Keep file revisions, never credentials.
-pub(super) type Revision = [Option<(u64, i64, i64)>; 4];
+pub(crate) type Revision = [Option<(u64, i64, i64)>; 4];
 
-pub(super) fn revision(dir: &Path) -> Revision {
+pub(crate) fn revision(dir: &Path) -> Revision {
     [
         "sources.json",
         "plex.token",

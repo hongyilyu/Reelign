@@ -19,6 +19,7 @@ use laravel::db;
 use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
+use model::CheckedEdition;
 pub use model::{
     Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line, Needs, Outcome,
     Preview, Problem, Question, Verdict,
@@ -27,10 +28,12 @@ pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
 pub use series::{Series, Shared};
 pub use targets::Target;
+#[cfg(test)]
+pub(crate) use worker::run_pending;
 pub(crate) use worker::{managed_worker_count, prepare_worker, supervise};
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 4;
+const CHECK_VERSION: i64 = 7;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
@@ -71,7 +74,7 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
         db::query!(tx,
             "UPDATE editions SET generation = generation + 1, revision = NULL, error = NULL,
             audio = CASE WHEN {preserve} THEN audio END, results = NULL,
-            previews = CASE WHEN {preserve} THEN previews END, source_retry = NULL, source_summary = NULL,
+            previews = CASE WHEN {preserve} THEN previews END, source_retry = NULL, search_request = NULL, source_summary = NULL,
             state = CASE WHEN state IN ('queued','checking') THEN 'queued'
                 WHEN state = 'paused' THEN 'paused' ELSE 'idle' END",
         )
@@ -83,7 +86,16 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
 }
 
 pub(super) async fn execute(command: Command) -> Snapshot {
-    execute_with(command, None).await
+    let client = matches!(command, Command::Publish { .. } | Command::RetryRefresh(_))
+        .then(|| publication::configured(&laravel::config().app.base_path))
+        .flatten();
+    execute_with(
+        command,
+        client
+            .as_ref()
+            .map(|client| client as &dyn publication::Plex),
+    )
+    .await
 }
 
 async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) -> Snapshot {
@@ -140,7 +152,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             {
                 tx.query(
                     "UPDATE editions SET generation = generation + 1, revision = NULL, state = 'idle',
-                    error = NULL, results = NULL, source_retry = NULL, source_summary = NULL",
+                    error = NULL, results = NULL, source_retry = NULL, search_request = NULL, source_summary = NULL",
                 )
                 .update()
                 .await?;
@@ -148,11 +160,14 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             tx.commit().await?;
         }
         Command::Check { editions, recheck } => {
+            // Check again can resume an automatic retry, but never repeats a one-off search.
             let mut tx = db::begin().await?;
             for id in editions {
                 db::query!(
                     tx,
-                    "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL
+                    "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
+                    source_retry = CASE WHEN state != 'done' AND search_request IS NULL THEN source_retry END,
+                    search_request = NULL
                     WHERE id = {id} AND unavailable = 0 AND state NOT IN ('queued', 'checking')
                     AND (state != 'done' OR {recheck})"
                 )
@@ -161,7 +176,35 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             }
             tx.commit().await?;
         }
+        Command::Search(Question {
+            edition,
+            generation,
+            target,
+        }) => {
+            let target = target.ok_or(Error::Invalid("Choose a language to search for."))?;
+            let request = serde_json::to_string(&crate::services::SearchRequest {
+                target,
+                revision: crate::services::config::revision(&laravel::config().app.base_path),
+            })?;
+            if db::query!(
+                "UPDATE editions SET state = 'queued', generation = generation + 1,
+                revision = NULL, error = NULL, search_request = {request}
+                WHERE id = {edition} AND generation = {generation} AND unavailable = 0
+                AND id NOT IN (SELECT id FROM skipped_editions)
+                AND ((state = 'done' AND EXISTS (SELECT 1 FROM json_each(results)
+                    WHERE value ->> '$.target' = json_extract({request}, '$.target')
+                    AND value ->> '$.verdict' = 'Missing'))
+                OR (state = 'blocked' AND json_extract(search_request, '$.target') = json_extract({request}, '$.target')))"
+            ).update().await? == 0 {
+                return Err(Error::Invalid("This search is stale. Check the edition again."));
+            }
+        }
         Command::Publish(fixes) => {
+            if fixes.len() > 1 && fixes.iter().any(|fix| fix.approval.reviewed_line.is_some()) {
+                return Err(Error::Invalid(
+                    "Review and export one disputed subtitle at a time.",
+                ));
+            }
             each(fixes.into_iter().map(|fix| publication::publish(fix, plex))).await?;
         }
         Command::Undo(ids) => each(ids.into_iter().map(publication::undo)).await?,
@@ -448,7 +491,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                 state = CASE WHEN state IN ('queued','checking') THEN 'queued'
                     WHEN state = 'paused' THEN 'paused' ELSE 'idle' END,
                 results = NULL, previews = NULL, audio = NULL, error = NULL,
-                source_retry = NULL, source_summary = NULL
+                source_retry = NULL, search_request = NULL, source_summary = NULL
                 WHERE id = {id} AND (title != {title} OR season IS NOT {season}
                 OR episode IS NOT {episode} OR ambiguous != {ambiguous})"
             )
@@ -459,7 +502,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                     tx,
                     "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1, revision = NULL,
                     state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL,
-                    source_retry = NULL, source_summary = NULL
+                    source_retry = NULL, search_request = NULL, source_summary = NULL
                     WHERE id = {id}"
                 )
                 .update()
@@ -504,7 +547,7 @@ async fn snapshot() -> Snapshot {
         .await?
         .ok_or(Error::Invalid("No subtitle preferences found."))?;
     catalog.targets = serde_json::from_str(&targets)?;
-    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, previews IS NOT NULL AS has_preview,
+    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, search_request, previews IS NOT NULL AS has_preview,
         needs, generation, id IN (SELECT id FROM current_checks) AS current_check,
         id IN (SELECT id FROM skipped_editions) AS skipped
         FROM editions ORDER BY path").select().await?;
@@ -592,6 +635,11 @@ async fn snapshot() -> Snapshot {
             has_preview: row.try_get("has_preview")?,
             error: row.try_get("error")?,
             audio: row.try_get("audio")?,
+            search_target: row
+                .try_get::<Option<String>>("search_request")?
+                .map(|json| serde_json::from_str::<crate::services::SearchRequest>(&json))
+                .transpose()?
+                .map(|request| request.target),
             source_summary: row.try_get("source_summary")?,
             generation: row.try_get("generation")?,
             current: row.try_get("current_check")?,
@@ -623,23 +671,31 @@ pub(super) async fn inspect(id: i64) -> Result<Inspection, Error> {
     .select_one()
     .await?
     .ok_or(Error::Invalid("This result is no longer available."))?;
-    let mut files: Vec<Preview> = serde_json::from_slice(&row.try_get::<Vec<u8>>("previews")?)?;
+    let bytes = row.try_get::<Vec<u8>>("previews")?;
+    let mut files: Vec<Preview> = serde_json::from_slice(&bytes)?;
     if files.is_empty() {
         return Err(Error::Invalid("This result is no longer available."));
     }
-    if row.try_get::<bool>("current_check")? {
-        let generation = row.try_get("generation")?;
+    let checked = row
+        .try_get::<bool>("current_check")?
+        .then_some(CheckedEdition {
+            id,
+            generation: row.try_get("generation")?,
+        });
+    if let Some(CheckedEdition { id, generation }) = checked {
         for (index, file) in files.iter_mut().enumerate() {
             if file.proposal.can_save() {
                 file.approval = Some(Approval {
                     id,
                     generation,
                     index,
+                    reviewed_line: None,
                 });
             }
         }
     }
     Ok(Inspection {
+        checked,
         speech: row
             .try_get::<Option<Vec<u8>>>("speech")?
             .unwrap_or_default(),

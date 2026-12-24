@@ -4,7 +4,7 @@ use reelign_core::{EditionState, LibraryRoot};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    publication::{Approval, Proposal, Publication, Save, SaveState},
+    publication::{Approval, Proposal, Provenance, Publication, Save, SaveState},
     scan,
     series::Series,
     targets::Target,
@@ -32,6 +32,8 @@ pub enum Command {
         /// Include files with completed checks.
         recheck: bool,
     },
+    /// Search the configured providers once for this edition and target.
+    Search(Question),
     /// Save each accepted candidate. One failure leaves the other saves in place.
     Publish(Vec<Fix>),
     /// Remove unchanged outputs and restore their backups, if any.
@@ -209,6 +211,8 @@ pub struct Edition {
     pub publications: Vec<Publication>,
     /// Audio stream used as the timing reference.
     pub audio: Option<String>,
+    /// Target of an unfinished one-off search, including after a worker restart.
+    pub search_target: Option<Target>,
     /// Last completed source attempts, including read-only Plex listings.
     pub source_summary: Option<String>,
     /// Identifies the check behind the current results.
@@ -294,6 +298,7 @@ impl Edition {
             id: self.id,
             generation: self.generation,
             index: candidate,
+            reviewed_line: None,
         })
     }
 
@@ -318,6 +323,9 @@ pub struct Outcome {
     pub files: Vec<usize>,
     /// A file of the user's already has the name a player looks for.
     pub name_taken: bool,
+    /// A proposed file comes from a provider and needs individual review.
+    #[serde(default)]
+    pub downloaded: bool,
     /// Evidence or reason for the result.
     pub detail: String,
 }
@@ -327,7 +335,7 @@ pub struct Outcome {
 pub enum Verdict {
     /// A track the player can already use follows the speech.
     InSync,
-    /// Exactly one local file fits after a single change.
+    /// Exactly one result can be proposed for review.
     Fix(Change),
     /// The candidates leave a decision to the reviewer.
     Review(Doubt),
@@ -360,19 +368,46 @@ pub enum Doubt {
     Cut,
     /// The speech does not confirm any timing.
     Timing,
-    /// The only fitting track is embedded, downloaded or styled.
+    /// The fitting track has no supported writable source.
     ReadOnly,
     /// The file name does not identify one title or episode.
     Identity,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CheckedEdition {
+    pub id: i64,
+    pub generation: i64,
+}
+
 /// Stored evidence of an edition's last check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inspection {
+    /// Only current results can authorize review of a disputed line.
+    pub(super) checked: Option<CheckedEdition>,
     /// Voiced 10 ms frames, from 0 to 10, in each tenth of a second. Empty without decoded audio.
     pub speech: Vec<u8>,
     /// At least one candidate, in evidence order.
     pub files: Vec<Preview>,
+}
+
+impl Inspection {
+    /// A disputed line can only be accepted individually for a local export.
+    /// This decision is tied to the inspected generation, never the latest snapshot.
+    pub fn timing_review(&self, index: usize) -> Option<Approval> {
+        let CheckedEdition { id, generation } = self.checked?;
+        let file = self.files.get(index)?;
+        let line = file.disputed_line()?;
+        if matches!(file.origin, Provenance::Unknown) {
+            return None;
+        }
+        Some(Approval {
+            id,
+            generation,
+            index,
+            reviewed_line: Some(line),
+        })
+    }
 }
 
 /// Persisted evidence for one candidate, available even when offline.
@@ -386,7 +421,7 @@ pub struct Preview {
     #[serde(default)]
     pub proposal: Proposal,
     #[serde(default)]
-    pub(crate) origin: Vec<u8>,
+    pub(crate) origin: Provenance,
     /// Issued only when inspecting a current, completed check.
     #[serde(skip)]
     pub approval: Option<Approval>,
@@ -426,7 +461,9 @@ impl Preview {
                     offset_ms: i64::from(first.proposed.as_ref()?.start) - start,
                 })
             }
-            Proposal::Inspect | Proposal::InSync | Proposal::Sections => None,
+            Proposal::Conflict(_) | Proposal::Inspect | Proposal::InSync | Proposal::Sections => {
+                None
+            }
         }
     }
 }

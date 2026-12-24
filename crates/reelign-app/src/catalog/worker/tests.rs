@@ -347,6 +347,7 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
         root: media.path().to_owned(),
         lookup: None,
         retry: None,
+        request: None,
         previous: false,
         stamp: inputs::current(&video)?.stamp,
         video,
@@ -391,6 +392,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
         root: video.parent().ok_or("missing parent")?.to_owned(),
         lookup: super::identity(&video, "Show".into(), Some(1), Some(2), false),
         retry: None,
+        request: None,
         previous: false,
         stamp: inputs.stamp,
         video,
@@ -540,7 +542,7 @@ async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Res
     let preview = Preview {
         source: "Old.en.srt".into(),
         detail: "English".into(),
-        origin: vec![],
+        origin: Default::default(),
         approval: None,
         proposal: crate::Proposal::Inspect,
         cues: vec![super::Line {
@@ -776,17 +778,17 @@ async fn provider_wait_defers_current_work_and_rechecks_cancellation_before_requ
         let query = super::Lookup::from_title("Harbor", Some((1, 2)));
         let short = Duration::from_millis(10);
         let permit = first
-            .admit(&sources, &path, lookup.as_ref(), short)
+            .admit(&sources, &path, lookup.as_ref(), None, short)
             .await?
             .ok_or(Error::Invalid("missing permit"))?;
         let languages = std::collections::BTreeSet::from(["en".to_owned()]);
-        let holder = permit.run(&languages, None);
+        let holder = permit.run(&languages, [0; 32], None);
         let control = async {
             let (mut socket, _) = listener.accept().await?;
             // Simulate the full wait budget while a different edition holds the permit.
             assert!(
                 second
-                    .admit(&sources, &other, query.as_ref(), short)
+                    .admit(&sources, &other, query.as_ref(), None, short)
                     .await?
                     .is_none()
             );
@@ -809,7 +811,13 @@ async fn provider_wait_defers_current_work_and_rechecks_cancellation_before_requ
                 1
             );
             let retry = CheckEdition { id, generation };
-            let waiting = retry.admit(&sources, &other, query.as_ref(), Duration::from_secs(2));
+            let waiting = retry.admit(
+                &sources,
+                &other,
+                query.as_ref(),
+                None,
+                Duration::from_secs(2),
+            );
             tokio::pin!(waiting);
             assert!(timeout(short, &mut waiting).await.is_err());
             execute(Command::Cancel).await?;
@@ -862,6 +870,7 @@ async fn waiting_longer_than_the_active_budget_still_allows_comparison()
             root: media.path().into(),
             lookup: super::Lookup::from_title("Harbor", Some((1, 1))),
             retry: None,
+            request: None,
             previous: false,
             stamp: super::inputs::current(&video)?.stamp,
             video,
@@ -878,7 +887,9 @@ async fn waiting_longer_than_the_active_budget_still_allows_comparison()
         .try_get("generation")
         .map_err(Error::from)?;
         let claim = CheckEdition { id, generation };
-        let permit = sources.admit(&source.video, source.lookup.as_ref()).await;
+        let permit = sources
+            .admit(&source.video, source.lookup.as_ref(), None)
+            .await;
         let budget = Duration::from_secs(1);
         let check = super::analyze(&claim, &source, &[Target::English], &sources, budget);
         tokio::pin!(check);
@@ -905,6 +916,67 @@ async fn waiting_longer_than_the_active_budget_still_allows_comparison()
         sent?;
         assert!(report?.is_some());
         Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let first = queue_pair(media.path()).await?;
+        let results = serde_json::to_string(&[crate::Outcome {
+            target: Target::English,
+            verdict: Verdict::Missing,
+            files: vec![],
+            name_taken: false,
+            downloaded: false,
+            detail: String::new(),
+        }])?;
+        db::query!("UPDATE editions SET state='done', results={results} WHERE id={first}")
+            .update()
+            .await?;
+        let need = |nothing| {
+            Command::Need(vec![(
+                first,
+                crate::Needs {
+                    nothing,
+                    ..Default::default()
+                },
+            )])
+        };
+        let skipped = execute(need(true)).await?;
+        let search =
+            |edition: &crate::Edition, target| Command::Search(edition.question(Some(target)));
+        assert!(
+            execute(search(&skipped.items[0].editions[0], Target::English))
+                .await
+                .is_err()
+        );
+        let ready = execute(need(false)).await?;
+        let edition = &ready.items[0].editions[0];
+        assert!(execute(search(edition, Target::French)).await.is_err());
+        execute(search(edition, Target::English)).await?;
+        db::query!("UPDATE editions SET state='blocked' WHERE id={first}")
+            .update()
+            .await?;
+        assert!(execute(search(edition, Target::English)).await.is_err());
+        let blocked = execute(Command::List).await?;
+        let current = &blocked.items[0].editions[0];
+        assert!(execute(search(current, Target::French)).await.is_err());
+        execute(search(current, Target::English)).await?;
+        db::query!("UPDATE editions SET state='blocked' WHERE id={first}")
+            .update()
+            .await?;
+        let regular = execute(Command::Check {
+            editions: vec![first],
+            recheck: true,
+        })
+        .await?;
+        assert_eq!(regular.items[0].editions[0].search_target, None);
+        Ok(())
     })
     .await
 }

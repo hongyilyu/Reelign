@@ -86,7 +86,7 @@ pub(super) fn walk(
     Ok(found)
 }
 
-fn is_video(path: &Path) -> bool {
+pub(super) fn is_video(path: &Path) -> bool {
     const VIDEO: &[&str] = &[
         "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "vob",
         "wmv", "flv", "ogv", "3gp",

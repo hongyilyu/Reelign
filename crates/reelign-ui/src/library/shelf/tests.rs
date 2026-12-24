@@ -13,12 +13,14 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
             verdict,
             files: vec![0],
             name_taken: false,
+            downloaded: false,
             detail: String::new(),
         }],
         error: None,
         has_preview: true,
         publications: vec![],
         audio: None,
+        search_target: None,
         source_summary: None,
         generation: 1,
         current: true,
@@ -235,6 +237,7 @@ fn two_languages_of_one_film_are_separate_decisions() {
         verdict: late(900),
         files: vec![1],
         name_taken: false,
+        downloaded: false,
         detail: String::new(),
     });
     let shelf = Shelf::new(Catalog {
@@ -415,4 +418,28 @@ fn a_ruled_out_language_can_be_taken_back_alone() {
     let both = [&moon.editions[0], &skipped];
     assert_eq!(shelf.refused(&both), [Target::English, Target::French]);
     assert!(shelf.refused(&[&edition(3, Verdict::Missing)]).is_empty());
+}
+
+#[test]
+fn missing_episodes_share_local_decisions_but_online_retries_stay_individual() {
+    let mut episodes = vec![
+        episode(1, "Harbor", 1, 1, Verdict::Missing),
+        episode(2, "Harbor", 1, 2, Verdict::Missing),
+    ];
+    for item in &mut episodes {
+        item.editions[0]
+            .needs
+            .languages
+            .insert(Target::English, true);
+    }
+    let grouped = shelf(episodes.clone());
+    assert_eq!(grouped.decisions.len(), 1);
+    assert_eq!(grouped.decisions[0].cases.len(), 2);
+    for item in &mut episodes {
+        let edition = &mut item.editions[0];
+        edition.state = EditionState::Blocked;
+        edition.error = Some("Service unavailable".into());
+        edition.search_target = Some(Target::English);
+    }
+    assert_eq!(shelf(episodes).decisions.len(), 2);
 }

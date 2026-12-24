@@ -5,7 +5,10 @@ mod files;
 mod proposal;
 use proposal::render;
 mod refresh;
-pub(super) use refresh::Plex;
+pub(super) use refresh::{Plex, configured};
+mod source;
+pub(super) use files::{download_digest, sha256};
+pub(crate) use source::Provenance;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +35,8 @@ pub enum Proposal {
     /// Unavailable, incompatible, or lacks a safe proposal.
     #[default]
     Inspect,
+    /// One-based line that disagrees with speech or lacks distinct speech edges after alignment.
+    Conflict(usize),
     /// Already playable without a new file.
     InSync,
     /// Copy the external candidate byte for byte.
@@ -46,7 +51,7 @@ pub enum Proposal {
 
 impl Proposal {
     pub(super) fn can_save(self) -> bool {
-        !matches!(self, Self::Inspect | Self::InSync)
+        !matches!(self, Self::Inspect | Self::InSync | Self::Conflict(_))
     }
 }
 
@@ -56,6 +61,7 @@ pub struct Approval {
     pub(super) id: i64,
     pub(super) generation: i64,
     pub(super) index: usize,
+    pub(super) reviewed_line: Option<usize>,
 }
 
 /// Reviewer choice for the selected candidate.
@@ -63,6 +69,8 @@ pub struct Approval {
 pub enum Save {
     /// Only install a new file next to the video.
     BesideVideo,
+    /// Save under a distinct name beside the local source, or the video for a download.
+    Alternate,
     /// Keep a separate copy in the local application data directory.
     Export,
     /// Back up this precise previous version before installing its replacement.
@@ -101,15 +109,18 @@ pub struct Publication {
     pub detail: Option<String>,
     /// A verified write still needs an item-specific refresh.
     pub needs_refresh: bool,
+    /// Plex accepted a refresh request for this version.
+    pub refreshed: bool,
+    /// Undo will restore the previous managed copy.
+    pub has_backup: bool,
 }
 
 impl Publication {
-    /// A disconnected library copy can be reviewed again after reconnecting.
-    /// The writer verifies ownership and bytes before moving it to backup.
-    pub fn can_replace(&self, video: &Path, target: Target) -> bool {
+    /// Whether to offer review of an existing managed copy at this destination.
+    pub fn replaces(&self, destination: &Path, target: Target) -> bool {
         self.target == target
             && matches!(self.state, SaveState::Saved | SaveState::Unverified)
-            && self.path == target.sidecar_path(video)
+            && self.path == destination
     }
 }
 
@@ -119,7 +130,7 @@ pub(super) async fn history(
     let mut history = HashMap::<_, Vec<_>>::new();
     for row in db::query!(
         tx,
-        "SELECT id,edition_id,target,destination,state,local,detail,refresh FROM publications
+        "SELECT id,edition_id,target,destination,state,local,detail,refresh,previous FROM publications
         WHERE state != 'backup' AND (state NOT IN ('blocked','undone') OR id IN
             (SELECT MAX(id) FROM publications GROUP BY edition_id,target))
         ORDER BY id DESC"
@@ -136,6 +147,10 @@ pub(super) async fn history(
             "blocked" => SaveState::Blocked,
             _ => return Err(Error::Invalid("Unknown publication state.")),
         };
+        let refresh = row.try_get::<Option<String>>("refresh")?;
+        let saved = state == SaveState::Saved;
+        let has_backup = row.try_get::<Option<i64>>("previous")?.is_some()
+            && matches!(state, SaveState::Saved | SaveState::Unverified);
         history
             .entry(row.try_get::<i64>("edition_id")?)
             .or_default()
@@ -144,12 +159,14 @@ pub(super) async fn history(
                 target: serde_json::from_str(&row.try_get::<String>("target")?)?,
                 path: path(row.try_get("destination")?),
                 state,
-                detail: row.try_get("detail")?,
-                needs_refresh: state == SaveState::Saved
-                    && matches!(
-                        row.try_get::<Option<String>>("refresh")?.as_deref(),
-                        Some("failed" | "pending")
-                    ),
+                detail: match refresh.as_deref() {
+                    Some("failed") if saved => Some("Plex did not confirm the refresh request.".into()),
+                    Some("pending") if saved => Some("The Plex item check or refresh did not finish.".into()),
+                    _ => row.try_get("detail")?,
+                },
+                refreshed: saved && refresh.as_deref() == Some("sent"),
+                has_backup,
+                needs_refresh: saved && matches!(refresh.as_deref(), Some("failed" | "pending")),
             });
     }
     Ok(history)
@@ -271,10 +288,31 @@ struct Plan {
     video: PathBuf,
     root: PathBuf,
     revision: Revision,
-    source: Vec<u8>,
+    source: Provenance,
     proposal: Proposal,
     bytes: Vec<u8>,
     plex_item: Option<String>,
+}
+
+impl Revision {
+    // Both callers require a current_checks row, which excludes ambiguous editions.
+    fn verify_download(&self, row: &db::Row, video: &Path, previews: &[u8]) -> Result<(), Error> {
+        let lookup = super::worker::identity(
+            video,
+            row.try_get("title")?,
+            row.try_get("season")?,
+            row.try_get("episode")?,
+            false,
+        );
+        let lookup = lookup.ok_or(Error::Invalid("The checked edition changed."))?;
+        let item: Option<String> = row.try_get("plex_edition")?;
+        if self.download_digest != Some(download_digest(&lookup, previews, item.as_deref())?) {
+            return Err(Error::Invalid(
+                "The checked download no longer matches this edition.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Plan {
@@ -289,10 +327,11 @@ impl Plan {
             id,
             generation,
             index,
+            reviewed_line,
         } = approval;
         let row = db::query!(
-            "SELECT e.path, e.revision, e.previews, e.plex_edition, r.path AS root
-            FROM current_checks e JOIN library_roots r ON r.id=e.root_id
+            "SELECT e.path, e.revision, e.previews, e.plex_edition, r.path AS root, d.title, d.season, d.episode
+            FROM current_checks e JOIN editions d ON d.id=e.id JOIN library_roots r ON r.id=e.root_id
             WHERE e.id={id} AND e.generation={generation}"
         )
         .select_one()
@@ -302,11 +341,17 @@ impl Plan {
             .scalar::<String>()
             .await?
             .ok_or(Error::Invalid("Missing targets."))?;
-        let previews: Vec<Preview> = serde_json::from_slice(&row.try_get::<Vec<u8>>("previews")?)?;
+        let data = row.try_get::<Vec<u8>>("previews")?;
+        let previews: Vec<Preview> = serde_json::from_slice(&data)?;
         let mut file = previews
             .into_iter()
             .nth(index)
-            .filter(|file| file.proposal.can_save())
+            .filter(|file| match reviewed_line {
+                Some(line) => {
+                    fix.save == Save::Export && shift_ms == 0 && file.disputed_line() == Some(line)
+                }
+                None => file.proposal.can_save(),
+            })
             .ok_or(Error::Invalid("This candidate cannot be saved."))?;
         file.shift(shift_ms)?;
         if !serde_json::from_str::<Vec<Target>>(&targets)?.contains(&target) {
@@ -320,17 +365,11 @@ impl Plan {
                 "The target does not match this checked source.",
             ));
         }
-        revision.verify(&root, &video, &file.origin)?;
-        let checked: Option<String> = row.try_get("plex_edition")?;
-        let plex_item = match (plex, checked) {
-            (Some(client), Some(item))
-                if client.verified_item(&video)
-                    == Some(serde_json::from_str::<refresh::Item>(&item)?) =>
-            {
-                Some(item)
-            }
-            _ => None,
-        };
+        revision.verify(&root, &video, file.origin.path())?;
+        if file.downloaded() || revision.download_digest.is_some() {
+            revision.verify_download(&row, &video, &data)?;
+        }
+        let plex_item = plex.and(row.try_get("plex_edition")?);
         Ok(Self {
             approval,
             target,
@@ -349,12 +388,13 @@ impl Plan {
         target: &str,
         save: Save,
         digest: &[u8],
+        destination: &[u8],
     ) -> Result<Option<Record>, Error> {
         let id = self.approval.id;
         let local = save == Save::Export;
         let prior = db::query!(
             "SELECT id FROM publications WHERE edition_id={id} AND state IN ('saved','unverified')
-            AND target={target} AND local={local} AND (local=0 OR digest={digest}) ORDER BY id DESC LIMIT 1"
+            AND target={target} AND local={local} AND ((local=0 AND destination={destination}) OR (local=1 AND digest={digest})) ORDER BY id DESC LIMIT 1"
         )
         .scalar::<i64>()
         .await?;
@@ -398,18 +438,32 @@ impl Plan {
             self.target
                 .sidecar_path(&folder.join(export_name(&self.video, &token)))
         } else {
-            self.target.sidecar_path(&self.video)
+            let primary = self.target.sidecar_path(&self.video);
+            let alternate = self.source.alternate_path(&self.video, self.target);
+            match save {
+                Save::Alternate => alternate,
+                Save::Replace(prior) => {
+                    let old = Record::get(prior).await?;
+                    if old.path() != primary && old.path() != alternate {
+                        return Err(Error::Invalid(
+                            "Review the destination again before replacing this copy.",
+                        ));
+                    }
+                    old.path().to_owned()
+                }
+                _ => primary,
+            }
         };
         let destination = output.as_os_str().as_bytes();
-        let digest = files::digest(&self.bytes);
-        let source = &self.source;
+        let digest = sha256(&self.bytes).to_vec();
+        let source = self.source.receipt()?;
         let proposal = serde_json::to_string(&self.proposal)?;
         let revision = serde_json::to_string(&self.revision)?;
-        let old = self.prior(&target, save, &digest).await?;
+        let old = self.prior(&target, save, &digest, destination).await?;
         let previous = match (save, old) {
             (_, Some(old)) if old.digest == digest => return Ok(old),
             (Save::Replace(_), Some(old)) => Some(old.id),
-            (Save::BesideVideo, Some(_)) => {
+            (Save::BesideVideo | Save::Alternate, Some(_)) => {
                 return Err(Error::Invalid(
                     "A verified copy already exists. Review replacement or export locally.",
                 ));
@@ -456,25 +510,32 @@ pub(super) async fn publish(fix: Fix, plex: Option<&dyn Plex>) -> Result<(), Err
         return Ok(());
     }
     if let Err(error) = attempt(&plan, &mut record).await {
-        if save == Save::BesideVideo
+        if matches!(save, Save::BesideVideo | Save::Alternate)
             && matches!(&error, Error::Folder(e)
             if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::Unsupported))
         {
             plan.revision
-                .verify(&plan.root, &plan.video, &plan.source)?;
+                .verify(&plan.root, &plan.video, plan.source.path())?;
             recover_pending(approval.id, true).await?;
             let mut export = plan.intent(Save::Export, Some(error.to_string())).await?;
             if export.state != "saved" {
                 attempt(&plan, &mut export).await?;
             }
+            // Repeated fallback can reuse an existing export. Drop the blocked
+            // attempt so it doesn't hide that export or its Undo in the history.
+            let failed = record.id;
+            db::query!("DELETE FROM publications WHERE id={failed} AND state='blocked'")
+                .delete()
+                .await?;
             return Ok(());
         }
         return Err(error);
     }
-    if let Some(client) = plex
-        && plan.plex_item.is_some()
-    {
-        refresh::request(record.id, client).await?;
+    if let Some(client) = plex.filter(|_| plan.plex_item.is_some()) {
+        // The journal keeps this independently retryable. Never print paths, tokens or responses.
+        if refresh::request(record.id, client).await.is_err() {
+            eprintln!("Plex refresh pending. Could not verify the saved copy and Plex item.");
+        }
     }
     Ok(())
 }
@@ -560,6 +621,9 @@ async fn install(plan: &Plan, record: &mut Record) -> Result<(), Error> {
             io::Error::new(io::ErrorKind::AlreadyExists, "This name is already in use.").into(),
         );
     }
+    if !record.local {
+        files::check_video_name(&plan.root, &plan.video, record.path())?;
+    }
     let identity = dir.stage(record, &plan.bytes)?;
     let id = record.id;
     record.identity = Some(identity.clone());
@@ -572,20 +636,29 @@ async fn install(plan: &Plan, record: &mut Record) -> Result<(), Error> {
     let edition = record.edition_id;
     let generation = record.generation;
     let revision = &record.revision;
-    if db::query!(
+    let downloaded = plan.revision.download_digest.is_some();
+    let current = db::query!(
         tx,
         "UPDATE editions SET generation=generation WHERE id={edition}
         AND EXISTS (SELECT 1 FROM current_checks WHERE id={edition}
-                    AND generation={generation} AND revision={revision})"
+                    AND generation={generation} AND revision={revision})
+        RETURNING title,season,episode,plex_edition,CASE WHEN {downloaded} THEN previews END AS previews"
     )
-    .update()
+    .update_returning()
     .await?
-        != 1
-    {
-        return Err(Error::Invalid("Stale check. Inspect a new result."));
+    .ok_or(Error::Invalid("Stale check. Inspect a new result."))?;
+    if downloaded {
+        plan.revision.verify_download(
+            &current,
+            &plan.video,
+            &current.try_get::<Vec<u8>>("previews")?,
+        )?;
     }
     plan.revision
-        .verify(&plan.root, &plan.video, &plan.source)?;
+        .verify(&plan.root, &plan.video, plan.source.path())?;
+    if !record.local {
+        files::check_video_name(&plan.root, &plan.video, record.path())?;
+    }
     if let Some(old) = &old {
         dir.move_owned(old, &name, record.hidden("backup").as_ref())?;
     }

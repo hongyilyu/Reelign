@@ -74,8 +74,8 @@ async fn reconnect_after_failed_undo_recovers_replacement_and_backup() -> Result
         let current = execute(Command::List).await?;
         let copy = &current.items[0].editions[0].publications[0];
         assert_eq!(copy.state, SaveState::Unverified);
-        assert!(copy.can_replace(&f.video, Target::English));
-        assert!(!copy.can_replace(&f.video, Target::French));
+        assert!(copy.replaces(&f.output, Target::English));
+        assert!(!copy.replaces(&f.output, Target::French));
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
         let updated = execute(Command::Publish(vec![crate::Fix {
             approval: next,
@@ -155,7 +155,7 @@ async fn unreadable_inputs_and_mismatched_original_cues_never_render() -> Result
         if unreadable {
             assert!(
                 first
-                    .verify(f.root.path(), &f.video, f.source.as_os_str().as_bytes())
+                    .verify(f.root.path(), &f.video, Some(&f.source))
                     .is_err()
             );
         }
@@ -166,12 +166,12 @@ async fn unreadable_inputs_and_mismatched_original_cues_never_render() -> Result
 }
 
 #[test]
-fn only_local_srt_provenance_can_produce_a_library_copy() -> Result<(), Box<dyn std::error::Error>>
-{
+fn display_names_without_a_verified_download_cannot_produce_a_library_copy()
+-> Result<(), Box<dyn std::error::Error>> {
     let reference = Path::new("/fixture/Show.S01E02.mp4");
     let mut batch = Comparison::empty(reference.to_owned());
     for (origin, styled, mismatch) in [
-        (Origin::Download, false, false),
+        (Origin::Download(0), false, false),
         (Origin::Embedded(3), false, false),
         (Origin::File, true, false),
         (Origin::File, false, true),
@@ -205,7 +205,11 @@ fn only_local_srt_provenance_can_produce_a_library_copy() -> Result<(), Box<dyn 
     for p in &files[..4] {
         assert_eq!(p.proposal, Proposal::Inspect);
     }
-    assert!(files[..2].iter().all(|p| p.origin.is_empty()));
+    assert!(
+        files[..2]
+            .iter()
+            .all(|p| matches!(p.origin, Provenance::Unknown))
+    );
     assert_eq!(files[4].proposal, Proposal::Offset);
     assert!(files[4].source.contains("Plex selection") && files[4].source.contains("Provider"));
     let mut p = files[4].clone();
@@ -217,10 +221,7 @@ fn only_local_srt_provenance_can_produce_a_library_copy() -> Result<(), Box<dyn 
         "de.ass",
         "en.ssa",
     ] {
-        p.origin = reference
-            .with_extension(suffix)
-            .into_os_string()
-            .into_encoded_bytes();
+        p.origin = reference.with_extension(suffix).into();
         assert!(
             Target::ALL
                 .iter()
@@ -441,4 +442,378 @@ async fn a_checked_fix_saves_the_file_it_was_measured_on() -> Result<(), Error> 
         Ok(())
     })
     .await
+}
+
+#[test]
+fn unchanged_timing_only_needs_a_copy_for_external_text() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::services::{Outcome, Source, Track};
+    let video = Path::new("/fixture/Film (2025).mp4");
+    let mut batch = Comparison::empty(video.to_owned());
+    batch.report.record(
+        Source::OpenSubtitles,
+        "en",
+        Ok(Outcome::Track(Track {
+            id: "70".into(),
+            language: "en".into(),
+            extension: "srt".into(),
+            bilingual: false,
+            language_conflict: false,
+            text: ORIGINAL.into(),
+        })),
+    );
+    for origin in [Origin::Download(0), Origin::File, Origin::Embedded(2)] {
+        batch.candidates.push(Candidate {
+            path: video.with_extension("en.srt"),
+            origin,
+            sources: vec![],
+            result: Ok(Assessment {
+                timing: Ok(Evidence::Subtitles(Fit {
+                    alignment: Alignment::Unchanged,
+                    intervals: 32,
+                    worst_error_ms: 0,
+                })),
+                cues: reelign_core::parse_srt(ORIGINAL)?,
+                script: None,
+                review: None,
+            }),
+        });
+    }
+    let result = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
+        .evidence
+        .ok_or("no evidence")?;
+    assert_eq!(result.results[0].verdict, crate::Verdict::InSync);
+    let files = result.previews;
+    assert_eq!(files[0].proposal, Proposal::Unchanged);
+    assert_eq!(render(&files[0])?, ORIGINAL.as_bytes());
+    assert!(
+        files[1..]
+            .iter()
+            .all(|f| f.proposal == Proposal::InSync && !f.proposal.can_save())
+    );
+    Ok(())
+}
+
+#[test]
+fn disputed_boundary_is_a_review_only_above_the_limit_or_when_unpaired()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::{Change, Doubt, Verdict};
+    let video = Path::new("/fixture/Film (2025).mp4");
+    let lookup = crate::services::Lookup::from_title("Film (2025)", None);
+    for (error, unmatched) in [(100, None), (101, None), (0, Some(1))] {
+        let mut batch = Comparison::empty(video.to_owned());
+        batch.candidates.push(Candidate {
+            path: video.with_extension("en.srt"),
+            origin: Origin::File,
+            sources: vec![],
+            result: Ok(Assessment {
+                timing: Ok(Evidence::Speech(reelign_core::SpeechFit {
+                    alignment: Alignment::Offset(-1000),
+                    sections: 5,
+                    max_lag_ms: 0,
+                    worst_boundary: Some((1, error)),
+                    unmatched,
+                })),
+                cues: reelign_core::parse_srt(ORIGINAL)?,
+                script: None,
+                review: None,
+            }),
+        });
+        let mut embedded = batch.candidates[0].clone();
+        embedded.origin = Origin::Embedded(1);
+        batch.candidates.insert(0, embedded);
+        let checked = worker::summarize(
+            batch,
+            "Audio".into(),
+            &[Target::English],
+            vec![],
+            lookup.as_ref(),
+        )?
+        .evidence
+        .ok_or("missing comparison")?;
+        let verdict = checked.results[0].verdict;
+        assert_eq!(checked.results[0].files[0], 1);
+        let proposal = checked.previews[1].proposal;
+        if error == 100 {
+            assert_eq!(proposal, Proposal::Offset);
+            assert_eq!(verdict, Verdict::Fix(Change::Shift(-1000)));
+        } else {
+            assert_eq!(proposal, Proposal::Conflict(1));
+            assert_eq!(verdict, Verdict::Review(Doubt::Timing));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_identical_shifted_stream_or_conflicting_hit_cannot_absorb_a_download()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::{Lookup, Outcome, Report, Source, Track};
+    use crate::{Change, Verdict};
+    let video = Path::new("/fixture/Film (2025).mkv");
+    let mut batch = Comparison::empty(video.to_owned());
+    let assessment = Assessment {
+        timing: Ok(Evidence::Subtitles(Fit {
+            alignment: Alignment::Offset(-1000),
+            intervals: 32,
+            worst_error_ms: 0,
+        })),
+        cues: reelign_core::parse_srt(ORIGINAL)?,
+        script: None,
+        review: None,
+    };
+    batch.candidates.push(Candidate {
+        path: video.with_extension("en.srt"),
+        origin: Origin::Embedded(1),
+        sources: vec![],
+        result: Ok(assessment.clone()),
+    });
+    batch.candidates.push(Candidate {
+        path: video.with_extension("ru.en.srt"),
+        origin: Origin::File,
+        sources: vec![],
+        result: Ok(assessment.clone()),
+    });
+    let mut report = Report::default();
+    for (i, provider) in [Source::SubDl, Source::OpenSubtitles]
+        .into_iter()
+        .enumerate()
+    {
+        let track = Track {
+            id: i.to_string(),
+            language: "en".into(),
+            bilingual: false,
+            language_conflict: i == 0,
+            extension: "srt".into(),
+            text: ORIGINAL.into(),
+        };
+        batch.candidates.push(Candidate {
+            path: video.with_extension("en.srt"),
+            origin: Origin::Download(i),
+            sources: vec![track.label(provider)],
+            result: Ok(assessment.clone()),
+        });
+        report.record(provider, "en", Ok(Outcome::Track(track)));
+    }
+    batch.attach(report);
+    assert_eq!(batch.report.attempts[0].source, Source::SubDl);
+    assert_eq!(batch.candidates.len(), 4);
+    let lookup = Lookup::from_title("Film (2025)", None);
+    let checked = worker::summarize(
+        batch,
+        "Audio".into(),
+        &[Target::English],
+        vec![],
+        lookup.as_ref(),
+    )?
+    .evidence
+    .ok_or("no evidence")?;
+    let answer = &checked.results[0];
+    assert_eq!(answer.verdict, Verdict::Fix(Change::Shift(-1000)));
+    assert!(answer.downloaded);
+    assert_eq!(answer.files.len(), 1);
+    let preview = &checked.previews[answer.files[0]];
+    assert!(preview.source.contains("OpenSubtitles"));
+    assert_eq!(render(preview)?, RETIMED.as_bytes());
+    Ok(())
+}
+
+#[test]
+fn equivalent_download_keeps_the_playable_or_writable_local_file()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::{Lookup, Outcome, Report, Source, Track};
+    use crate::{Change, Verdict};
+    let video = Path::new("/fixture/Film.mkv");
+    let lookup = Lookup::from_title("Film", None);
+    for (origin, suffix, language, target, line) in [
+        (
+            Origin::File,
+            "srt",
+            "en",
+            Target::English,
+            "Close the door.",
+        ),
+        (
+            Origin::Embedded(2),
+            "und.track-2.srt",
+            "en",
+            Target::English,
+            "Close the door.",
+        ),
+        (
+            Origin::File,
+            "en.srt",
+            "en",
+            Target::English,
+            "Close the door.",
+        ),
+        (
+            Origin::File,
+            "zh.srt",
+            "zh-cn",
+            Target::Simplified,
+            "把门关上。",
+        ),
+        (
+            Origin::File,
+            "zh.srt",
+            "zh-tw",
+            Target::Traditional,
+            "把門關上。",
+        ),
+    ] {
+        let embedded = matches!(origin, Origin::Embedded(_));
+        for alignment in [Alignment::Unchanged, Alignment::Offset(-1000)] {
+            if embedded && alignment != Alignment::Unchanged {
+                continue;
+            }
+            let mut batch = Comparison::empty(video.into());
+            let mut report = Report::default();
+            let track = Track {
+                id: "71".into(),
+                language: language.into(),
+                bilingual: false,
+                language_conflict: false,
+                extension: "srt".into(),
+                text: format!("1\n00:00:02,000 --> 00:00:03,000\n{line}\n"),
+            };
+            let provider = Source::OpenSubtitles;
+            for origin in [origin, Origin::Download(0)] {
+                batch.candidates.push(Candidate {
+                    path: video.with_extension(suffix),
+                    origin,
+                    sources: vec![track.label(provider)],
+                    result: Ok(Assessment {
+                        timing: Ok(Evidence::Subtitles(Fit {
+                            alignment,
+                            intervals: 32,
+                            worst_error_ms: 0,
+                        })),
+                        cues: reelign_core::parse_srt(&track.text)?,
+                        script: None,
+                        review: None,
+                    }),
+                });
+            }
+            report.record(provider, language, Ok(Outcome::Track(track)));
+            batch.attach(report);
+            let single = worker::summarize(
+                batch.clone(),
+                "Audio".into(),
+                &[target],
+                vec![],
+                lookup.as_ref(),
+            )?
+            .evidence
+            .ok_or("no single result")?;
+            let checked = worker::summarize(
+                batch,
+                "Audio".into(),
+                &[Target::French, target],
+                vec![],
+                lookup.as_ref(),
+            )?
+            .evidence
+            .ok_or("no evidence")?;
+            assert_eq!(checked.results[0].verdict, Verdict::Missing);
+            let answer = &checked.results[1];
+            let expected = if alignment == Alignment::Unchanged {
+                Verdict::InSync
+            } else {
+                Verdict::Fix(Change::Shift(-1000))
+            };
+            assert_eq!(single.results[0].verdict, expected, "{suffix} {language}");
+            assert_eq!(answer.verdict, expected, "{suffix} {language}");
+            assert_eq!(answer.files, [0]);
+            assert!(!answer.downloaded);
+            assert_eq!(checked.previews.len(), 1);
+            let local = &checked.previews[0];
+            if embedded {
+                assert!(local.origin.path().is_none());
+                assert!(!local.supports_target(video, target));
+                assert_eq!(local.proposal, Proposal::InSync);
+            } else {
+                assert_eq!(
+                    local.origin.path(),
+                    Some(video.with_extension(suffix).as_path())
+                );
+            }
+            assert!(local.source.contains("OpenSubtitles"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn timed_ass_download_is_inspectable_without_displacing_an_untagged_local()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::services::{Lookup, Outcome, Source, Track};
+    use crate::{Change, Doubt, Verdict};
+    let video = Path::new("/fixture/Film.mkv");
+    let lookup = Lookup::from_title("Film", None);
+    let script = "[Events]\nFormat: Start,End,Text\nDialogue: 0:00:02.00,0:00:03.00,Text";
+    for local in [false, true] {
+        let mut batch = Comparison::empty(video.into());
+        let track = Track {
+            id: "42".into(),
+            language: "en".into(),
+            extension: "ass".into(),
+            bilingual: false,
+            language_conflict: false,
+            text: script.into(),
+        };
+        let assessment = Assessment {
+            timing: Ok(Evidence::Subtitles(Fit {
+                alignment: Alignment::Offset(-1000),
+                intervals: 32,
+                worst_error_ms: 0,
+            })),
+            cues: reelign_core::parse_ass(script)?,
+            script: Some(script.into()),
+            review: None,
+        };
+        batch.candidates.push(Candidate {
+            path: video.with_extension("en.ass"),
+            origin: Origin::Download(0),
+            sources: vec![track.label(Source::OpenSubtitles)],
+            result: Ok(assessment.clone()),
+        });
+        batch
+            .report
+            .record(Source::OpenSubtitles, "en", Ok(Outcome::Track(track)));
+        if local {
+            batch.candidates.push(Candidate {
+                path: video.with_extension("srt"),
+                origin: Origin::File,
+                sources: vec![],
+                result: Ok(Assessment {
+                    script: None,
+                    ..assessment
+                }),
+            });
+        }
+        let checked = worker::summarize(
+            batch,
+            "Audio".into(),
+            &[Target::English],
+            vec![],
+            lookup.as_ref(),
+        )?
+        .evidence
+        .ok_or("missing result")?;
+        let answer = &checked.results[0];
+        assert_eq!(checked.previews[0].proposal, Proposal::Inspect);
+        assert!(!checked.previews[0].supports_target(video, Target::English));
+        assert!(!answer.downloaded);
+        if local {
+            assert_eq!(answer.verdict, Verdict::Fix(Change::Shift(-1000)));
+            assert_eq!(answer.files, [1]);
+            assert!(answer.detail.ends_with("Film.srt"));
+        } else {
+            assert_eq!(answer.verdict, Verdict::Review(Doubt::ReadOnly));
+            assert_eq!(answer.files, [0]);
+            assert!(answer.detail.contains("OpenSubtitles"));
+        }
+    }
+    Ok(())
 }

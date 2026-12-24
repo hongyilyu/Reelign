@@ -4,8 +4,8 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
 };
 use reelign_app::{
-    Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SaveState,
-    Shared, Verdict,
+    Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SavePreference,
+    SaveState, Shared, Verdict,
 };
 
 use super::{
@@ -102,7 +102,10 @@ impl Library {
                 exported = exports.next().map(|(_, copy)| copy.path.clone());
                 let away = usize::from(exported.is_some()) + exports.count();
                 let files = copies().map(|(id, _)| id).collect();
-                let mut text = format!("Fixed {}.", self.shelf.names(&files));
+                let mut text = format!("Saved {}.", self.shelf.names(&files));
+                if copies().any(|(_, copy)| copy.needs_refresh) {
+                    text.push_str(" Plex refresh pending. Retry from the saved copy.");
+                }
                 match away {
                     0 => {}
                     n if n == copies().count() => {
@@ -291,6 +294,11 @@ impl Library {
                     content = content.child(file_choice(&inspection.files, candidates, shown, cx));
                 }
                 if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
+                    if matches!(file.proposal, Proposal::Conflict(_)) {
+                        content = content.child(soft(file.detail.clone()).mt_2());
+                    } else if file.downloaded() {
+                        content = content.child(soft(file.source.clone()).mt_2());
+                    }
                     content = content
                         .child(
                             picture(file, &inspection.speech, shift)
@@ -461,7 +469,22 @@ impl Library {
                     .child(action)
                     .when(!interrupted, |row| row.child(leave("Leave as is")));
             }
-            Problem::Blocked => return row.child(again()).child(leave("Ignore")),
+            Problem::Blocked => {
+                let retry = edition.search_target.filter(|_| self.backend.has_sources());
+                return row
+                    .when_some(retry, |row, target| {
+                        let request = edition.question(Some(target));
+                        row.child(self.action(
+                            quiet("retry-online", "Retry online"),
+                            cx,
+                            move |view, _, cx| {
+                                view.send(Command::Search(request), cx);
+                            },
+                        ))
+                    })
+                    .child(again())
+                    .child(leave("Ignore"));
+            }
             Problem::Result(_, Verdict::Missing) => {
                 let answer = |button, needed| self.answer(button, &decision.cases, needed, cx);
                 if matches!(self.shelf.topic(case), Topic::Ask(_)) {
@@ -469,13 +492,24 @@ impl Library {
                         .child(answer(primary(ANSWER, "Yes"), true))
                         .child(answer(quiet("no", "No"), false));
                 }
-                let path = edition.path.clone();
+                let request = edition.question(case.problem.target());
                 return row
                     .child(again())
                     .when(self.backend.has_sources(), |row| {
-                        let search = quiet("search", "Search online");
+                        let item = self.shelf.item(case);
+                        let label = match item.episode {
+                            Some(e) if decision.cases.len() > 1 => {
+                                let mut label = format!("Search online for episode {}", e.number);
+                                if item.editions.len() > 1 {
+                                    label.push_str(&format!(", file {}", case.edition + 1));
+                                }
+                                label
+                            }
+                            _ => "Search online".into(),
+                        };
+                        let search = quiet("search", label);
                         row.child(self.action(search, cx, move |view, _, cx| {
-                            view.read_video(path.clone(), true, cx);
+                            view.send(Command::Search(request), cx);
                         }))
                     })
                     .child(answer(quiet("no", "Not needed"), false));
@@ -492,10 +526,36 @@ impl Library {
                 .cursor_pointer()
                 .on_click(cx.listener(move |view, _, window, cx| {
                     window.focus(&view.focus, cx);
-                    view.read_video(path.clone(), false, cx);
+                    view.read_video(path.clone(), cx);
                     cx.notify();
                 }));
-            return row.child(open).child(leave("Leave as is"));
+            return row
+                .when_some(self.disputed_candidate(case), |row, index| {
+                    let name = file_name(edition);
+                    let id = edition.id;
+                    row.child(self.action(
+                        quiet("review-timing", "Review timing"),
+                        cx,
+                        move |view, window, cx| {
+                            view.inspect_candidate(id, name.clone(), index, window, cx);
+                        },
+                    ))
+                })
+                .child(open)
+                .child(leave("Leave as is"));
+        }
+        if self.workflow().is_none() {
+            return row
+                .child(soft("Saving unavailable"))
+                .child(leave("Leave as is"));
+        }
+        if self
+            .evidence
+            .as_ref()
+            .is_some_and(|e| matches!(e.state, Loaded::Loading { .. }))
+            && self.shelf.downloaded(case)
+        {
+            return row.child(soft("Loading the downloaded text…"));
         }
         let Some(fixes) = fixes else {
             return row.child(again()).child(leave("Leave as is"));
@@ -532,14 +592,38 @@ impl Library {
         })
     }
 
+    fn disputed_candidate(&self, case: Case) -> Option<usize> {
+        let Problem::Result(target, Verdict::Review(Doubt::Timing)) = case.problem else {
+            return None;
+        };
+        let edition = self.shelf.edition(case);
+        let index = *edition.outcome(target)?.files.first()?;
+        let Loaded::Ready(inspection) = &self.evidence.as_ref()?.state else {
+            return None;
+        };
+        inspection.timing_review(index)?;
+        inspection.files[index]
+            .supports_target(&edition.path, target)
+            .then_some(index)
+    }
+
     /// Where the fix will go. The original always stays as it is.
     fn destination(&self, case: Case, fixes: &[(i64, Fix)]) -> Option<String> {
         let (_, fix) = fixes.first()?;
         let many = fixes.len() > 1;
+        let destination = self.workflow()?.destination;
         Some(match (fix.save, case.problem) {
             (_, Problem::Result(_, Verdict::Review(Doubt::Cut))) => {
                 "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
                     .into()
+            }
+            (Save::Alternate, _) => {
+                "Keeps an alternate beside the subtitle or, for downloads, the video. \
+                 An occupied name sends the copy to exports."
+                    .into()
+            }
+            (Save::Export, _) if destination == SavePreference::Export => {
+                "Saves to Reelign’s exports folder as selected in Settings.".into()
             }
             (Save::Export, _) => format!(
                 "Your own {} the name a player looks for, so the fixed {} to Reelign’s exports folder.",
@@ -550,6 +634,8 @@ impl Library {
                 },
                 if many { "copies go" } else { "copy goes" },
             ),
+            _ if destination == SavePreference::Replace =>
+                "Saves a new file. To replace a saved copy with a backup, review it in the inspector.".into(),
             _ if many => "Saves a new file next to each video. Your files stay as they are.".into(),
             _ => format!(
                 "Saves {} next to the video. Your files stay as they are.",
@@ -574,6 +660,18 @@ impl Library {
             _ => sentence_case(&status(item)),
         };
         let mut content = heading(item_name(item), join(&self.place(item), &text));
+        if state == Mark::Fine
+            && item.editions.iter().any(|e| {
+                !e.unavailable
+                    && !e.current
+                    && e.results.iter().any(|r| r.verdict == Verdict::InSync)
+            })
+        {
+            content = content.child(
+                soft("Available for playback. Check the edition and timing before watching.")
+                    .mt_2(),
+            );
+        }
         if let Some(evidence) = &self.evidence
             && let Loaded::Ready(inspection) = &evidence.state
             && state == Mark::Fine

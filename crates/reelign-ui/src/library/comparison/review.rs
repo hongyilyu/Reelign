@@ -1,11 +1,28 @@
 use super::{
-    Alignment, Candidate, Inspection, Library, Save, Screen, file_header, proposal, summary,
+    Alignment, Candidate, CopyKind, Inspection, Library, Save, Screen, file_header, proposal, rows,
+    summary,
 };
 use crate::theme::{INK, SOFT, primary, secondary};
-use gpui::{Context, Div, FontWeight, ListOffset, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, ListOffset, ListState, div, prelude::*, px, rgb};
 use reelign_app::{Assessment, Review};
 
+pub(super) fn warning(line: usize, error: Option<u32>) -> String {
+    match error {
+        Some(ms) => format!(
+            "Check line {line}. The initial estimate differs from detected speech by {ms} ms."
+        ),
+        None => format!("Check line {line}. It has no distinct speech boundaries."),
+    }
+}
+
 pub(super) fn explanation(a: &Assessment) -> String {
+    if let Some((line, error)) = a.disputed_boundary() {
+        return format!(
+            "Review · {} · {}",
+            proposal(a.alignment()),
+            warning(line, error)
+        );
+    }
     let Some(review) = &a.review else {
         return proposal(a.alignment());
     };
@@ -46,6 +63,32 @@ pub(super) fn explanation(a: &Assessment) -> String {
         "{} Try a manual shift or add another subtitle.",
         proposal(a.alignment())
     )
+}
+
+pub(super) fn cue_list(count: usize, disputed_line: Option<usize>) -> ListState {
+    let cues = rows(count);
+    if let Some(line) = disputed_line {
+        cues.scroll_to(ListOffset {
+            item_ix: line - 1,
+            ..Default::default()
+        });
+    }
+    cues
+}
+
+impl Inspection {
+    pub(super) fn new(candidate: usize, assessment: &Assessment) -> Self {
+        let line = assessment.disputed_boundary().map(|(line, _)| line);
+        let section = line
+            .zip(assessment.review.as_ref())
+            .map_or(0, |(line, review)| review.section_for_cue(line - 1));
+        Self {
+            candidate,
+            section,
+            cues: cue_list(assessment.cues.len(), line),
+            save: Save::Ready,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -113,25 +156,27 @@ impl Library {
         let (label, valid, hint) = if let Some(review) = &a.review {
             let status = review.validate(&a.cues);
             let valid = status.is_ok();
-            let hint = match status {
-                Err(error) => error,
+            let mut hints = Vec::new();
+            if let Some((line, ms)) = a.disputed_boundary() {
+                hints.push(warning(line, ms));
+            }
+            match status {
+                Err(error) => hints.push(error),
                 Ok(separated) => {
-                    let mut hint = separated.map_or_else(
-                        || "Review the timing before saving.".to_owned(),
-                        |line| format!("Check the removed overlap at line {line}."),
-                    );
-                    if review.trims_end(&a.cues) {
-                        hint.push_str(" The last line ends at the video boundary.");
+                    if let Some(line) = separated {
+                        hints.push(format!("Check the removed overlap at line {line}."));
                     }
-                    hint
+                    if hints.is_empty() {
+                        hints.push("Review the timing before saving.".into());
+                    }
+                    if review.trims_end(&a.cues) {
+                        hints.push("The last line ends at the video boundary.".into());
+                    }
                 }
-            };
-            ("Save reviewed copy", valid, hint)
+            }
+            ("Save reviewed copy", valid, hints.join(" "))
         } else {
-            let valid = matches!(
-                a.alignment(),
-                Alignment::Offset(_) | Alignment::Drift { .. }
-            );
+            let valid = a.copy_kind() == Some(CopyKind::Synced);
             let count = a.cues.len();
             let noun = if count == 1 { "entry" } else { "entries" };
             let hint = format!("{count} {noun} · Scroll with ↑ ↓ or press Esc to return.");
@@ -174,7 +219,7 @@ impl Library {
         let last = sections
             .get(i + 1)
             .map_or(current.cues.item_count(), |s| s.first);
-        let label = if sections.len() > 1 {
+        let mut label = if sections.len() > 1 {
             let first = section.first + 1;
             let range = if first == last {
                 format!("Line {first}")
@@ -182,11 +227,12 @@ impl Library {
                 format!("Lines {first}–{last}")
             };
             format!("Section {} of {} · {range}", i + 1, sections.len())
-        } else if let Some(rate) = review.scale_ppm() {
-            format!("All {last} lines · ×{:.6}", f64::from(rate) / 1_000_000.)
         } else {
             format!("All {last} lines")
         };
+        if let Some(rate) = review.scale_ppm() {
+            label.push_str(&format!(" · ×{:.6}", f64::from(rate) / 1_000_000.));
+        }
         let source = if review.edited() {
             "Your adjustment"
         } else {

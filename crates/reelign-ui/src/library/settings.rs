@@ -1,10 +1,15 @@
+mod workflow;
+
 use std::num::NonZeroU16;
 
 use gpui::{
-    Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, Task, Window, div,
-    prelude::*, px, rgb,
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollAnchor,
+    ScrollHandle, Subscription, Task, Window, div, prelude::*, px, rgb,
 };
-use reelign_app::{Command, LibraryRoot, parse_check_limit};
+use reelign_app::{
+    Command, LibraryRoot, PAUSE_BEFORE_CHANGING_SOURCES, ProviderKey, ProviderKeys,
+    SettingsSnapshot, parse_check_limit,
+};
 
 use super::{
     Library,
@@ -28,13 +33,30 @@ pub(super) struct Settings {
 enum Checks {
     Loading { _task: Task<()> },
     LoadFailed,
-    Ready(Editor),
+    Ready(Box<Editor>),
 }
 
 struct Editor {
     input: FocusHandle,
     count: Count,
+    workflow: Option<WorkflowEdit>,
+    scroll: ScrollHandle,
+    sections: [SectionFocus; 4],
+    error: Option<String>,
     saving: Option<Task<()>>,
+}
+
+struct SectionFocus {
+    focus: FocusHandle,
+    anchor: ScrollAnchor,
+    _subscription: Subscription,
+}
+
+struct WorkflowEdit {
+    saved: SettingsSnapshot,
+    draft: SettingsSnapshot,
+    keys: ProviderKeys<Option<ProviderKey>>,
+    paste_error: Option<(workflow::Provider, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,8 +141,7 @@ impl Library {
         if settings.saving() {
             return controls.child("Saving…");
         }
-        let count = settings.editor().map(|editor| &editor.count);
-        let changed = count.is_some_and(Count::changed);
+        let changed = settings.editor().is_some_and(Editor::changed);
         controls
             .child(
                 quiet("close-settings", if changed { "Cancel" } else { "Done" })
@@ -129,14 +150,17 @@ impl Library {
             )
             .when(changed, |el| {
                 let save = primary("save-settings", "Save");
-                el.child(if count.is_some_and(|count| count.value.is_ok()) {
-                    save.cursor_pointer()
-                        .on_click(cx.listener(|view, _, _, cx| view.save_settings(cx)))
-                } else {
+                let error = settings
+                    .editor()
+                    .and_then(|editor| editor.validation_error(self.shelf.catalog.active));
+                el.child(if let Some(error) = error {
                     save.tab_stop(false)
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .aria_description("Unavailable until the count is valid.")
+                        .aria_description(error.to_owned())
                         .opacity(0.4)
+                } else {
+                    save.cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| view.save_settings(cx)))
                 })
             })
     }
@@ -147,18 +171,45 @@ impl Library {
         }
         window.focus(&self.focus, cx);
         let response = self.backend.check_limit();
+        let workflow = self.backend.workflow_settings();
         let task = cx.spawn(async move |this, cx| {
             let result = response.await;
-            let _ = this.update(cx, |view, cx| {
+            let workflow = workflow.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.apply_preferences(&workflow);
                 let Some(settings) = &mut view.settings else {
                     return;
                 };
                 settings.checks = match result {
-                    Ok(saved) => Checks::Ready(Editor {
-                        input: cx.focus_handle().tab_stop(true),
-                        count: Count::new(saved),
-                        saving: None,
-                    }),
+                    Ok(saved) => {
+                        let scroll = ScrollHandle::new();
+                        let sections = std::array::from_fn(|_| {
+                            let focus = cx.focus_handle();
+                            let anchor = ScrollAnchor::for_handle(scroll.clone());
+                            let target = anchor.clone();
+                            let subscription =
+                                cx.on_focus_in(&focus, window, move |_, window, cx| {
+                                    if window.last_input_was_keyboard() {
+                                        target.scroll_to(window, cx);
+                                        cx.on_next_frame(window, |_, _, cx| cx.notify());
+                                    }
+                                });
+                            SectionFocus {
+                                focus,
+                                anchor,
+                                _subscription: subscription,
+                            }
+                        });
+                        Checks::Ready(Box::new(Editor {
+                            input: cx.focus_handle().tab_stop(true),
+                            count: Count::new(saved),
+                            error: workflow.as_ref().err().map(ToString::to_string),
+                            workflow: workflow.ok().map(WorkflowEdit::new),
+                            scroll,
+                            sections,
+                            saving: None,
+                        }))
+                    }
                     Err(err) => {
                         eprintln!("Cannot read settings: {err}");
                         Checks::LoadFailed
@@ -189,25 +240,59 @@ impl Library {
         let Some(editor) = self.settings.as_mut().and_then(Settings::editor_mut) else {
             return;
         };
-        let Ok(count) = editor.count.value else {
+        if editor.validation_error(self.shelf.catalog.active).is_some() || editor.saving.is_some() {
             return;
-        };
-        let response = self.backend.set_check_limit(count);
+        }
+        let count = editor
+            .count
+            .value
+            .as_ref()
+            .ok()
+            .filter(|_| editor.count.changed())
+            .map(|&count| self.backend.set_check_limit(count));
+        let workflow = editor
+            .workflow
+            .as_ref()
+            .filter(|edit| edit.changed())
+            .map(|edit| {
+                self.backend
+                    .set_workflow_settings(edit.saved, edit.draft, edit.keys.clone())
+            });
         editor.saving = Some(cx.spawn(async move |this, cx| {
-            let result = response.await;
+            let updated = match workflow {
+                Some(save) => save.await.map(Some),
+                None => Ok(None),
+            };
+            let count_failed = if let Some(save) = count
+                && updated.is_ok()
+            {
+                save.await.is_err()
+            } else {
+                false
+            };
             let _ = this.update_in(cx, |view, window, cx| {
                 let Some(editor) = view.settings.as_mut().and_then(Settings::editor_mut) else {
                     return;
                 };
                 editor.saving = None;
-                if let Err(err) = result {
-                    eprintln!("Cannot save settings: {err}");
-                    editor.count.save_failed = true;
-                    window.focus(&editor.input, cx);
-                    cx.notify();
-                } else {
-                    view.close_settings(window, cx);
+                match updated {
+                    Ok(workflow) => {
+                        if let Some(snapshot) = workflow {
+                            view.preferences = super::Preferences::Ready(snapshot.workflow);
+                            editor.workflow = Some(WorkflowEdit::new(snapshot));
+                        }
+                        if !count_failed {
+                            return view.close_settings(window, cx);
+                        }
+                        editor.count.save_failed = true;
+                        window.focus(&editor.input, cx);
+                    }
+                    Err(err) => {
+                        editor.error = Some(err.to_string());
+                        view.preferences = Self::load_preferences(&view.backend, cx);
+                    }
                 }
+                cx.notify();
             });
         }));
         cx.notify();
@@ -231,6 +316,7 @@ impl Library {
         if !editor.input.is_focused(window) || editor.saving.is_some() {
             return;
         }
+        let changed = editor.changed();
         let count = &mut editor.count;
         if stroke.modifiers.secondary(cx) {
             match key {
@@ -246,7 +332,7 @@ impl Library {
             }
         } else if !stroke.modifiers.platform && !stroke.modifiers.control && !stroke.modifiers.alt {
             match key {
-                "enter" if count.changed() => return self.save_settings(cx),
+                "enter" if changed => return self.save_settings(cx),
                 "enter" => return self.close_settings(window, cx),
                 "backspace" => count.erase(),
                 "delete" if count.selected => count.erase(),
@@ -278,7 +364,7 @@ impl Settings {
         }
     }
 
-    fn saving(&self) -> bool {
+    pub(super) fn saving(&self) -> bool {
         self.editor().is_some_and(|editor| editor.saving.is_some())
     }
 
@@ -314,6 +400,21 @@ impl Settings {
 }
 
 impl Editor {
+    fn changed(&self) -> bool {
+        self.count.changed() || self.workflow.as_ref().is_some_and(WorkflowEdit::changed)
+    }
+
+    fn validation_error(&self, active: bool) -> Option<&str> {
+        if let Err(error) = &self.count.value {
+            return Some(error);
+        }
+        let edit = self.workflow.as_ref()?;
+        if active && edit.sources_changed() {
+            return Some(PAUSE_BEFORE_CHANGING_SOURCES);
+        }
+        edit.missing_key()
+    }
+
     fn field(
         &self,
         active: bool,
@@ -389,16 +490,41 @@ impl Library {
         let checks = settings.checks(self.shelf.catalog.active, window, cx);
         let page = div()
             .id("settings-page")
-            .size_full()
+            .when_some(settings.editor(), |el, editor| {
+                el.track_scroll(&editor.scroll)
+            })
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
             .px(px(if narrow { 20. } else { 32. }))
             .pb_8()
             .child(title("Settings"))
             .child(section("Folders", self.folders(settings, cx)).mt_1())
-            .when(!self.shelf.catalog.roots.is_empty(), |el| {
-                el.child(section("Subtitles", self.languages_section(cx)))
-            })
-            .child(section("Checking", checks))
+            .when(!self.shelf.catalog.roots.is_empty(), |page| {
+                page.child(section("Subtitles", self.languages_section(cx)))
+            });
+        let page = if let Some(editor) = settings.editor() {
+            let [checking, sources, saving, automation] = &editor.sections;
+            let tracked = |name, content, target: &SectionFocus| {
+                section(name, content)
+                    .id(name)
+                    .track_focus(&target.focus)
+                    .anchor_scroll(Some(target.anchor.clone()))
+            };
+            page.child(tracked("Checking", checks, checking)).when_some(
+                editor.workflow.as_ref(),
+                |page, workflow| {
+                    let [search, destination, review] =
+                        workflow.sections(self.shelf.catalog.active, cx);
+                    page.child(tracked("Sources", search, sources))
+                        .child(tracked("Saving", destination, saving))
+                        .child(tracked("Review and Plex", review, automation))
+                },
+            )
+        } else {
+            page.child(section("Checking", checks))
+        };
+        let page = page
             .child(section(
                 "One video",
                 div().flex().child(
@@ -416,6 +542,14 @@ impl Library {
             .w_full()
             .max_w(px(900.))
             .mx_auto()
+            .flex()
+            .flex_col()
+            .children(
+                settings
+                    .editor()
+                    .and_then(|editor| editor.error.as_deref())
+                    .map(|error| alert(error).mx_5()),
+            )
             .child(page)
     }
 

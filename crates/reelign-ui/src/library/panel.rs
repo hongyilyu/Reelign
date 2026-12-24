@@ -5,7 +5,8 @@ mod view;
 
 use gpui::{Context, Pixels, Task, Window};
 use reelign_app::{
-    Command, EditionState, Fix, Inspection, Needs, Publication, Question, SaveState, Target,
+    Command, Doubt, EditionState, Fix, Inspection, Needs, Problem, Publication, Question, Save,
+    SavePreference, SaveState, Target, Verdict,
 };
 
 use super::{
@@ -223,18 +224,24 @@ impl Library {
     /// What saving these files would write, with the choices made in the open panel.
     /// `None` if one of them cannot be saved, or came back after a scan missed it.
     pub(super) fn fixes(&self, cases: &[Case]) -> Option<Vec<(i64, Fix)>> {
+        let destination = self.workflow()?.destination;
         let fix = |&case: &Case| {
             let (id, target) = self.shelf.subject(case);
             let open = self.evidence.as_ref();
             let open = open.filter(|e| self.chosen.contains(&id) && e.about.1 == target);
             let (picked, shift) = open.map_or((None, 0), |e| (e.picked, e.shift));
-            Some((id, self.shelf.fix(case, picked, shift)?))
+            let mut fix = self.shelf.fix(case, picked, shift)?;
+            if self.shelf.downloaded(case) && !matches!(&open?.state, Loaded::Ready(_)) {
+                return None;
+            }
+            fix.save = panel_save(case.problem, fix.save, destination);
+            Some((id, fix))
         };
         cases.iter().map(fix).collect()
     }
 
     pub(super) fn publish(&mut self, fixes: Vec<(i64, Fix)>, cx: &mut Context<Self>) {
-        if self.busy() {
+        if self.busy() || self.workflow().is_none() {
             return;
         }
         let saved = fixes.iter().map(|(id, fix)| (*id, fix.target)).collect();
@@ -406,4 +413,53 @@ impl Library {
 
 fn in_place(copy: &Publication) -> bool {
     matches!(copy.state, SaveState::Saved | SaveState::Exported)
+}
+
+// A panel decision is never permission to replace a particular prior copy.
+fn panel_save(problem: Problem, suggested: Save, preference: SavePreference) -> Save {
+    if matches!(problem, Problem::Result(_, Verdict::Review(Doubt::Cut))) {
+        return Save::Export;
+    }
+    match preference {
+        SavePreference::Alternate => Save::Alternate,
+        SavePreference::Export => Save::Export,
+        SavePreference::BesideVideo | SavePreference::Replace => suggested,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_preferences_respect_occupied_names_and_review_only_exports() {
+        let cut = Problem::Result(Target::English, Verdict::Review(Doubt::Cut));
+        let copy = Problem::Result(Target::English, Verdict::Fix(reelign_app::Change::Copy));
+        for preferred in [
+            SavePreference::BesideVideo,
+            SavePreference::Replace,
+            SavePreference::Alternate,
+            SavePreference::Export,
+        ] {
+            assert_eq!(panel_save(cut, Save::Export, preferred), Save::Export);
+        }
+        for suggested in [Save::BesideVideo, Save::Export] {
+            assert_eq!(
+                panel_save(copy, suggested, SavePreference::Replace),
+                suggested
+            );
+            assert_eq!(
+                panel_save(copy, suggested, SavePreference::BesideVideo),
+                suggested
+            );
+            assert_eq!(
+                panel_save(copy, suggested, SavePreference::Alternate),
+                Save::Alternate
+            );
+            assert_eq!(
+                panel_save(copy, suggested, SavePreference::Export),
+                Save::Export
+            );
+        }
+    }
 }

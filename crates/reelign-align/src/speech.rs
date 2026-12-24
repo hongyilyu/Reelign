@@ -46,6 +46,10 @@ pub struct SpeechFit {
     pub sections: usize,
     /// Largest remaining local shift suggested by the speech signal.
     pub max_lag_ms: u32,
+    /// One-based cue and largest measurable difference from its speech edges in ms.
+    pub worst_boundary: Option<(usize, u32)>,
+    /// First one-based cue without distinct speech boundaries.
+    pub unmatched: Option<usize>,
 }
 
 impl SpeechTrack {
@@ -135,11 +139,30 @@ impl SpeechTrack {
         if loses_boundary(entries, alignment) {
             return Err(UnsafeTiming);
         }
-        for entry in entries {
+        let mut worst_boundary = None;
+        let mut unmatched = None;
+        let mut previous_end = 0;
+        for (index, entry) in entries.iter().enumerate() {
             let start = alignment.map_ms(entry.start).ok_or(UnsafeTiming)?;
             let end = alignment.map_ms(entry.end).ok_or(UnsafeTiming)?;
             if start >= end || i64::from(end) > self.len() * FRAME_MS {
                 return Err(UnsafeTiming);
+            }
+            let next = entries
+                .get(index + 1)
+                .and_then(|entry| alignment.map_ms(entry.start));
+            let spoken = self.speech_span(start..end);
+            let supported = spoken.filter(|span| {
+                span.start >= previous_end && next.is_none_or(|next| span.end <= next)
+            });
+            previous_end = previous_end.max(end);
+            if let Some(span) = supported {
+                let error = start.abs_diff(span.start).max(end.abs_diff(span.end));
+                if worst_boundary.is_none_or(|(_, previous)| error > previous) {
+                    worst_boundary = Some((index + 1, error));
+                }
+            } else {
+                unmatched.get_or_insert(index + 1);
             }
         }
 
@@ -149,7 +172,31 @@ impl SpeechTrack {
             alignment,
             sections,
             max_lag_ms,
+            worst_boundary,
+            unmatched,
         })
+    }
+
+    // Use the outer edges of speech overlapping this cue. An internal pause
+    // must not change the evidence for another cue elsewhere in the file.
+    fn speech_span(&self, cue: Range<u32>) -> Option<Range<u32>> {
+        let stop = |i: usize| {
+            let from = i64::from(self.starts[i]) / FRAME_MS;
+            let until = self
+                .starts
+                .get(i + 1)
+                .map_or_else(|| self.len(), |&t| i64::from(t) / FRAME_MS);
+            ((from + self.voiced(from, until)) * FRAME_MS) as u32
+        };
+        let last = self
+            .starts
+            .partition_point(|&t| t < cue.end)
+            .checked_sub(1)?;
+        let mut first = self.starts.partition_point(|&t| t < cue.start);
+        if first > 0 && stop(first - 1) > cue.start {
+            first -= 1;
+        }
+        (first <= last).then(|| self.starts[first]..stop(last))
     }
 
     fn onset(&self, frame: i64) -> bool {

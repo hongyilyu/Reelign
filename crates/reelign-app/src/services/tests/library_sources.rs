@@ -1,5 +1,73 @@
 use super::*;
 
+#[test]
+#[ignore = "requires ffmpeg and ffprobe"]
+fn manual_search_uses_the_requested_languages_and_retries_only_failures() -> Test {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Show.S02E04.mkv");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=16x16:r=1:d=1"
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=8000:cl=mono:d=1",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "pcm_s16le"
+            ])
+            .arg(&path)
+            .status()?
+            .success()
+    );
+    let backend = crate::Backend::start_in(dir.path().join("catalog"))?;
+    let rt = &backend.runtime;
+    let server = rt.block_on(Server::serve(|_| {
+        let empty = ok(json!({"data":[]}));
+        let mut replies = vec![empty.clone(); 4];
+        replies.extend([response("503 Offline", ""), empty]);
+        replies
+    }))?;
+    backend
+        .video_sources
+        .inject(server.sources(json!({"opensubtitles":true}))?);
+    let video = rt.block_on(backend.open_video(path))?;
+    assert!(server.requests().is_empty());
+    let search = |targets: &[Target], previous, expected: &[&str]| {
+        let start = server.requests().len();
+        let result = rt.block_on(backend.search_sources(video.clone(), previous, targets))?;
+        let requests = server.requests();
+        let sent = &requests[start..];
+        assert_eq!(sent.len(), expected.len());
+        for (request, language) in sent.iter().zip(expected) {
+            assert!(request.contains(&format!("&languages={language}&")));
+        }
+        Ok::<_, String>(result)
+    };
+    search(&[], None, &["en"])?;
+    let defaults = &[Target::French, Target::Spanish];
+    search(defaults, None, &["es", "fr"])?;
+    backend
+        .video_sources
+        .inject(server.sources(json!({"opensubtitles":true, "languages":["it"]}))?);
+    search(defaults, None, &["it"])?;
+    let first = search(defaults, None, &["it"])?;
+    assert!(first.retryable());
+    let retry = search(defaults, Some(Arc::new(first)), &["it"])?;
+    assert!(!retry.retryable());
+    Ok(())
+}
+
 #[tokio::test]
 async fn simultaneous_library_searches_honor_the_first_rate_limit() -> Test {
     let server = Server::serve(|_| {
@@ -10,6 +78,7 @@ async fn simultaneous_library_searches_honor_the_first_rate_limit() -> Test {
     })
     .await?;
     let library = LibrarySources {
+        automatic: true,
         sources: Ok(Some(server.sources(json!({"opensubtitles":true}))?)),
         revision: Default::default(),
         discovery: Default::default(),
@@ -18,9 +87,9 @@ async fn simultaneous_library_searches_honor_the_first_rate_limit() -> Test {
     let query = lookup();
     let search = || async {
         library
-            .admit(Path::new(FILE), Some(&query))
+            .admit(Path::new(FILE), Some(&query), None)
             .await
-            .run(&languages, None)
+            .run(&languages, [0; 32], None)
             .await
     };
     let (first, second) = tokio::join!(search(), search());
@@ -48,6 +117,7 @@ async fn library_cache_observes_cooldowns_targets_and_settings_revisions() -> Te
     let library = |version| -> Result<LibrarySources, Box<dyn Error>> {
         let sources = server.sources(json!({"opensubtitles":true,"subdl":true}))?;
         Ok(LibrarySources {
+            automatic: true,
             sources: Ok(Some(sources)),
             revision: [Some((1, version, 0)); 4],
             discovery: Default::default(),
@@ -55,16 +125,16 @@ async fn library_cache_observes_cooldowns_targets_and_settings_revisions() -> Te
     };
     let languages = BTreeSet::from(["fr".into()]);
     let first = library(1)?
-        .admit(Path::new(FILE), Some(&lookup()))
+        .admit(Path::new(FILE), Some(&lookup()), None)
         .await
-        .run(&languages, None)
+        .run(&languages, [0; 32], None)
         .await;
     let saved = serde_json::to_vec(&first)?;
     for version in [1, 2] {
         let report = library(version)?
-            .admit(Path::new(FILE), Some(&lookup()))
+            .admit(Path::new(FILE), Some(&lookup()), None)
             .await
-            .run(&languages, Some(&saved))
+            .run(&languages, [0; 32], Some(&saved))
             .await;
         assert_eq!(report.attempts.len(), 2);
         assert_eq!(report.attempts[0].result.is_err(), version == 1);
@@ -87,7 +157,7 @@ fn a_disabled_library_does_not_depend_on_single_video_settings() -> Test {
         private(dir.path(), "sources.json", &settings.to_string())?;
         assert!(Sources::load(dir.path()).is_err());
         let sources = LibrarySources::load(dir.path());
-        assert_eq!(matches!(sources.sources, Ok(None)), !library);
+        assert_eq!(sources.automatic, library);
     }
     Ok(())
 }
@@ -109,23 +179,24 @@ async fn library_rechecks_a_listing_without_repeating_completed_provider_searche
     let mut config = plex_config(&server.url, true);
     config["opensubtitles"] = true.into();
     let library = LibrarySources {
+        automatic: true,
         sources: Ok(Some(server.sources(config)?)),
         revision: Default::default(),
         discovery: Default::default(),
     };
     let langs = BTreeSet::from(["en".into()]);
     let mut first = library
-        .admit(Path::new(FILE), Some(&lookup()))
+        .admit(Path::new(FILE), Some(&lookup()), None)
         .await
-        .run(&langs, None)
+        .run(&langs, [0; 32], None)
         .await;
     assert!(first.summary().contains("1 listed"));
     first.retry_listings(&BTreeSet::from(["en"]));
     let saved = serde_json::to_vec(&first)?;
     let next = library
-        .admit(Path::new(FILE), Some(&lookup()))
+        .admit(Path::new(FILE), Some(&lookup()), None)
         .await
-        .run(&langs, Some(&saved))
+        .run(&langs, [0; 32], Some(&saved))
         .await;
     assert!(
         next.attempts
@@ -141,5 +212,33 @@ async fn library_rechecks_a_listing_without_repeating_completed_provider_searche
             .count(),
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_discards_results_when_checked_inputs_change() -> Test {
+    let server =
+        Server::serve(|_| vec![ok(json!({"data":[]})), response("503 Unavailable", "")]).await?;
+    let library = LibrarySources {
+        automatic: true,
+        sources: Ok(Some(server.sources(json!({"opensubtitles":true}))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    };
+    let query = lookup();
+    let langs = BTreeSet::from(["en".into()]);
+    let first = library
+        .admit(Path::new(FILE), Some(&query), None)
+        .await
+        .run(&langs, [1; 32], None)
+        .await;
+    let saved = serde_json::to_vec(&first)?;
+    let second = library
+        .admit(Path::new(FILE), Some(&query), None)
+        .await
+        .run(&langs, [2; 32], Some(&saved))
+        .await;
+    assert_eq!(server.requests().len(), 2);
+    assert!(second.attempts[0].result.is_err());
     Ok(())
 }

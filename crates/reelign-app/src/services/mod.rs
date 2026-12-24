@@ -1,9 +1,15 @@
 //! Optional sources. A successful lookup with no tracks and an incomplete lookup
 //! have different retry and catalog semantics.
-mod config;
+pub(crate) mod config;
 mod http;
 pub(crate) mod plex;
 mod providers;
+mod settings;
+pub(crate) use settings::refresh_enabled;
+pub use settings::{
+    PAUSE_BEFORE_CHANGING_SOURCES, ProviderKey, ProviderKeys, SavePreference, SettingsSnapshot,
+    SourceChoices, WorkflowSettings,
+};
 #[cfg(test)]
 mod tests;
 
@@ -11,11 +17,18 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-use crate::comparison::{COMPARISON_LIMIT, FILE_LIMIT};
+use crate::{
+    Target,
+    catalog::targets::{self, Hint},
+    comparison::{COMPARISON_LIMIT, FILE_LIMIT},
+};
 use config::{Config, secret};
 use plex::PlexClient;
 use providers::Providers;
@@ -24,11 +37,13 @@ type Remote<T> = Result<T, Failure>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub(crate) enum Failure {
-    #[error("Check private source settings and restart")]
+    #[error("Check private source settings and try again")]
     Configuration,
+    #[error("Source settings changed. Start a new check.")]
+    SettingsChanged,
     #[error("Service unavailable")]
     Unavailable,
-    #[error("Access denied. Check credentials and restart")]
+    #[error("Access denied. Check credentials and try again")]
     Access,
     #[error("Rate limited. Retry after {}", http::retry_time(*.0))]
     Throttled(u64),
@@ -100,12 +115,28 @@ pub(crate) struct Track {
     pub language: String,
     pub extension: String,
     pub bilingual: bool,
+    #[serde(default)]
+    pub language_conflict: bool,
     pub text: String,
 }
 
 impl Track {
+    pub fn hint(&self) -> Hint {
+        if self.language_conflict {
+            Hint::Other
+        } else if self.bilingual {
+            Hint::Tagged(Target::Bilingual)
+        } else {
+            targets::language_hint(&self.language.to_lowercase())
+        }
+    }
+
     pub fn label(&self, source: Source) -> String {
-        format!("{} · {} #{}", source.label(), self.language, self.id)
+        let mut label = format!("{} · {} #{}", source.label(), self.language, self.id);
+        if self.language_conflict {
+            label.push_str(" · Language tags disagree");
+        }
+        label
     }
 
     fn read(name: &str, id: String, language: &str, bytes: Vec<u8>) -> Remote<Outcome> {
@@ -119,10 +150,12 @@ impl Track {
         } else {
             reelign_core::parse_srt(&text).map_err(|_| Failure::InvalidResponse)?;
         }
+        let tag = targets::download_language(path, language);
         Ok(Outcome::Track(Self {
             id,
             language: language.to_owned(),
-            bilingual: crate::catalog::targets::bilingual_filename(path),
+            bilingual: tag == Some(Hint::Tagged(Target::Bilingual)),
+            language_conflict: tag.is_none(),
             extension: path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -147,12 +180,16 @@ pub(crate) struct Attempt {
     pub source: Source,
     pub language: String,
     pub result: Remote<Outcome>,
+    #[serde(default)]
+    carried: bool,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Report {
     pub edition: Option<plex::Edition>,
-    revision: config::Revision,
+    pub(crate) revision: config::Revision,
+    #[serde(default)]
+    inputs: Option<[u8; 32]>,
     pub attempts: Vec<Attempt>,
 }
 
@@ -173,6 +210,9 @@ impl Report {
         }
         rows.extend(self.attempts.iter().map(|a| {
             let result = match &a.result {
+                Ok(Outcome::Track(track)) if track.language_conflict => {
+                    "language tags disagree, inspection only".to_string()
+                }
                 Ok(Outcome::Track(track)) => format!("{} #{}", track.language, track.id),
                 Ok(Outcome::Embedded(index)) => format!("embedded track {index}"),
                 Ok(Outcome::Listings(n)) => format!("{n} listed in Plex, text unavailable"),
@@ -181,7 +221,9 @@ impl Report {
                 Err(err) => err.to_string(),
             };
             let source = a.source.label();
-            if a.language.is_empty() {
+            if a.carried {
+                format!("{source} · earlier download · {result}")
+            } else if a.language.is_empty() {
                 format!("{source} · {result}")
             } else {
                 format!("{source} {} · {result}", a.language)
@@ -216,9 +258,18 @@ impl Report {
             });
     }
 
+    // Keep useful text without suppressing a new request for the same provider key.
+    pub(crate) fn carry_tracks(&mut self, useful: impl Fn(Hint) -> bool) {
+        self.attempts.retain_mut(|a| {
+            a.carried = true;
+            matches!(&a.result, Ok(Outcome::Track(track)) if useful(track.hint()))
+        });
+    }
+
     fn reusable(&self, source: Source, language: &str) -> bool {
         self.attempts.iter().any(|a| {
-            a.source == source
+            !a.carried
+                && a.source == source
                 && a.language == language
                 && match a.result {
                     Ok(_) => true,
@@ -229,8 +280,21 @@ impl Report {
     }
 
     pub(crate) fn record(&mut self, source: Source, language: &str, mut result: Remote<Outcome>) {
-        self.attempts
-            .retain(|a| a.source != source || a.language != language);
+        self.attempts.retain(|a| {
+            if a.source != source || a.language != language {
+                return true;
+            }
+            if !a.carried {
+                return false;
+            }
+            // Plex selections share one request key, as do some Chinese targets.
+            match (&a.result, &result) {
+                (Ok(Outcome::Track(old)), Ok(Outcome::Track(new))) => {
+                    old.id != new.id && old.hint() != new.hint()
+                }
+                _ => true,
+            }
+        });
         if let Ok(Outcome::Track(track)) = &result {
             let used: usize = self
                 .attempts
@@ -248,6 +312,7 @@ impl Report {
             source,
             language: language.to_owned(),
             result,
+            carried: false,
         });
     }
 }
@@ -271,7 +336,52 @@ impl Cooldown {
     }
 }
 
+type SourceSnapshot = (config::Revision, Arc<Remote<Option<Sources>>>);
+
+pub(crate) struct VideoSources {
+    pub dir: PathBuf,
+    snapshot: Mutex<SourceSnapshot>,
+}
+
+impl VideoSources {
+    pub fn new(dir: PathBuf) -> Self {
+        let snapshot = Mutex::new(Self::load(&dir));
+        Self { dir, snapshot }
+    }
+
+    fn load(dir: &Path) -> SourceSnapshot {
+        let revision = config::revision(dir);
+        let sources = Sources::load(dir).map(|opt| opt.map(|s| s.guard(dir, revision)));
+        (revision, Arc::new(sources))
+    }
+
+    pub fn enabled(&self) -> bool {
+        let cache = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(cache.1.as_ref(), Ok(None))
+    }
+
+    pub fn refresh(&self) {
+        self.current();
+    }
+
+    pub fn current(&self) -> SourceSnapshot {
+        let mut cache = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != config::revision(&self.dir) {
+            *cache = Self::load(&self.dir);
+        }
+        cache.clone()
+    }
+}
+
+// Consent for one language under the source settings at the time of the click.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct SearchRequest {
+    pub target: Target,
+    pub revision: config::Revision,
+}
+
 pub(crate) struct LibrarySources {
+    automatic: bool,
     sources: Remote<Option<Sources>>,
     revision: config::Revision,
     discovery: tokio::sync::Mutex<()>,
@@ -280,15 +390,16 @@ pub(crate) struct LibrarySources {
 impl LibrarySources {
     pub fn load(dir: &Path) -> Self {
         let revision = config::revision(dir);
-        let sources = Config::load(dir, true).and_then(|config| {
-            if config.library {
-                Sources::configured(dir, config)
-            } else {
-                Ok(None)
-            }
-        });
+        let config = Config::load(dir, true);
+        let automatic = config.as_ref().map_or(true, |c| c.library);
+        let sources = if automatic {
+            config.and_then(|config| Sources::configured(dir, config))
+        } else {
+            Sources::load(dir)
+        };
         Self {
-            sources,
+            automatic,
+            sources: sources.map(|opt| opt.map(|s| s.guard(dir, revision))),
             revision,
             discovery: Default::default(),
         }
@@ -296,8 +407,21 @@ impl LibrarySources {
 
     // Acquire only for opted-in remote work. The job checks its claim again
     // after admission, before consuming this permit to start any requests.
-    pub async fn admit<'a>(&'a self, path: &'a Path, lookup: Option<&'a Lookup>) -> Search<'a> {
+    pub async fn admit<'a>(
+        &'a self,
+        path: &'a Path,
+        lookup: Option<&'a Lookup>,
+        request: Option<SearchRequest>,
+    ) -> Search<'a> {
         let mut report = Report::default();
+        if let Some(request) = request {
+            if request.revision != self.revision {
+                report.record(Source::Settings, "", Err(Failure::SettingsChanged));
+                return Search::Offline(report);
+            }
+        } else if !self.automatic {
+            return Search::Offline(report);
+        }
         match &self.sources {
             Ok(Some(sources)) if sources.plex_covers(path) || sources.has_providers() => {
                 if let Some(lookup) = lookup {
@@ -312,6 +436,9 @@ impl LibrarySources {
                 report.record(Source::Settings, "", Err(Failure::Ambiguous));
             }
             Err(err) => report.record(Source::Settings, "", Err(*err)),
+            _ if request.is_some() => {
+                report.record(Source::Settings, "", Err(Failure::Configuration))
+            }
             _ => {}
         }
         Search::Offline(report)
@@ -330,7 +457,12 @@ pub(crate) enum Search<'a> {
 }
 
 impl Search<'_> {
-    pub async fn run(self, languages: &BTreeSet<String>, retry: Option<&[u8]>) -> Report {
+    pub async fn run(
+        self,
+        languages: &BTreeSet<String>,
+        inputs: [u8; 32],
+        retry: Option<&[u8]>,
+    ) -> Report {
         let (sources, path, lookup, revision, _permit) = match self {
             Self::Offline(report) => return report,
             Self::Online {
@@ -344,10 +476,12 @@ impl Search<'_> {
         let mut report = Report::default();
         if let Some(saved) = retry.and_then(|data| serde_json::from_slice::<Report>(data).ok())
             && saved.revision == revision
+            && saved.inputs == Some(inputs)
         {
             report = saved;
             report.resume_library();
         }
+        report.inputs = Some(inputs);
         report.revision = revision;
         sources
             .discover(path, Some(lookup), languages, report)
@@ -361,6 +495,7 @@ pub(crate) struct Sources {
     plex: Option<Remote<PlexClient>>,
     providers: Providers,
     cooldowns: [Cooldown; 2],
+    settings: Option<(PathBuf, config::Revision)>,
 }
 
 impl Sources {
@@ -398,7 +533,19 @@ impl Sources {
                 .map(|settings| PlexClient::new(settings, secret(dir, "plex.token")?)),
             providers,
             cooldowns: Default::default(),
+            settings: None,
         }))
+    }
+
+    fn guard(mut self, dir: &Path, revision: config::Revision) -> Self {
+        self.settings = Some((dir.to_owned(), revision));
+        self
+    }
+
+    fn changed(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|(dir, revision)| config::revision(dir) != *revision)
     }
 
     fn has_providers(&self) -> bool {
@@ -413,6 +560,27 @@ impl Sources {
     }
 
     pub(crate) async fn discover(
+        &self,
+        path: &Path,
+        local: Option<&Lookup>,
+        languages: &BTreeSet<String>,
+        report: Report,
+    ) -> Report {
+        // A search can issue more requests after awaiting a listing or ticket.
+        // Stop before resuming one with an obsolete token, key or opt-in.
+        let mut search = std::pin::pin!(self.search(path, local, languages, report));
+        std::future::poll_fn(|cx| {
+            if self.changed() {
+                let mut error = Report::default();
+                error.record(Source::Settings, "", Err(Failure::SettingsChanged));
+                return std::task::Poll::Ready(error);
+            }
+            search.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    async fn search(
         &self,
         path: &Path,
         local: Option<&Lookup>,

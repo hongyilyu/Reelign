@@ -105,6 +105,32 @@ impl Name {
         crate::services::Lookup::from_title(&title, episode)
     }
 
+    fn matches_sidecar(&self, candidate: &Self) -> bool {
+        if self.conflicts(candidate) {
+            return false;
+        }
+        let same_name = candidate
+            .stem
+            .strip_prefix(&self.stem)
+            .is_some_and(subtitle_suffix);
+        let same_episode = !self.episodes.is_empty()
+            && self.episodes.iter().all(|(s, _)| s.is_some())
+            && self.episodes == candidate.episodes
+            && (candidate.series == self.series || candidate.series.is_empty());
+        same_name || same_episode
+    }
+
+    // Players may also claim any dotted suffix. Check the underlying video
+    // stem separately so adding the alternate's .reelign tag cannot hide a match.
+    pub(super) fn could_claim(&self, video: &Self, output: &Self) -> bool {
+        output
+            .stem
+            .strip_prefix(&self.stem)
+            .is_some_and(|tail| tail.starts_with('.'))
+            || self.matches_sidecar(output)
+            || self.matches_sidecar(video)
+    }
+
     // Explicit tags can rule out a candidate, never prove its identity.
     pub(super) fn conflicts(&self, other: &Self) -> bool {
         if self.episodes.is_empty() || other.episodes.is_empty() {
@@ -181,6 +207,12 @@ pub(super) fn nearby(video: &Path) -> Vec<PathBuf> {
     Sidecars::read(parent).matching(video)
 }
 
+pub(super) fn subtitle_folder(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("subs") || name.eq_ignore_ascii_case("subtitles")
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Sidecars {
     paths: Vec<(PathBuf, Name)>,
@@ -220,12 +252,7 @@ impl Sidecars {
                 {
                     continue;
                 }
-                if kind.is_dir()
-                    && dir == parent
-                    && file.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("subs") || name.eq_ignore_ascii_case("subtitles")
-                    })
-                {
+                if kind.is_dir() && dir == parent && subtitle_folder(&file) {
                     folders.push(file);
                 } else if kind.is_file() && supported(&file) && !crate::catalog::marked(&file) {
                     let name = Name::parse(&file);
@@ -247,21 +274,10 @@ impl Sidecars {
         let name = Name::parse(video);
         let mut found = Vec::new();
         for (path, candidate) in &self.paths {
-            if candidate.stem.ends_with(".synced")
-                || candidate.stem.ends_with(".reviewed")
-                || name.conflicts(candidate)
+            if !candidate.stem.ends_with(".synced")
+                && !candidate.stem.ends_with(".reviewed")
+                && name.matches_sidecar(candidate)
             {
-                continue;
-            }
-            let same_name = candidate
-                .stem
-                .strip_prefix(&name.stem)
-                .is_some_and(subtitle_suffix);
-            let same_episode = !name.episodes.is_empty()
-                && name.episodes.iter().all(|(s, _)| s.is_some())
-                && name.episodes == candidate.episodes
-                && (candidate.series == name.series || candidate.series.is_empty());
-            if same_name || same_episode {
                 found.push(path.clone());
             }
         }
@@ -274,29 +290,8 @@ fn subtitle_suffix(tail: &str) -> bool {
     tail.is_empty()
         || tail.starts_with(['.', ' ', '-', '_'])
             && crate::catalog::targets::tag_parts(tail).all(|part| {
-                use crate::catalog::targets::{Hint, language_tag};
-                matches!(
-                    part,
-                    "default"
-                        | "sdh"
-                        | "cc"
-                        | "hi"
-                        | "full"
-                        | "dub"
-                        | "foreign"
-                        | "und"
-                        | "latam"
-                        | "ca"
-                        | "au"
-                        | "mx"
-                        | "us"
-                        | "gb"
-                        | "br"
-                        | "cn"
-                        | "hk"
-                        | "sg"
-                        | "tw"
-                ) || language_tag(part) != Hint::Unknown
+                use crate::catalog::targets::{Hint, language_tag, subtitle_qualifier};
+                subtitle_qualifier(part) || language_tag(part) != Hint::Unknown
             })
 }
 

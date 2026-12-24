@@ -62,7 +62,7 @@ impl Library {
                 )
                 .when(count.fine > 0, |el| {
                     el.child(div().py(px(13.)).child(soft(format!(
-                        "{} {} in sync or settled",
+                        "{} {} playable or settled",
                         number(count.fine),
                         if count.fine == 1 { "is" } else { "are" }
                     ))))
@@ -142,7 +142,16 @@ impl Library {
         let all = titles > 1;
         let cases: Vec<_> = decisions.iter().flat_map(|d| d.cases.clone()).collect();
         let fixes = self.fixes(&cases);
-        let label = match topic {
+        let review = cases
+            .iter()
+            .copied()
+            .find(|&case| self.shelf.downloaded(case));
+        let action = if review.is_some() { Topic::Look } else { topic };
+        if matches!(action, Topic::Shift | Topic::Speed | Topic::Copy) && self.workflow().is_none()
+        {
+            return div().child(soft("Saving unavailable"));
+        }
+        let label = match action {
             Topic::Unconfirmed | Topic::Look => "Look",
             Topic::Shift | Topic::Speed | Topic::Copy if fixes.is_none() => "Check again",
             Topic::Shift | Topic::Speed if all => "Fix all",
@@ -161,9 +170,9 @@ impl Library {
             label,
         ));
         let row = div().flex().flex_shrink_0().mr(px(-12.));
-        let button = match (topic, fixes) {
+        let button = match (action, fixes) {
             (Topic::Unconfirmed | Topic::Look, _) => {
-                let first = self.shelf.subject(decisions[0].cases[0]);
+                let first = self.shelf.subject(review.unwrap_or(decisions[0].cases[0]));
                 button
                     .cursor_pointer()
                     .on_click(cx.listener(move |view, _, window, cx| {
