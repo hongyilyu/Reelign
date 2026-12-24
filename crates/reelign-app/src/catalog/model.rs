@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, ops::Range, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 use reelign_core::{EditionState, LibraryRoot};
 use serde::{Deserialize, Serialize};
@@ -7,8 +11,9 @@ use super::{
     publication::{Approval, Proposal, Provenance, Publication, Save, SaveState},
     scan,
     series::Series,
-    targets::Target,
+    targets::{Reading, Target},
 };
+use crate::text::Script;
 
 /// Catalog operations. Only explicit publication commands can modify sidecars.
 #[derive(Debug)]
@@ -384,6 +389,8 @@ pub enum Verdict {
 pub enum Change {
     /// Copy the file next to the video without retiming it.
     Copy,
+    /// Save a copy as UTF-8 without retiming it, so that players show the right characters.
+    Encode,
     /// Add this signed number of milliseconds.
     Shift(i64),
     /// Multiply by parts per million, then shift.
@@ -408,6 +415,15 @@ pub enum Doubt {
     ReadOnly,
     /// The file name does not identify one title or episode.
     Identity,
+    /// The text is Chinese, but too short or too mixed to tell its form.
+    Script,
+    /// The only Chinese subtitle is in another form.
+    Only {
+        /// What the text says it is.
+        found: Target,
+        /// The player can use it as it is.
+        ready: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +493,15 @@ pub struct Line {
 }
 
 impl Preview {
+    pub(super) fn script(&self) -> Script {
+        Script::of(self.cues.iter().map(|line| line.text.as_str()))
+    }
+
+    pub(super) fn reading(&self, video: &Path) -> Reading {
+        let cues = self.cues.iter().map(|line| line.text.as_str());
+        Reading::new(self.origin.hint(video), cues)
+    }
+
     /// The single change this candidate needs, if the check found one it can save.
     pub fn change(&self) -> Option<Change> {
         let (first, last) = (self.cues.first()?, self.cues.last()?);
@@ -485,6 +510,7 @@ impl Preview {
         };
         match self.proposal {
             Proposal::Unchanged => Some(Change::Copy),
+            Proposal::Encoded => Some(Change::Encode),
             Proposal::Offset => shift(first).map(Change::Shift),
             Proposal::Drift => {
                 let original = i64::from(last.original.start) - i64::from(first.original.start);

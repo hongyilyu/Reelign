@@ -5,30 +5,82 @@ use std::path::Path;
 use super::{
     model::{Doubt, Preview, Verdict},
     publication::{Proposal, Provenance},
-    targets::{Hint, Target},
+    targets::{Hint, Reading, Target},
 };
+use crate::text::Script;
 
-/// Choose among the closest language matches, falling back to read-only sources.
-/// `tags` describes each preview in order.
+/// Choose among the closest language matches, falling back to read-only sources. A second
+/// choice counts if it already plays, or if the first is not usable. `readings` describes
+/// each preview in order.
 pub(super) fn judge(
     video: &Path,
     target: Target,
+    targets: &[Target],
     previews: &[Preview],
-    tags: &[Hint],
+    readings: &[Reading],
     identified: bool,
 ) -> (Verdict, Vec<usize>) {
     let rank = |i: usize| {
-        Some((
-            inspection_fallback(&previews[i]),
-            target.rank(tags.get(i)?)?,
-        ))
+        let closeness = readings[i].rank(target)?;
+        Some(((inspection_fallback(&previews[i]), closeness), i))
     };
-    let Some(best) = (0..previews.len()).filter_map(rank).min() else {
+    let mut ranked: Vec<_> = (0..previews.len()).filter_map(rank).collect();
+    ranked.sort_unstable();
+    let answers = ranked.chunk_by(|a, b| a.0 == b.0).map(|equal| {
+        let files = equal.iter().map(|&(_, i)| i).collect();
+        let (verdict, files) = weigh(video, target, previews, readings, files, identified);
+        let unclear = |&i: &usize| readings[i].hint(target) == Hint::Chinese;
+        if verdict == Verdict::InSync && files.iter().any(unclear) {
+            return (Verdict::Review(Doubt::Script), files);
+        }
+        (verdict, files)
+    });
+    // Of equal answers, the first choice wins.
+    let effort = |(verdict, _): &(Verdict, _)| match verdict {
+        Verdict::InSync => 0,
+        Verdict::Fix(_) | Verdict::Review(Doubt::Choice) => 1,
+        _ => 2,
+    };
+    answers
+        .min_by_key(effort)
+        .unwrap_or_else(|| other_form(target, targets, previews, readings))
+}
+
+/// Nothing fits, but the title may have Chinese subtitles that no request covers.
+fn other_form(
+    target: Target,
+    targets: &[Target],
+    previews: &[Preview],
+    readings: &[Reading],
+) -> (Verdict, Vec<usize>) {
+    let asked = |i: usize| targets.iter().any(|&t| readings[i].rank(t).is_some());
+    let unasked = |i: usize| match readings[i].text {
+        Hint::Tagged(form) if target.chinese() && !asked(i) => {
+            Some((previews[i].proposal != Proposal::InSync, form, i))
+        }
+        _ => None,
+    };
+    let mut files: Vec<_> = (0..previews.len()).filter_map(unasked).collect();
+    files.sort_unstable();
+    let Some(&(unready, found, _)) = files.first() else {
         return (Verdict::Missing, vec![]);
     };
-    let files: Vec<usize> = (0..previews.len())
-        .filter(|&i| rank(i) == Some(best))
-        .collect();
+    let ready = !unready;
+    let files = files.iter().filter(|f| f.1 == found).map(|f| f.2);
+    (
+        Verdict::Review(Doubt::Only { found, ready }),
+        files.collect(),
+    )
+}
+
+fn weigh(
+    video: &Path,
+    target: Target,
+    previews: &[Preview],
+    readings: &[Reading],
+    files: Vec<usize>,
+    identified: bool,
+) -> (Verdict, Vec<usize>) {
     let with = |proposal| {
         let found = files.iter().copied();
         found
@@ -49,6 +101,11 @@ pub(super) fn judge(
         {
             fixes.push(i);
         }
+    }
+    // Among files with the right text, a name that says so settles which one is meant.
+    let named = |i: &usize| readings[*i].name == Hint::Tagged(target.preferred());
+    if fixes.iter().any(named) {
+        fixes.retain(named);
     }
     let sections = with(Proposal::Sections);
     if !identified && !(fixes.is_empty() && sections.is_empty()) {
@@ -93,123 +150,81 @@ fn embedded_playback(file: &Preview) -> bool {
 
 /// An exact download can identify a playable or writable local track whose
 /// name alone leaves the language or script uncertain. Keep the local path.
-pub(super) fn merge_local_copies(video: &Path, previews: &mut Vec<Preview>, tags: &mut Vec<Hint>) {
+pub(super) fn merge_local_copies(
+    video: &Path,
+    previews: &mut Vec<Preview>,
+    readings: &mut Vec<Reading>,
+) {
     for i in (0..previews.len()).rev() {
-        let Hint::Tagged(language) = tags[i] else {
-            continue;
-        };
         let download = &previews[i];
         if !download.downloaded() || download.proposal == Proposal::Inspect {
             continue;
         }
+        let language = match (readings[i].text, readings[i].name) {
+            (Hint::Tagged(form), name) if name.chinese() => form,
+            (Hint::Other, Hint::Tagged(language)) if !language.chinese() => language,
+            _ => continue,
+        };
         // The stable comparison sort keeps local files ahead of equally timed downloads.
         let Some(j) = (0..i).find(|&j| {
             let local = &previews[j];
-            matches!(tags[j], Hint::Unknown | Hint::Chinese)
+            matches!(readings[j].name, Hint::Unknown | Hint::Chinese)
                 && local.proposal != Proposal::Inspect
                 && local.cues == download.cues
                 && (local.supports_target(video, language) || embedded_playback(local))
-                && Script::of(local) == Script::expected(language)
+                && (language.chinese() || local.script() == expected(language))
         }) else {
             continue;
         };
         let source = previews.remove(i).source;
         previews[j].source.push_str(" · ");
         previews[j].source.push_str(&source);
-        tags[j] = tags.remove(i);
+        readings[j] = readings.remove(i);
     }
 }
 
-/// A file without a clear label stands for one language: the first requested one
-/// that no labeled file covers and that its writing allows. A language with an
+/// A file without a label stands for one language: the first requested one that no labeled
+/// file covers and that its writing allows. Chinese goes by the text instead. A language with an
 /// unreadable file of its own comes last. Returns the files that fit several languages.
 pub(super) fn assign_languages(
-    tags: &mut [Hint],
+    readings: &mut [Reading],
     previews: &[Preview],
     targets: &[Target],
     unreadable: &[Hint],
 ) -> Vec<usize> {
-    let labeled = |target: Target, tag: &Hint| matches!(target.rank(tag), Some(0 | 1));
+    let labeled = |target: Target, tag: &Hint| *tag == Hint::Tagged(target);
     let covered = |target: Target| {
-        tags.iter()
+        readings
+            .iter()
             .zip(previews)
-            .any(|(tag, file)| labeled(target, tag) && !inspection_fallback(file))
+            .any(|(reading, file)| labeled(target, &reading.name) && !inspection_fallback(file))
     };
     let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
     open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));
     let mut guesses = vec![];
-    for (i, (tag, file)) in tags.iter_mut().zip(previews).enumerate() {
-        if matches!(tag, Hint::Unknown | Hint::Chinese) {
-            let written = Script::of(file);
-            let fits = |t: &&Target| t.rank(tag).is_some() && Script::expected(**t) == written;
-            let both = Hint::Tagged(Target::Bilingual);
-            if targets.iter().filter(fits).count() > 1 {
-                guesses.push(i);
-            }
-            *tag = match open.iter().find(fits) {
-                Some(target) => Hint::Tagged(target.preferred()),
-                None if written == Script::HanAndLatin
-                    && open.iter().any(|t| t.rank(&both).is_some()) =>
-                {
-                    both
-                }
-                None => Hint::Other,
-            };
+    for (i, (reading, file)) in readings.iter_mut().zip(previews).enumerate() {
+        if reading.name != Hint::Unknown {
+            continue;
         }
+        let script = file.script();
+        let fits = |t: &&Target| !t.chinese() && expected(**t) == script;
+        if targets.iter().filter(fits).count() > 1 {
+            guesses.push(i);
+        }
+        reading.name = open
+            .iter()
+            .find(fits)
+            .map_or(Hint::Other, |&t| Hint::Tagged(t));
     }
     guesses
 }
 
-/// What the characters alone say about a language.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Script {
-    Han,
-    /// Chinese with a translation on the same or the next line.
-    HanAndLatin,
-    Kana,
-    Hangul,
-    Other,
-}
-
-impl Script {
-    fn expected(target: Target) -> Self {
-        match target {
-            Target::Simplified | Target::Traditional | Target::PreferSimplified => Self::Han,
-            Target::Bilingual => Self::HanAndLatin,
-            Target::Japanese => Self::Kana,
-            Target::Korean => Self::Hangul,
-            _ => Self::Other,
-        }
-    }
-
-    fn of(file: &Preview) -> Self {
-        // Braces hold the overrides and comments of a script, not dialogue.
-        let letters = file.cues.iter().flat_map(|line| {
-            let mut inside = false;
-            line.text.chars().filter(move |&c| {
-                inside = c == '{' || inside && c != '}';
-                c.is_alphabetic() && !inside
-            })
-        });
-        let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
-        for c in letters {
-            match c {
-                '\u{3040}'..='\u{30ff}' => kana += 1,
-                '\u{3400}'..='\u{9fff}' => han += 1,
-                '\u{ac00}'..='\u{d7af}' => hangul += 1,
-                _ => other += 1,
-            }
-        }
-        // Names and signs in a second script are common. A tenth of the text is not.
-        let total = han + kana + hangul + other;
-        let much = |n: i32| n * 10 > total;
-        match () {
-            () if much(hangul) => Self::Hangul,
-            () if much(kana) => Self::Kana,
-            () if much(han) && other > han => Self::HanAndLatin,
-            () if much(han) => Self::Han,
-            () => Self::Other,
-        }
+/// The writing to expect from a language other than Chinese. `Other` covers the Latin alphabet.
+fn expected(target: Target) -> Script {
+    match target {
+        Target::Japanese => Script::Kana,
+        Target::Korean => Script::Hangul,
+        _ => Script::Other,
     }
 }
 
@@ -226,8 +241,9 @@ mod tests {
     use super::*;
     use crate::{Change, Line};
 
-    fn file(name: &str, proposal: Proposal, shift: i64) -> (Hint, Preview) {
-        let video = Path::new("/tv/Harbor.S02E01.mkv");
+    const VIDEO: &str = "/tv/Harbor.S02E01.mkv";
+
+    fn file(name: &str, proposal: Proposal, shift: i64) -> Preview {
         let path = Path::new("/tv").join(name);
         let line = |start: u32| Line {
             original: start..start + 900,
@@ -236,22 +252,24 @@ mod tests {
             ),
             text: "Line".into(),
         };
-        let preview = Preview {
+        Preview {
             source: name.into(),
             detail: String::new(),
             proposal,
             origin: path.clone().into(),
             approval: None,
             cues: vec![line(5_000), line(9_000)],
-        };
-        (super::super::targets::hint(video, &path), preview)
+        }
     }
 
-    fn decide(files: Vec<(Hint, Preview)>, identified: bool) -> (Verdict, Vec<usize>) {
-        let (mut tags, previews): (Vec<_>, Vec<_>) = files.into_iter().unzip();
-        let video = Path::new("/tv/Harbor.S02E01.mkv");
-        assign_languages(&mut tags, &previews, &[Target::English], &[]);
-        judge(video, Target::English, &previews, &tags, identified)
+    fn decide(previews: Vec<Preview>, identified: bool) -> (Verdict, Vec<usize>) {
+        let video = Path::new(VIDEO);
+        let mut readings: Vec<_> = previews.iter().map(|file| file.reading(video)).collect();
+        let targets = [Target::English];
+        assign_languages(&mut readings, &previews, &targets, &[]);
+        judge(
+            video, targets[0], &targets, &previews, &readings, identified,
+        )
     }
 
     #[test]
@@ -285,7 +303,7 @@ mod tests {
     fn a_file_in_another_language_never_stands_in() {
         let french = file("Harbor.S02E01.fr.srt", Proposal::InSync, 0);
         let mut english = file("Harbor.S02E01.en.srt", Proposal::Inspect, 0);
-        english.1.cues[0].proposed = None;
+        english.cues[0].proposed = None;
         assert_eq!(
             decide(vec![french, english], true),
             (Verdict::Review(Doubt::Timing), vec![1])
@@ -310,34 +328,24 @@ mod tests {
     #[test]
     fn an_unlabeled_file_stands_for_one_language() {
         let assigned = |text: &str, targets: &[Target]| {
-            let (tag, mut preview) = file("Harbor.S02E01.srt", Proposal::InSync, 0);
+            let mut preview = file("Harbor.S02E01.srt", Proposal::InSync, 0);
             preview.cues[0].text = text.into();
             preview.cues[1].text = text.into();
-            let mut tags = [tag];
-            assign_languages(&mut tags, &[preview], targets, &[]);
-            tags[0]
+            let mut readings = [preview.reading(Path::new(VIDEO))];
+            assign_languages(&mut readings, &[preview], targets, &[]);
+            readings[0].name
         };
-        let both = [Target::Simplified, Target::English, Target::French];
+        let several = [Target::Simplified, Target::Japanese, Target::French];
         assert_eq!(
-            assigned("Close the door.", &both),
-            Hint::Tagged(Target::English)
+            assigned("Ferme la porte.", &several),
+            Hint::Tagged(Target::French)
         );
         assert_eq!(
-            assigned("把门关上。", &both),
-            Hint::Tagged(Target::Simplified)
+            assigned("東京都知事選挙に立候補する。", &several),
+            Hint::Tagged(Target::Japanese)
         );
-        assert_eq!(assigned("把门关上。", &[Target::English]), Hint::Other);
-        assert_eq!(assigned("문을 닫아.", &both), Hint::Other);
-        let bilingual = [Target::Bilingual];
-        assert_eq!(assigned("把门关上。", &bilingual), Hint::Other);
-        assert_eq!(
-            assigned("把门关上。\nClose the door.", &bilingual),
-            Hint::Tagged(Target::Bilingual)
-        );
-        // "Simplified or bilingual" takes it as second best.
-        assert_eq!(
-            assigned("把门关上。\nClose the door.", &[Target::PreferSimplified]),
-            Hint::Tagged(Target::Bilingual)
-        );
+        for text in ["把门关上。", "문을 닫아."] {
+            assert_eq!(assigned(text, &several), Hint::Other);
+        }
     }
 }

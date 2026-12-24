@@ -176,6 +176,8 @@ pub(super) enum Topic {
     Speed,
     Copy,
     Look,
+    /// Chinese was asked for in the first form and only found in the second.
+    Only(Target, Target),
     /// No subtitles in this language, and the user has not said whether they need them.
     Ask(Target),
     Missing(Target),
@@ -203,6 +205,12 @@ impl Topic {
                 if one { "file can" } else { "files can" }
             ),
             Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
+            Self::Only(asked, found) => format!(
+                "{n} {} only {}, not {}",
+                if one { "has" } else { "have" },
+                found.label(),
+                asked.label()
+            ),
             Self::Ask(_) => format!(
                 "{n} {} no {subtitles}. Do you need {}?",
                 if one { "has" } else { "have" },
@@ -293,6 +301,10 @@ impl Shelf {
             (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => {
                 x == y && self.topic(a) == self.topic(b)
             }
+            (
+                Problem::Result(x, one @ Verdict::Review(Doubt::Only { ready: true, .. })),
+                Problem::Result(y, two),
+            ) => (x, one) == (y, two),
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
                 let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
                 x == y
@@ -300,7 +312,7 @@ impl Shelf {
                     && !self.needs_own_look(b)
                     && taken(a) == taken(b)
                     && match (one, two) {
-                        (Change::Copy, Change::Copy) => true,
+                        (Change::Copy, Change::Copy) | (Change::Encode, Change::Encode) => true,
                         (Change::Shift(a), Change::Shift(b)) => {
                             a.signum() == b.signum() && (a - b).abs() <= 300
                         }
@@ -323,9 +335,13 @@ impl Shelf {
         self.outcome(case).is_some_and(|o| o.downloaded)
     }
 
-    /// The reader has to see the lines before saving: a download, or a guessed language.
+    /// The reader has to see the lines before answering: a download, a guessed language,
+    /// or a file that nobody asked for and that does not play yet.
     pub fn needs_own_look(&self, case: Case) -> bool {
-        self.outcome(case).is_some_and(|o| o.downloaded || o.guess)
+        let unready =
+            |o: &Outcome| matches!(o.verdict, Verdict::Review(Doubt::Only { ready: false, .. }));
+        self.outcome(case)
+            .is_some_and(|o| o.downloaded || o.guess || unready(o))
     }
 
     pub fn gaps(&self, case: Case) -> &[Gap] {
@@ -345,11 +361,14 @@ impl Shelf {
                     Some(_) => Topic::Missing(target),
                 }
             }
+            Problem::Result(target, Verdict::Review(Doubt::Only { found, .. })) => {
+                Topic::Only(target, found)
+            }
             Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Topic::Look,
             Problem::Result(_, Verdict::Fix(change)) => match change {
                 Change::Shift(_) => Topic::Shift,
                 Change::Speed { .. } => Topic::Speed,
-                Change::Copy => Topic::Copy,
+                Change::Copy | Change::Encode => Topic::Copy,
             },
         }
     }
@@ -493,7 +512,7 @@ impl Shelf {
         });
         let varied = shifts.clone().min() != shifts.max();
         match case.problem {
-            Problem::Result(_, verdict) => match verdict {
+            Problem::Result(target, verdict) => match verdict {
                 Verdict::Fix(Change::Shift(ms)) => format!(
                     "Subtitles appear {}{} {}.",
                     if varied { "about " } else { "" },
@@ -509,6 +528,10 @@ impl Shelf {
                 }
                 Verdict::Fix(Change::Copy) => {
                     "The subtitle is stored separately. Check it before copying without a shift.".into()
+                }
+                Verdict::Fix(Change::Encode) => {
+                    "The timing fits, but the file uses an older text format, so players may show the wrong characters. A new copy fixes that."
+                        .into()
                 }
                 Verdict::Missing => {
                     if matches!(self.topic(case), Topic::Ask(_)) {
@@ -526,6 +549,12 @@ impl Shelf {
                     Doubt::Timing => "Check the timing against the video before using this track.",
                     Doubt::ReadOnly => "This track is embedded, styled or lacks verified source text. Open the video to work with it.",
                     Doubt::Identity => "The file name doesn’t say clearly which title this is. Open the video to check it yourself.",
+                    Doubt::Script => "The text is too short or too mixed to tell which kind of Chinese it is. Read the lines before you use it.",
+                    Doubt::Only { found, ready } => {
+                        let rest = if ready { "" } else { ", and that file can’t be used as it is" };
+                        let (found, asked) = (found.label(), target.label());
+                        return format!("Only {found} was found, not {asked}{rest}.");
+                    }
                 }
                 .into(),
                 Verdict::Blocked => {
@@ -576,6 +605,8 @@ impl Shelf {
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice) if !outcome.name_taken => {
                 Save::BesideVideo
             }
+            // Players would keep showing the file that holds the name.
+            Verdict::Fix(Change::Encode) => Save::Alternate,
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut) => Save::Export,
             _ => return None,
         };
@@ -810,6 +841,8 @@ pub(super) fn brief(problem: Problem) -> String {
                 Doubt::Timing => "timing unclear",
                 Doubt::ReadOnly => "can’t save here",
                 Doubt::Identity => "unclear name",
+                Doubt::Script => "unclear kind of Chinese",
+                Doubt::Only { found, .. } => return format!("only in {}", found.label()),
             }
             .into(),
         },
@@ -825,6 +858,7 @@ pub(super) fn brief_change(change: Change) -> String {
         ),
         Change::Speed { .. } => "drifting".into(),
         Change::Copy => "copy as is".into(),
+        Change::Encode => "older text format".into(),
     }
 }
 

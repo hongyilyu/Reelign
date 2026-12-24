@@ -779,6 +779,26 @@ async fn isolated_line_edits_stay_visible_in_the_library_even_when_the_global_fi
 }
 
 #[test]
+fn downloads_in_older_encodings_keep_their_characters() -> Test {
+    let line = "你說什麼？我們還沒準備好，他們都在外面等你。";
+    let text = format!("1\n00:00:01,000 --> 00:00:02,000\n{line}\n");
+    for encoding in [encoding_rs::GBK, encoding_rs::BIG5] {
+        let bytes = encoding.encode(&text).0.into_owned();
+        let Outcome::Track(track) = Track::read("Film.srt", "42".into(), "zh-cn", bytes)? else {
+            panic!("missing track")
+        };
+        assert_eq!(track.text, text);
+        // The provider said Simplified.
+        assert_eq!(track.reading().rank(Target::Traditional), Some(0));
+        assert_eq!(track.reading().rank(Target::Simplified), None);
+    }
+    let french = encoding_rs::WINDOWS_1252.encode("1\n00:00:01,000 --> 00:00:02,000\nOù ?\n");
+    let read = Track::read("Film.srt", "42".into(), "fr", french.0.into_owned());
+    assert!(matches!(read, Err(Failure::InvalidResponse)));
+    Ok(())
+}
+
+#[test]
 fn a_region_or_role_does_not_hide_a_conflicting_provider_language() -> Test {
     for (tag, language, target) in [
         ("pt.BR", "pt", Target::Portuguese),

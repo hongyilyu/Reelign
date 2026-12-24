@@ -250,7 +250,12 @@ impl Library {
         self.send(Command::Publish(fixes), cx);
     }
 
-    fn leave(&mut self, questions: Vec<Question>, cx: &mut Context<Self>) {
+    pub(super) fn questions(&self, cases: &[Case]) -> Vec<Question> {
+        let ask = |&case: &Case| self.shelf.edition(case).question(case.problem.target());
+        cases.iter().map(ask).collect()
+    }
+
+    pub(super) fn leave(&mut self, questions: Vec<Question>, cx: &mut Context<Self>) {
         self.begin(Sent::Answer(Answer::Left(questions.clone())));
         self.send(Command::Leave(questions), cx);
     }

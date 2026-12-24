@@ -5664,6 +5664,7 @@ name = "reelign-app"
 version = "0.1.0"
 dependencies = [
  "dirs",
+ "encoding_rs",
  "httpdate",
  "laravel-rust",
  "reelign-core",

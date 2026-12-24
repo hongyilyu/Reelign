@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{Command, Doubt, EditionState, Error, Preview, Verdict, boot, catalog::execute};
 
+mod chinese;
 mod partial;
 
 async fn queue_pair(media: &std::path::Path) -> Result<i64, Error> {
@@ -988,6 +989,28 @@ async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() ->
         })
         .await?;
         assert_eq!(regular.items[0].editions[0].search_target, None);
+        // Another form of Chinese or an unclear one leaves the question open.
+        let only = Doubt::Only {
+            found: Target::Traditional,
+            ready: true,
+        };
+        for (verdict, allowed) in [
+            (Verdict::Review(only), true),
+            (Verdict::Review(Doubt::Script), true),
+            (Verdict::InSync, false),
+        ] {
+            let verdict = serde_json::to_string(&verdict)?;
+            db::query!(
+                "UPDATE editions SET state='done',
+                results=json_set({results}, '$[0].verdict', json({verdict})) WHERE id={first}"
+            )
+            .update()
+            .await?;
+            let ready = execute(Command::List).await?;
+            let edition = &ready.items[0].editions[0];
+            let searched = execute(search(edition, Target::English)).await;
+            assert_eq!(searched.is_ok(), allowed, "{verdict}");
+        }
         Ok(())
     })
     .await

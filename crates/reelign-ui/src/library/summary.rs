@@ -158,6 +158,7 @@ impl Library {
             Topic::Shift | Topic::Speed => "Fix",
             Topic::Copy if all => "Copy all",
             Topic::Copy => "Copy",
+            Topic::Only(..) => "Leave as is",
             Topic::Ask(_) => "Yes",
             Topic::Missing(_) | Topic::Blocked(_) => "Check again",
         };
@@ -182,6 +183,12 @@ impl Library {
             (Topic::Shift | Topic::Speed | Topic::Copy, Some(fixes)) => {
                 self.folder_action(button, cx, move |view, _, cx| {
                     view.publish(fixes.clone(), cx)
+                })
+            }
+            (Topic::Only(..), _) => {
+                let questions = self.questions(&cases);
+                self.action(button, cx, move |view, _, cx| {
+                    view.leave(questions.clone(), cx)
                 })
             }
             (Topic::Ask(_), _) => {

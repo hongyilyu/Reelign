@@ -6,7 +6,7 @@ use gpui::{
 };
 use reelign_app::{
     Change, Command, Doubt, Edition, Fix, Gap, Item, Outcome, Preview, Problem, Proposal, Save,
-    SavePreference, SaveState, Shared, Verdict,
+    SavePreference, SaveState, Shared, Target, Verdict,
 };
 
 use super::{
@@ -288,10 +288,15 @@ impl Library {
         }
         let guess = self.shelf.outcome(case).is_some_and(|o| o.guess);
         if guess {
-            let doubt = "The file could be in another of your languages. Read the lines first.";
+            let doubt = if case.problem.target().is_some_and(Target::chinese) {
+                "The text doesn’t show which kind of Chinese it is. Read the lines first."
+            } else {
+                "The file could be in another of your languages. Read the lines first."
+            };
             content = content.child(soft(doubt).mt_2());
         } else if matches!(case.problem, Problem::Result(_, Verdict::Missing)) {
-            let note = edition.results.iter().find(|r| r.guess).map(guess_note);
+            let other = |r: &&Outcome| r.guess && !r.target.chinese();
+            let note = edition.results.iter().find(other).map(guess_note);
             content = content.children(note.map(|note| soft(note).mt_2()));
         }
         let candidates = case
@@ -313,7 +318,10 @@ impl Library {
                     // The picture shows a shift, but not why a file without one needs a look.
                     let looks_fine = matches!(
                         case.problem,
-                        Problem::Result(_, Verdict::Review(Doubt::ReadOnly))
+                        Problem::Result(
+                            _,
+                            Verdict::Review(Doubt::ReadOnly | Doubt::Only { ready: false, .. })
+                        )
                     ) && file
                         .cues
                         .iter()
@@ -454,16 +462,13 @@ impl Library {
     ) -> Div {
         let edition = self.shelf.edition(case);
         let row = div().mt_5().flex().flex_wrap().items_center().gap_1();
-        let leave = |label| {
-            let questions: Vec<_> = decision
-                .cases
-                .iter()
-                .map(|&case| self.shelf.edition(case).question(case.problem.target()))
-                .collect();
-            self.action(quiet("leave", label), cx, move |view, _, cx| {
+        let accept = |button| {
+            let questions = self.questions(&decision.cases);
+            self.action(button, cx, move |view, _, cx| {
                 view.leave(questions.clone(), cx)
             })
         };
+        let leave = |label| accept(quiet("leave", label));
         let check = |button| {
             let cases = decision.cases.iter();
             let editions: Vec<_> = cases.map(|&case| self.shelf.edition(case).id).collect();
@@ -556,6 +561,27 @@ impl Library {
             }
             Problem::Result(_, verdict) => verdict,
         };
+        let open = || {
+            let path = edition.path.clone();
+            primary(ANSWER, "Open video")
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    window.focus(&view.focus, cx);
+                    view.read_video(path.clone(), cx);
+                    cx.notify();
+                }))
+        };
+        if let Verdict::Review(doubt @ (Doubt::Script | Doubt::Only { .. })) = verdict {
+            let row = if matches!(doubt, Doubt::Only { ready: false, .. }) {
+                row.child(open()).child(leave("Leave as is"))
+            } else {
+                // It plays already, so the only question is whether the text is welcome.
+                row.child(accept(primary(ANSWER, "Leave as is")))
+            };
+            return row
+                .when(online, |row| row.child(search(quiet("search", label))))
+                .child(check(quiet("check-again", "Check again")));
+        }
         let retry = |row: Div| {
             row.when(unreadable || failed && !online, |row| {
                 row.child(check(quiet("check-again", "Check again")))
@@ -569,14 +595,6 @@ impl Library {
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut)
         );
         if !savable {
-            let path = edition.path.clone();
-            let open = primary(ANSWER, "Open video")
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    window.focus(&view.focus, cx);
-                    view.read_video(path.clone(), cx);
-                    cx.notify();
-                }));
             let row = row
                 .when_some(self.disputed_candidate(case), |row, index| {
                     let name = file_name(edition);
@@ -589,7 +607,7 @@ impl Library {
                         },
                     ))
                 })
-                .child(open)
+                .child(open())
                 .child(leave("Leave as is"));
             return retry(row);
         }
@@ -613,8 +631,10 @@ impl Library {
         let answer = match (verdict, fixes.len()) {
             (Verdict::Review(Doubt::Choice), _) => "Use this file".into(),
             (Verdict::Review(_), _) => "Save a fixed copy".into(),
-            (Verdict::Fix(Change::Copy), 1) if shift == 0 => "Copy".into(),
-            (Verdict::Fix(Change::Copy), n) if shift == 0 => format!("Copy all {}", number(n)),
+            (Verdict::Fix(Change::Copy | Change::Encode), 1) if shift == 0 => "Copy".into(),
+            (Verdict::Fix(Change::Copy | Change::Encode), n) if shift == 0 => {
+                format!("Copy all {}", number(n))
+            }
             (_, 1) => "Fix".into(),
             (_, n) => format!("Fix all {}", number(n)),
         };
@@ -663,11 +683,19 @@ impl Library {
         let (_, fix) = fixes.first()?;
         let many = fixes.len() > 1;
         let destination = self.workflow()?.destination;
+        let (file, copy) = if many {
+            ("files already have", "copies go")
+        } else {
+            ("file already has", "copy goes")
+        };
         Some(match (fix.save, case.problem) {
             (_, Problem::Result(_, Verdict::Review(Doubt::Cut))) => {
                 "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
                     .into()
             }
+            (Save::Alternate, _) if destination != SavePreference::Alternate => format!(
+                "Your own {file} the name a player looks for, so the {copy} into the same folder under another name. Your files stay as they are."
+            ),
             (Save::Alternate, _) => {
                 "Keeps an alternate beside the subtitle or, for downloads, the video. \
                  An occupied name sends the copy to exports."
@@ -677,13 +705,7 @@ impl Library {
                 "Saves to Reelign’s exports folder as selected in Settings.".into()
             }
             (Save::Export, _) => format!(
-                "Your own {} the name a player looks for, so the fixed {} to Reelign’s exports folder.",
-                if many {
-                    "files already have"
-                } else {
-                    "file already has"
-                },
-                if many { "copies go" } else { "copy goes" },
+                "Your own {file} the name a player looks for, so the fixed {copy} to Reelign’s exports folder."
             ),
             _ if destination == SavePreference::Replace =>
                 "Saves a new file. To replace a saved copy with a backup, review it in the inspector.".into(),

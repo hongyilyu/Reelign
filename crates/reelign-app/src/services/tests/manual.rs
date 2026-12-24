@@ -311,13 +311,34 @@ async fn fresh_search_rechecks_selection_and_keeps_other_languages() -> Test {
 }
 
 #[test]
+fn an_earlier_download_is_kept_for_the_language_of_its_text() -> Test {
+    let text = "1\n00:00:01,000 --> 00:00:02,000\n你說什麼？我們還沒準備好。\n";
+    let track = Track::read("Film.srt", "1".into(), "zh-cn", text.into());
+    for (language, kept) in [(Target::Traditional, true), (Target::Simplified, false)] {
+        let mut report = Report::default();
+        report.record(Source::SubDl, "zh-cn", track.clone());
+        report.carry_tracks(|reading| reading.rank(language).is_some());
+        assert_eq!(report.downloaded(), kept, "{language:?}");
+    }
+    // A new answer to a request for Simplified does not replace a Traditional text.
+    let mut report = Report::default();
+    report.record(Source::SubDl, "zh-cn", track);
+    report.carry_tracks(|_| true);
+    report.drop_replaced(|reading| reading.rank(Target::Simplified).is_some());
+    assert!(report.downloaded());
+    report.drop_replaced(|reading| reading.rank(Target::Traditional).is_some());
+    assert!(!report.downloaded());
+    Ok(())
+}
+
+#[test]
 fn shared_provider_codes_retain_text_without_claiming_a_fresh_lookup() -> Test {
     let mut report = Report::default();
     let source = Source::SubDl;
     let track = |name, id: &str| Track::read(name, id.into(), "zh-cn", SRT.as_bytes().to_vec());
     report.record(source, "zh-cn", track("Film.zh-cn.srt", "1"));
     assert!(report.reusable(source, "zh-cn"));
-    report.carry_tracks(|hint| hint == Hint::Tagged(Target::Simplified));
+    report.carry_tracks(|reading| reading.name == Hint::Tagged(Target::Simplified));
     let mut report: Report = serde_json::from_slice(&serde_json::to_vec(&report)?)?;
     assert!(!report.reusable(source, "zh-cn"));
     report.record(source, "zh-cn", Err(Failure::Throttled(http::now() + 600)));

@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 dirs = "6"
+encoding_rs = "0.8"
 laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite"] }
 reelign-core.workspace = true
 serde = { version = "1", features = ["derive"] }

@@ -1,5 +1,6 @@
 mod combined;
 mod downloads;
+mod encoding;
 mod evaluation;
 mod plex_refresh;
 use crate::export::time;
@@ -47,6 +48,15 @@ impl Fixture {
         })
     }
 
+    fn rename(&mut self, language: &str, bytes: &[u8]) -> io::Result<()> {
+        let name = format!("Film (2025).{language}.srt");
+        let path = self.source.with_file_name(name);
+        fs::rename(&self.source, &path)?;
+        fs::write(&path, bytes)?;
+        self.source = path;
+        Ok(())
+    }
+
     fn preview(&self, proposal: Proposal) -> Preview {
         Preview {
             source: self.source.display().to_string(),
@@ -56,11 +66,13 @@ impl Fixture {
             approval: None,
             cues: vec![Line {
                 original: 2000..3000,
-                proposed: Some(if proposal == Proposal::Unchanged {
-                    2000..3000
-                } else {
-                    1000..2000
-                }),
+                proposed: Some(
+                    if matches!(proposal, Proposal::Unchanged | Proposal::Encoded) {
+                        2000..3000
+                    } else {
+                        1000..2000
+                    },
+                ),
                 text: "<i>Keep me</i>\n你好".into(),
             }],
         }
@@ -571,15 +583,21 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let mut f = Fixture::new().await?;
-        let chinese = f.source.with_file_name("Film (2025).zh.srt");
-        fs::rename(&f.source, &chinese)?;
-        f.source = chinese;
+        // Two characters could belong to any form of Chinese.
+        let short = |text: &str| {
+            text.replace("<i>Keep me</i>\r\n", "")
+                .replace("<i>Keep me</i>\n", "")
+        };
+        f.rename("zh", short(ORIGINAL).as_bytes())?;
         execute(Command::Targets(vec![
             Target::Simplified,
             Target::Bilingual,
         ]))
         .await?;
-        let approval = f.approve(Proposal::Offset).await?;
+        let mut preview = f.preview(Proposal::Offset);
+        preview.cues[0].text = "你好".into();
+        let approval = f.check(&[preview]).await?[0].approval;
+        let approval = approval.ok_or(Error::Invalid("Expected an actionable preview"))?;
         let choose = |target, save| {
             Command::Publish(vec![Fix {
                 approval,
@@ -597,8 +615,8 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
         assert_ne!(local.path, dest);
         let name = local.path.file_name().and_then(OsStr::to_str);
         assert!(name.is_some_and(|n| n.starts_with("Film (2025) ") && n.ends_with(".zh.srt")));
-        assert_eq!(fs::read_to_string(&local.path)?, RETIMED);
-        assert_eq!(fs::read_to_string(dest)?, RETIMED);
+        assert_eq!(fs::read_to_string(&local.path)?, short(RETIMED));
+        assert_eq!(fs::read_to_string(dest)?, short(RETIMED));
         Ok(())
     })
     .await

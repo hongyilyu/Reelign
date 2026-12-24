@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs::File,
     io::{self, Read},
@@ -9,7 +10,10 @@ use std::{
 };
 
 use super::{Alignment, Cue, Fit, ReviewReason, discovery::Name, review::Guide};
-use crate::services::{Failure, Outcome, Report};
+use crate::{
+    services::{Failure, Outcome, Report},
+    text::{Decoded, decode},
+};
 use reelign_core::{SpeechFit, SpeechTrack};
 
 #[cfg(test)]
@@ -111,6 +115,8 @@ pub struct Assessment {
     pub cues: Vec<Cue>,
     /// Read-only ASS/SSA script, including styles, comments and event metadata.
     pub script: Option<String>,
+    /// Players may show the wrong characters until the text is saved as UTF-8.
+    pub needs_utf8: bool,
     /// Optional human-only adjustments, separate from automatic timing.
     pub review: Option<crate::Review>,
 }
@@ -163,14 +169,9 @@ pub(super) fn from_speech(
         }
         let result = bytes
             .and_then(|bytes| parse(&path, &bytes, &mut remaining).map_err(|e| e.to_string()))
-            .map(|Parsed { cues, script }| {
-                let timing = assess(&timings(&cues));
-                Assessment {
-                    timing,
-                    cues,
-                    script,
-                    review: None,
-                }
+            .map(|parsed| {
+                let timing = assess(&timings(&parsed.cues));
+                parsed.assessed(timing)
             });
         batch.candidates.push(Candidate {
             path,
@@ -285,21 +286,14 @@ fn compare_files(
     for path in paths {
         let result = match open_subtitle(&path) {
             Ok((_, id)) if !seen_files.insert(id) => continue,
-            Ok((file, _)) => {
-                read_subtitle(&path, file, remaining).map(|Parsed { cues, script }| {
-                    let timing = if name.conflicts(&Name::parse(&path)) {
-                        Err(ReviewReason::EpisodeMismatch)
-                    } else {
-                        assess(&timings(&cues))
-                    };
-                    Assessment {
-                        timing,
-                        cues,
-                        script,
-                        review: None,
-                    }
-                })
-            }
+            Ok((file, _)) => read_subtitle(&path, file, remaining).map(|parsed| {
+                let timing = if name.conflicts(&Name::parse(&path)) {
+                    Err(ReviewReason::EpisodeMismatch)
+                } else {
+                    assess(&timings(&parsed.cues))
+                };
+                parsed.assessed(timing)
+            }),
             Err(err) => Err(err),
         };
         candidates.push(Candidate {
@@ -354,6 +348,19 @@ fn open_subtitle(path: &Path) -> io::Result<(File, (u64, u64))> {
 struct Parsed {
     pub cues: Vec<Cue>,
     pub script: Option<String>,
+    pub needs_utf8: bool,
+}
+
+impl Parsed {
+    fn assessed(self, timing: Result<Evidence, ReviewReason>) -> Assessment {
+        Assessment {
+            timing,
+            cues: self.cues,
+            script: self.script,
+            needs_utf8: self.needs_utf8,
+            review: None,
+        }
+    }
 }
 
 fn read_subtitle(path: &Path, file: File, remaining: &mut u64) -> io::Result<Parsed> {
@@ -363,29 +370,8 @@ fn read_subtitle(path: &Path, file: File, remaining: &mut u64) -> io::Result<Par
     parse(path, &input, remaining)
 }
 
-fn decode_script(input: &[u8]) -> io::Result<String> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Expected a UTF-8 or BOM-marked UTF-16 script",
-        )
-    };
-    let decode = match input {
-        [0xff, 0xfe, ..] => u16::from_le_bytes,
-        [0xfe, 0xff, ..] => u16::from_be_bytes,
-        _ => {
-            return str::from_utf8(input)
-                .map(str::to_owned)
-                .map_err(|_| invalid());
-        }
-    };
-    let (words, remainder) = input.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err(invalid());
-    }
-    char::decode_utf16(words.iter().copied().map(decode))
-        .collect::<Result<String, _>>()
-        .map_err(|_| invalid())
+fn invalid(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, err)
 }
 
 fn parse(path: &Path, input: &[u8], remaining: &mut u64) -> io::Result<Parsed> {
@@ -402,24 +388,22 @@ fn parse(path: &Path, input: &[u8], remaining: &mut u64) -> io::Result<Parsed> {
             COMPARISON_LIMIT / MIB
         )));
     }
-    let parsed = if crate::discovery::styled(path) {
-        let text = decode_script(input)?;
-        let mut cues = reelign_core::parse_ass(&text)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let Decoded { text, legacy } =
+        decode(input).ok_or_else(|| invalid("Unknown text encoding. Save it as UTF-8 first"))?;
+    let styled = crate::discovery::styled(path);
+    let cues = if styled {
+        let mut cues = reelign_core::parse_ass(&text).map_err(invalid)?;
         // Scripts often group signs or speakers. Players go by time alone.
         cues.sort_by_key(|cue| cue.timing.start);
-        Parsed {
-            cues,
-            script: Some(text),
-        }
+        cues
     } else {
-        let text = str::from_utf8(input)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Expected a UTF-8 subtitle"))?;
-        Parsed {
-            cues: reelign_core::parse_srt(text)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
-            script: None,
-        }
+        reelign_core::parse_srt(&text).map_err(invalid)?
+    };
+    let parsed = Parsed {
+        cues,
+        // Players know a UTF-16 script by its mark.
+        needs_utf8: legacy || !styled && matches!(text, Cow::Owned(_)),
+        script: styled.then(|| text.into_owned()),
     };
     *remaining -= bytes;
     Ok(parsed)
@@ -555,15 +539,8 @@ impl Comparison {
                 report.attempts[index].result = Err(Failure::InvalidResponse);
                 continue;
             };
-            let mut assessment = Assessment {
-                timing: analysis
-                    .track
-                    .assess(&timings(&parsed.cues))
-                    .map(Evidence::Speech),
-                cues: parsed.cues,
-                script: parsed.script,
-                review: None,
-            };
+            let timing = analysis.track.assess(&timings(&parsed.cues));
+            let mut assessment = parsed.assessed(timing.map(Evidence::Speech));
             analysis.prepare_review(&mut assessment);
             self.candidates.push(Candidate {
                 path,

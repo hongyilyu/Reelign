@@ -392,12 +392,20 @@ mod tests {
             "ja_JP",
             "Chinese (Simplified)",
             "Chinese (Traditional)",
+            "双语",
+            "雙語",
+            "简英",
+            "繁英",
+            "中英双语",
+            "简体&英文",
+            "繁體.英文",
+            "zh.双语",
         ] {
             let path = dir.path().join(format!("Film.{tag}.srt"));
             fs::write(&path, [])?;
             expected.push(path);
         }
-        for tag in ["II.zh", "2.en", "419", "en.2"] {
+        for tag in ["II.zh", "2.en", "419", "en.2", "外传.双语"] {
             fs::write(dir.path().join(format!("Film.{tag}.srt")), [])?;
         }
         expected.sort();

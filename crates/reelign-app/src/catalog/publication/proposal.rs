@@ -1,6 +1,6 @@
 use super::{Error, Preview, Proposal, Provenance, Target};
 use crate::catalog::targets::{Hint, local_name};
-use crate::{comparison::FILE_LIMIT, export::time};
+use crate::{comparison::FILE_LIMIT, export::time, text::decode};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -62,33 +62,28 @@ impl Preview {
 
     /// A configured target may still be inconsistent with this particular candidate.
     pub fn supports_target(&self, video: &Path, target: Target) -> bool {
-        let matches_tag = |tag| {
-            tag == target
-                || (target == Target::PreferSimplified
-                    && matches!(tag, Target::Simplified | Target::Bilingual))
-        };
-        let hint = self.origin.hint(video);
-        let local = self.origin.path();
-        if local.is_some_and(|path| !local_name(video, path, hint)) {
-            return false;
-        }
-        match hint {
-            Hint::Tagged(tag) => matches_tag(tag),
-            Hint::Chinese => matches!(
-                target,
-                Target::Simplified
-                    | Target::Traditional
-                    | Target::PreferSimplified
-                    | Target::Bilingual
-            ),
-            Hint::Unknown => local.is_some(),
-            Hint::Forced | Hint::Other => false,
-        }
+        !self.supported(video, &[target]).is_empty()
     }
 
-    /// A filename hint can prompt the reviewer but cannot authorize a save.
+    /// The targets this candidate can be saved for, after reading its text once.
+    pub fn supported(&self, video: &Path, targets: &[Target]) -> Vec<Target> {
+        let reading = self.reading(video);
+        let local = self
+            .origin
+            .path()
+            .is_some_and(|path| local_name(video, path, reading.name));
+        if !local && !self.downloaded() {
+            return vec![];
+        }
+        let supports = |&target: &Target| {
+            reading.rank(target).is_some() && (local || reading.hint(target) != Hint::Unknown)
+        };
+        targets.iter().copied().filter(supports).collect()
+    }
+
+    /// The language can prompt the reviewer but cannot authorize a save.
     pub fn tagged_for(&self, video: &Path, target: Target) -> bool {
-        self.origin.hint(video) == Hint::Tagged(target)
+        self.reading(video).hint(target) == Hint::Tagged(target)
     }
 
     /// Move every proposed time by the reviewer's adjustment.
@@ -109,7 +104,7 @@ impl Preview {
         {
             *range = shifted(range.start)?..shifted(range.end)?;
         }
-        if self.proposal == Proposal::Unchanged {
+        if matches!(self.proposal, Proposal::Unchanged | Proposal::Encoded) {
             self.proposal = Proposal::Offset;
         }
         Ok(())
@@ -124,10 +119,9 @@ impl Preview {
 
 pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
     let original = file.origin.original()?;
-    let cues = str::from_utf8(&original)
-        .ok()
-        .and_then(|text| reelign_core::parse_srt(text).ok())
-        .ok_or(Error::Invalid("Cannot read the inspected source."))?;
+    let unreadable = || Error::Invalid("Cannot read the inspected source.");
+    let source = decode(&original).ok_or_else(unreadable)?;
+    let cues = reelign_core::parse_srt(&source.text).map_err(|_| unreadable())?;
     if cues.len() != file.cues.len()
         || cues
             .iter()
@@ -137,8 +131,8 @@ pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
         return Err(Error::Invalid("Source cues changed. Recheck the edition."));
     }
     let mut bytes = Vec::new();
-    if file.proposal == Proposal::Unchanged {
-        bytes = original;
+    if matches!(file.proposal, Proposal::Unchanged | Proposal::Encoded) {
+        bytes = source.text.into_owned().into_bytes();
     } else {
         for (index, cue) in file.cues.iter().enumerate() {
             let range = cue

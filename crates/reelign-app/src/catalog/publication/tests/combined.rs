@@ -193,6 +193,7 @@ fn display_names_without_a_verified_download_cannot_produce_a_library_copy()
                 },
                 cues: reelign_core::parse_srt(ORIGINAL)?,
                 script: styled.then(|| "Dialogue: {\\p1}m 0 0 l 1 1".into()),
+                needs_utf8: false,
                 review: None,
             }),
         });
@@ -283,6 +284,7 @@ fn actual_episode_conflicts_and_disagreeing_image_guides_are_inspection_only()
                 timing: Err(ReviewReason::SpeechMismatch),
                 cues: cues.clone(),
                 script: None,
+                needs_utf8: false,
                 review: Some(review),
             }),
         });
@@ -328,6 +330,7 @@ fn a_check_records_language_identity_and_a_taken_name() -> Result<(), Box<dyn st
                 )
                 .map_err(|e| e.to_string())?,
                 script: None,
+                needs_utf8: false,
                 review: None,
             }),
         });
@@ -381,6 +384,7 @@ fn incomplete_maps_are_inspection_only() -> Result<(), Box<dyn std::error::Error
                 })),
                 cues: reelign_core::parse_srt(ORIGINAL)?,
                 script: None,
+                needs_utf8: false,
                 review: None,
             }),
         });
@@ -426,6 +430,7 @@ async fn a_checked_fix_saves_the_file_it_was_measured_on() -> Result<(), Error> 
                 })),
                 cues: cues.clone(),
                 script: None,
+                needs_utf8: false,
                 review: None,
             }),
         };
@@ -507,6 +512,7 @@ fn unchanged_timing_only_needs_a_copy_for_external_text() -> Result<(), Box<dyn 
                 })),
                 cues: reelign_core::parse_srt(ORIGINAL)?,
                 script: None,
+                needs_utf8: false,
                 review: None,
             }),
         });
@@ -554,6 +560,7 @@ fn disputed_boundary_is_a_review_only_above_the_limit_or_when_unpaired()
                 })),
                 cues: reelign_core::parse_srt(ORIGINAL)?,
                 script: None,
+                needs_utf8: false,
                 review: None,
             }),
         });
@@ -598,6 +605,7 @@ fn an_identical_shifted_stream_or_conflicting_hit_cannot_absorb_a_download()
         })),
         cues: reelign_core::parse_srt(ORIGINAL)?,
         script: None,
+        needs_utf8: false,
         review: None,
     };
     batch.candidates.push(Candidate {
@@ -729,6 +737,7 @@ fn equivalent_download_keeps_the_playable_or_writable_local_file()
                         })),
                         cues: reelign_core::parse_srt(&track.text)?,
                         script: None,
+                        needs_utf8: false,
                         review: None,
                     }),
                 });
@@ -808,6 +817,7 @@ fn timed_ass_download_is_inspectable_without_displacing_an_untagged_local()
             })),
             cues: reelign_core::parse_ass(script)?,
             script: Some(script.into()),
+            needs_utf8: false,
             review: None,
         };
         batch.candidates.push(Candidate {

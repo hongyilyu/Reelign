@@ -1,0 +1,328 @@
+//! Requests for Chinese go by what a file says, not by what it is called.
+
+use super::partial::{
+    FITS, FIX, LATE, VIDEO, assessment, check, failed, file, script, unreadable, verdicts,
+};
+use super::*;
+use crate::{
+    Alignment, Assessment, Candidate, Change, Origin,
+    services::{Outcome as Found, Report, Source, Track},
+};
+use Target::*;
+use Verdict::{Blocked, InSync, Missing};
+use std::path::Path;
+
+const SIMPLIFIED: &str = "你说什么？我们还没准备好。";
+const TRADITIONAL: &str = "你說什麼？我們還沒準備好。";
+const BOTH: &str = "你说什么？我们还没准备好。\nWhat did you say? We are not ready yet.";
+const UNCLEAR: &str = "你好。";
+const JAPANESE: &str = "東京都知事選挙に立候補する。";
+
+fn written(suffix: &str, alignment: Alignment, text: &str) -> Candidate {
+    file(suffix, Ok(assessment(alignment, text)))
+}
+
+fn only(found: Target) -> Verdict {
+    Verdict::Review(Doubt::Only { found, ready: true })
+}
+
+/// Found in another form, and late, out of reach or in an older encoding as well.
+fn unready(found: Target) -> Verdict {
+    Verdict::Review(Doubt::Only {
+        found,
+        ready: false,
+    })
+}
+
+const UNSURE: Verdict = Verdict::Review(Doubt::Script);
+
+#[test]
+fn the_text_of_a_file_decides_which_chinese_request_it_answers() -> Result<(), String> {
+    for (suffix, text, target, expected) in [
+        ("zh.srt", SIMPLIFIED, Simplified, InSync),
+        ("zh.srt", TRADITIONAL, Simplified, only(Traditional)),
+        ("zh.srt", SIMPLIFIED, Traditional, only(Simplified)),
+        ("zh.srt", TRADITIONAL, Traditional, InSync),
+        ("zh.srt", TRADITIONAL, PreferSimplified, only(Traditional)),
+        // Neither an explicit name nor a missing one changes what the file says.
+        ("chs.srt", TRADITIONAL, Simplified, only(Traditional)),
+        ("cht.srt", TRADITIONAL, Simplified, only(Traditional)),
+        ("cht.srt", SIMPLIFIED, Simplified, InSync),
+        ("srt", TRADITIONAL, Simplified, only(Traditional)),
+        ("srt", TRADITIONAL, Traditional, InSync),
+        ("chs.srt", BOTH, Bilingual, InSync),
+        ("en.srt", BOTH, Bilingual, InSync),
+        ("srt", BOTH, Bilingual, InSync),
+        ("chs.srt", BOTH, PreferSimplified, InSync),
+        ("chs.srt", BOTH, Simplified, only(Bilingual)),
+        ("zh.en.srt", SIMPLIFIED, Bilingual, only(Simplified)),
+        ("双语.srt", TRADITIONAL, Bilingual, only(Traditional)),
+        // A look settles what a few characters cannot.
+        ("zh.srt", UNCLEAR, Simplified, UNSURE),
+        ("chs.srt", UNCLEAR, Simplified, UNSURE),
+        ("zh.srt", UNCLEAR, Bilingual, UNSURE),
+        ("srt", UNCLEAR, Traditional, UNSURE),
+        ("chs.srt", "Close the door.", Simplified, Missing),
+        ("chs.srt", JAPANESE, Simplified, Missing),
+    ] {
+        let checked = check(
+            vec![written(suffix, FITS, text)],
+            &[target],
+            Report::default(),
+        )?;
+        let name = format!("{suffix} {target:?} {text}");
+        assert_eq!(verdicts(&checked), [expected], "{name}");
+        let shown = expected != Missing;
+        assert_eq!(checked.results[0].files.len(), usize::from(shown), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn other_languages_still_go_by_the_name() -> Result<(), String> {
+    for (suffix, text, target, expected) in [
+        ("en.srt", BOTH, English, InSync),
+        ("en.srt", SIMPLIFIED, English, InSync),
+        ("chs.srt", BOTH, English, Missing),
+        ("zh.en.srt", BOTH, English, Missing),
+        ("srt", TRADITIONAL, English, Missing),
+        ("ja.srt", JAPANESE, Japanese, InSync),
+        ("ja.srt", TRADITIONAL, Japanese, InSync),
+        ("ja.srt", TRADITIONAL, Traditional, Missing),
+        ("srt", JAPANESE, Japanese, InSync),
+        ("srt", JAPANESE, Traditional, Missing),
+        ("fr.srt", "Fermez la porte.", French, InSync),
+        ("srt", "문을 닫아.", Korean, InSync),
+    ] {
+        let checked = check(
+            vec![written(suffix, FITS, text)],
+            &[target],
+            Report::default(),
+        )?;
+        assert_eq!(verdicts(&checked), [expected], "{suffix} {target:?} {text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn another_form_is_only_mentioned_if_nothing_else_answers_for_it() -> Result<(), String> {
+    let traditional = |alignment| written("zh.srt", alignment, TRADITIONAL);
+    let simplified = |alignment| written("chs.srt", alignment, SIMPLIFIED);
+    for (files, targets, expected) in [
+        (
+            vec![traditional(FITS)],
+            &[Simplified, Traditional][..],
+            &[Missing, InSync][..],
+        ),
+        (
+            vec![traditional(FITS), simplified(LATE)],
+            &[Simplified],
+            &[FIX],
+        ),
+        // Accepting it as it is would leave the title out of time.
+        (
+            vec![traditional(LATE)],
+            &[Simplified],
+            &[unready(Traditional)],
+        ),
+        // The one that plays today counts, wherever it is in the list.
+        (
+            vec![written("cht.srt", LATE, TRADITIONAL), traditional(FITS)],
+            &[Simplified],
+            &[only(Traditional)],
+        ),
+    ] {
+        let checked = check(files, targets, Report::default())?;
+        assert_eq!(verdicts(&checked), expected);
+    }
+    let files = vec![written("cht.srt", LATE, TRADITIONAL), traditional(FITS)];
+    let checked = check(files, &[Simplified], Report::default())?;
+    assert_eq!(checked.results[0].files, [1, 0]);
+    Ok(())
+}
+
+#[test]
+fn what_was_found_stays_visible_next_to_what_failed() -> Result<(), String> {
+    let mut listed = Report::default();
+    listed.record(Source::PlexSearch, "zh", Ok(Found::Listings(3)));
+    let traditional = || written("zh.srt", FITS, TRADITIONAL);
+    for (files, report, gaps) in [
+        // An unreadable file could hold any form, whatever it is called.
+        (
+            vec![traditional(), unreadable("cht.srt")],
+            Report::default(),
+            1,
+        ),
+        (
+            vec![traditional(), unreadable("en.srt")],
+            Report::default(),
+            0,
+        ),
+        (
+            vec![traditional()],
+            failed(&[(Source::OpenSubtitles, "zh-cn")]),
+            1,
+        ),
+        (vec![traditional()], listed, 0),
+    ] {
+        let checked = check(files, &[Simplified], report)?;
+        assert_eq!(verdicts(&checked), [only(Traditional)]);
+        assert_eq!(checked.results[0].gaps.len(), gaps);
+    }
+    let checked = check(vec![unreadable("chs.srt")], &[Bilingual], Report::default())?;
+    assert_eq!(verdicts(&checked), [Blocked]);
+    Ok(())
+}
+
+#[test]
+fn simplified_or_bilingual_takes_whichever_is_usable() -> Result<(), String> {
+    let both = |alignment| written("chs&eng.srt", alignment, BOTH);
+    let simplified = |alignment| written("chs.srt", alignment, SIMPLIFIED);
+    let unusable = || {
+        let mut file = simplified(FITS);
+        if let Ok(a) = &mut file.result {
+            a.timing = Err(crate::ReviewReason::SpeechMismatch);
+        }
+        file
+    };
+    let doubt = Verdict::Review(Doubt::Timing);
+    for (files, target, expected, best) in [
+        (vec![unusable(), both(FITS)], PreferSimplified, InSync, 1),
+        (vec![unusable(), both(LATE)], PreferSimplified, FIX, 1),
+        (vec![unusable(), both(FITS)], Simplified, doubt, 0),
+        (vec![unusable()], PreferSimplified, doubt, 0),
+        // A title that plays what was asked for needs no decision.
+        (
+            vec![simplified(LATE), both(FITS)],
+            PreferSimplified,
+            InSync,
+            1,
+        ),
+        // Otherwise Simplified comes first.
+        (vec![both(LATE), simplified(LATE)], PreferSimplified, FIX, 1),
+        (
+            vec![both(FITS), simplified(FITS)],
+            PreferSimplified,
+            InSync,
+            1,
+        ),
+    ] {
+        let checked = check(files, &[target], Report::default())?;
+        assert_eq!(verdicts(&checked), [expected]);
+        assert_eq!(checked.results[0].files, [best]);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unclear_text_can_be_fixed_once_the_reader_has_seen_it() -> Result<(), String> {
+    let checked = check(
+        vec![written("zh.srt", LATE, UNCLEAR)],
+        &[Simplified],
+        Report::default(),
+    )?;
+    assert_eq!(verdicts(&checked), [FIX]);
+    assert!(checked.results[0].guess);
+    let checked = check(
+        vec![written("zh.srt", LATE, SIMPLIFIED)],
+        &[Simplified],
+        Report::default(),
+    )?;
+    assert!(!checked.results[0].guess);
+    Ok(())
+}
+
+#[test]
+fn a_name_that_agrees_with_the_text_decides_between_two_fixes() -> Result<(), String> {
+    let earlier = Alignment::Offset(-900);
+    for (other, expected, files) in [
+        ("srt", FIX, vec![1]),
+        ("zh.srt", FIX, vec![1]),
+        ("chs.sdh.srt", Verdict::Review(Doubt::Choice), vec![0, 1]),
+    ] {
+        let candidates = vec![
+            written(other, earlier, SIMPLIFIED),
+            written("chs.srt", LATE, SIMPLIFIED),
+        ];
+        let checked = check(candidates, &[Simplified], Report::default())?;
+        assert_eq!(verdicts(&checked), [expected], "{other}");
+        assert_eq!(checked.results[0].files, files, "{other}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_in_an_older_encoding_still_needs_a_copy_that_players_can_show() -> Result<(), String> {
+    let legacy = |suffix, mut assessment: Assessment| {
+        assessment.needs_utf8 = true;
+        file(suffix, Ok(assessment))
+    };
+    let srt = |alignment| legacy("chs.srt", assessment(alignment, SIMPLIFIED));
+    for (candidate, expected) in [
+        (srt(FITS), Verdict::Fix(Change::Encode)),
+        (srt(LATE), FIX),
+        (
+            legacy("chs.ass", script(FITS)),
+            Verdict::Review(Doubt::ReadOnly),
+        ),
+    ] {
+        let checked = check(vec![candidate], &[Simplified], Report::default())?;
+        assert_eq!(verdicts(&checked), [expected]);
+        let explained = checked.previews[0].detail.contains("UTF-8");
+        assert_eq!(explained, expected != FIX);
+    }
+    Ok(())
+}
+
+fn download(
+    extension: &str,
+    language: &str,
+    alignment: Alignment,
+    text: &str,
+) -> (Candidate, Report) {
+    let track = Track {
+        id: "7".into(),
+        language: language.into(),
+        extension: extension.into(),
+        bilingual: false,
+        language_conflict: false,
+        text: format!("1\n00:00:02,000 --> 00:00:03,000\n{text}\n"),
+    };
+    let mut report = Report::default();
+    report.record(Source::SubDl, language, Ok(Found::Track(track)));
+    let candidate = Candidate {
+        origin: Origin::Download(0),
+        ..written(&format!("{language}.{extension}"), alignment, text)
+    };
+    (candidate, report)
+}
+
+#[test]
+fn a_download_answers_for_its_text() -> Result<(), String> {
+    for (extension, text, target, expected) in [
+        ("srt", SIMPLIFIED, Simplified, FIX),
+        ("srt", BOTH, Bilingual, FIX),
+        ("srt", TRADITIONAL, Traditional, FIX),
+        ("srt", TRADITIONAL, Simplified, unready(Traditional)),
+        ("ass", TRADITIONAL, Simplified, unready(Traditional)),
+    ] {
+        let (file, report) = download(extension, "zh-cn", LATE, text);
+        let checked = check(vec![file], &[target], report)?;
+        assert_eq!(verdicts(&checked), [expected], "{extension} {target:?}");
+        let useful = checked.previews[0].supports_target(Path::new(VIDEO), target);
+        assert_eq!(useful, expected == FIX);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrong_provider_label_does_not_rename_a_chinese_file() -> Result<(), String> {
+    let (copy, report) = download("srt", "en", FITS, SIMPLIFIED);
+    let files = vec![written("srt", FITS, SIMPLIFIED), copy];
+    let checked = check(files, &[English, Simplified], report)?;
+    // The provider calls its own copy English, which still needs a look before saving.
+    assert_eq!(checked.results[0].files, [1]);
+    assert_eq!(checked.results[1].verdict, InSync);
+    assert_eq!(checked.results[1].files, [0]);
+    Ok(())
+}

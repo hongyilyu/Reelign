@@ -314,6 +314,7 @@ async fn evaluate(
             cues,
             timing,
             script: None,
+            needs_utf8: false,
             review: None,
         }),
     });

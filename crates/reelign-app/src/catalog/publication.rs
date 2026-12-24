@@ -41,6 +41,8 @@ pub enum Proposal {
     InSync,
     /// Copy the external candidate byte for byte.
     Unchanged,
+    /// Copy the text of the external candidate, times included, as UTF-8.
+    Encoded,
     /// Change every cue by the same delay.
     Offset,
     /// Correct a constant speed difference.

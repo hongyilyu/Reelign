@@ -7,6 +7,7 @@ mod comparison;
 mod discovery;
 mod review;
 mod services;
+mod text;
 pub use reelign_core::Section;
 pub use review::Review;
 mod export;
