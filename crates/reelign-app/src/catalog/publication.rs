@@ -632,6 +632,33 @@ pub(super) async fn note_names(
     Ok(noted.await.map_err(io::Error::other)?)
 }
 
+/// A promised name can be gone by the time of a scan. A second video may claim it now.
+pub(super) async fn refresh_names(root_id: i64, root: &Path) -> Result<(), Error> {
+    for row in db::query!(
+        "SELECT id, path, generation, results FROM editions
+        WHERE root_id = {root_id} AND unavailable = 0 AND state = 'done'
+        AND EXISTS (SELECT 1 FROM json_each(results)
+            WHERE value ->> '$.verdict.Fix' IS NOT NULL OR value ->> '$.verdict.Review' = 'Choice')"
+    )
+    .select()
+    .await?
+    {
+        let (id, generation) = (row.try_get("id")?, row.try_get::<i64>("generation")?);
+        let video = path(row.try_get("path")?);
+        let results = serde_json::from_str(&row.try_get::<String>("results")?)?;
+        let results = note_names(id, root.to_owned(), video, results).await?;
+        let results = serde_json::to_string(&results)?;
+        // A check that began meanwhile has another generation.
+        db::query!(
+            "UPDATE editions SET results = {results}
+            WHERE id = {id} AND generation = {generation} AND state = 'done'"
+        )
+        .update()
+        .await?;
+    }
+    Ok(())
+}
+
 /// Saved copies are not candidates, so a deleted one would settle its title forever.
 /// A deleted replacement still has a backup that Undo can restore.
 pub(super) async fn release_deleted(root: i64) -> Result<(), Error> {

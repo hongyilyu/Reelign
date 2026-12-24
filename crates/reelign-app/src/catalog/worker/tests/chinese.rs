@@ -179,6 +179,14 @@ fn a_name_without_a_language_leaves_it_to_the_text_or_the_reader() -> Result<(),
         // It is clear that this is not English, but one that plays already stays as it was.
         ("YYeTs.srt", SPANISH_TALK, LATE, &[English], Missing, false),
         ("YYeTs.srt", SPANISH_TALK, FITS, &[English], InSync, false),
+        (
+            "YYeTs.srt",
+            SPANISH_TALK,
+            FITS,
+            &[Spanish, English],
+            InSync,
+            false,
+        ),
         ("YYeTs.srt", RUSSIAN_TALK, LATE, &[English], Missing, false),
         ("YYeTs.srt", RUSSIAN_TALK, FITS, &[English], InSync, false),
         ("srt", RUSSIAN_TALK, LATE, &[English], Missing, false),
@@ -210,6 +218,12 @@ fn a_name_without_a_language_leaves_it_to_the_text_or_the_reader() -> Result<(),
         assert_eq!((result.verdict, result.guess), (expected, guess), "{name}");
         assert!(checked.results[1..].iter().all(|r| r.verdict == Missing));
     }
+    let files = vec![written("YYeTs.srt", FITS, SPANISH_TALK)];
+    let checked = check(files, &[English, Spanish], Report::default())?;
+    assert_eq!(verdicts(&checked), [Missing, InSync]);
+    let files = vec![written("YYeTs.srt", LATE, RUSSIAN_TALK)];
+    let checked = check(files, &[English], Report::default())?;
+    assert!(checked.previews[0].detail.starts_with("Other language"));
     let files = vec![written("YYeTs.srt", LATE, SPANISH_TALK)];
     let checked = check(files, &[English, Spanish], Report::default())?;
     let languages = checked.previews[0].languages(Path::new(VIDEO), &[English, Spanish]);
@@ -237,6 +251,8 @@ fn a_clear_text_counts_beside_a_file_with_the_language_in_its_name() -> Result<(
         (doubtful(), group("Yes."), doubt, [0]),
         // The name settles which of two fixes is meant.
         (late(), group(ENGLISH_TALK), earlier, [0]),
+        // Its text says more than a name without a language and a text that shows none.
+        (written("srt", LATE, "Yes."), group(ENGLISH_TALK), FIX, [1]),
         // A player shows the late one.
         (late(), fitting, earlier, [0]),
     ] {

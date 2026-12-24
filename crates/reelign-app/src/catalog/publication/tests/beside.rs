@@ -132,17 +132,20 @@ async fn a_second_video_with_the_same_name_is_noticed_before_saving() -> Result<
             f.state(&execute(Command::List).await?),
             (1, Place::Usual(f.output.clone()))
         );
-        fs::write(f.video.with_extension("mp4"), "another cut")?;
-        // The first video needs a new check, so nobody can act on the old promise.
-        let catalog = execute(Command::Rescan(f.folder)).await?;
-        let editions = catalog.items.iter().flat_map(|item| &item.editions);
-        assert!(editions.clone().count() == 2 && editions.clone().all(|e| !e.current));
-        assert_eq!(f.state(&catalog).0, 0);
-        let again = execute(Command::Rescan(f.folder)).await?;
-        assert_eq!(again, catalog);
         let approval = f.result(Proposal::Offset).await?;
-        execute(Command::Rescan(f.folder)).await?;
-        assert_eq!(f.state(&execute(Command::List).await?), (1, Place::Exports));
+        // It can also come back, for example with its drive.
+        let twin = f.video.with_extension("mp4");
+        let own = Place::Usual(f.output.clone());
+        for (there, place) in [(true, Place::Exports), (false, own), (true, Place::Exports)] {
+            if there {
+                fs::write(&twin, "another cut")?;
+            } else {
+                fs::remove_file(&twin)?;
+            }
+            let catalog = execute(Command::Rescan(f.folder)).await?;
+            assert_eq!(f.state(&catalog), (1, place));
+            assert_eq!(execute(Command::Rescan(f.folder)).await?, catalog);
+        }
         execute(save(approval)).await?;
         assert!(!f.output.exists() && !f.second().exists());
         Ok(())

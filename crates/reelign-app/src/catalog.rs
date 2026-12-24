@@ -469,10 +469,6 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
             ),
         );
     }
-    // A second video with the same name could claim a copy that was promised to the first.
-    let name = |(file, _): &(scan::Found, _)| file.path.with_extension("");
-    let new = (inventory.files.iter()).filter(|(file, _)| !existing.contains_key(&file.path));
-    let twins: HashSet<_> = new.map(name).collect();
     for (file, inputs) in inventory.files {
         let stamp = &inputs.stamp;
         let title = file.title;
@@ -480,7 +476,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
         let episode = file.episode.map(i64::from);
         let ambiguous = file.ambiguous;
         if let Some((id, old, has_evidence)) = existing.get(&file.path) {
-            let changed = old != stamp || twins.contains(&file.path.with_extension(""));
+            let changed = old != stamp;
             let policy = if *has_evidence {
                 inputs::VideoPolicy::RequireMatch
             } else {
@@ -544,7 +540,8 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
         .await?;
     }
     tx.commit().await?;
-    publication::release_deleted(root_id).await
+    publication::release_deleted(root_id).await?;
+    publication::refresh_names(root_id, &root).await
 }
 
 async fn snapshot() -> Snapshot {

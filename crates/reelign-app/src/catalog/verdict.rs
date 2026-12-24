@@ -199,10 +199,13 @@ pub(super) fn assign_languages(
 ) -> Vec<usize> {
     let labeled = |target: Target, tag: &Hint| *tag == Hint::Tagged(target);
     let covered = |target: Target| {
-        readings
-            .iter()
-            .zip(previews)
-            .any(|(reading, file)| labeled(target, &reading.name) && !inspection_fallback(file))
+        readings.iter().zip(previews).any(|(reading, file)| {
+            let shown = match file.proposal {
+                Proposal::InSync => reading.name,
+                _ => reading.hint(target),
+            };
+            labeled(target, &shown) && !inspection_fallback(file)
+        })
     };
     let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
     open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));

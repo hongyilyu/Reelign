@@ -93,6 +93,12 @@ impl Target {
         )
     }
 
+    /// Whether the language is written in the Latin alphabet, so that a short text could be in
+    /// another one of these.
+    pub fn latin(self) -> bool {
+        !self.chinese() && !matches!(self, Self::Japanese | Self::Korean)
+    }
+
     /// The language a single file stands for when it answers this request.
     pub(super) fn preferred(self) -> Self {
         if self == Self::PreferSimplified {

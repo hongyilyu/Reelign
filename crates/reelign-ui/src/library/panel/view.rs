@@ -281,7 +281,7 @@ impl Library {
             };
             content = content.child(soft(doubt).mt_2());
         } else if let Problem::Result(target, Verdict::Missing) = case.problem
-            && !target.chinese()
+            && target.latin()
         {
             let other = |r: &&Outcome| r.guess && !r.target.chinese();
             let note = edition.results.iter().find(other).map(guess_note);

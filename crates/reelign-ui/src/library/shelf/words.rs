@@ -71,19 +71,20 @@ impl Shelf {
         let files = copies.iter().map(|&(id, _)| id).collect();
         let mut text = format!("Saved {}", self.names(&files));
         let places: Vec<_> = copies.iter().map(place).collect();
-        match places.iter().filter(|&&place| place == EXPORTS).count() {
-            0 if places.iter().any(|&place| place != places[0]) => text.push('.'),
-            exported if exported == 0 || exported == places.len() => {
-                let many = if exported == 0 && places.len() > 1 {
+        let exported = places.iter().filter(|&&place| place == EXPORTS).count();
+        match places.as_slice() {
+            [place, others @ ..] if others.iter().all(|other| other == place) => {
+                let many = if exported == 0 && !others.is_empty() {
                     "s"
                 } else {
                     ""
                 };
-                text.push_str(&format!(" {}{many}.", places[0]));
+                text.push_str(&format!(" {place}{many}."));
             }
-            n => text.push_str(&format!(
+            _ if exported == 0 => text.push('.'),
+            _ => text.push_str(&format!(
                 ". {} went to Reelign’s exports folder.",
-                number(n)
+                number(exported)
             )),
         }
         if copies.iter().any(|(_, copy)| copy.needs_refresh) {

@@ -65,16 +65,18 @@ fn options(
         prior(alternate),
         preferred,
     );
-    // Beside the video, an alternate has the second name too. Offer each path once.
+    // Beside the video, an alternate has the second name too. Offer each path once, and only
+    // if it is free.
     actions.dedup_by_key(|(_, action)| *action);
     let gone = edition.outcome(target).is_none_or(|result| result.taken[1]);
-    if alternate == second && (gone || !matches!(place, Place::Usual(_))) {
-        let repeated = match place {
-            Place::Second(_) if preferred == SavePreference::Alternate => Save::BesideVideo,
-            _ => Save::Alternate,
-        };
-        actions.retain(|(_, action)| *action != repeated);
-    }
+    let hidden = match place {
+        _ if alternate != second => None,
+        Place::Second(_) if beside.is_some() => None,
+        Place::Second(_) if preferred == SavePreference::Alternate => Some(Save::BesideVideo),
+        Place::Usual(_) if !gone => None,
+        _ => Some(Save::Alternate),
+    };
+    actions.retain(|(_, action)| Some(*action) != hidden);
     actions
 }
 
@@ -590,6 +592,7 @@ mod tests {
         use reelign_app::{Publication, SaveState, Verdict};
         let mut edition = crate::library::shelf::tests::edition(1, Verdict::InSync);
         edition.path = "/films/Moon.mkv".into();
+        let usual = Path::new("/films/Moon.en.srt");
         let second = Path::new("/films/Moon.reelign.en.srt");
         let elsewhere = Path::new("/films/Subs/Moon.reelign.en.srt");
         let offered = |edition: &Edition, alternate, preferred| {
@@ -638,21 +641,29 @@ mod tests {
                 "{taken:?}"
             );
         }
-        edition.results[0].taken = [true, false];
-        edition.publications.push(Publication {
-            id: 7,
-            target: Target::English,
-            path: second.into(),
-            state: SaveState::Saved,
-            detail: None,
-            needs_refresh: false,
-            refreshed: false,
-            has_backup: false,
-        });
-        assert_eq!(offered(&edition, second, beside), [Replace(7), Export]);
-        assert_eq!(
-            offered(&edition, elsewhere, beside),
-            [Replace(7), Alternate, Export]
-        );
+        for (path, taken, alternate, expected) in [
+            (second, [true, false], second, &[Replace(7), Export][..]),
+            (
+                second,
+                [true, false],
+                elsewhere,
+                &[Replace(7), Alternate, Export],
+            ),
+            (usual, [false; 2], second, &[Replace(7), Alternate, Export]),
+            (usual, [false, true], second, &[Replace(7), Export]),
+        ] {
+            edition.results[0].taken = taken;
+            edition.publications = vec![Publication {
+                id: 7,
+                target: Target::English,
+                path: path.into(),
+                state: SaveState::Saved,
+                detail: None,
+                needs_refresh: false,
+                refreshed: false,
+                has_backup: false,
+            }];
+            assert_eq!(offered(&edition, alternate, beside), expected, "{path:?}");
+        }
     }
 }
