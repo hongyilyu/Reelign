@@ -944,6 +944,7 @@ async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() ->
             name_taken: false,
             downloaded: false,
             gaps: vec![],
+            guess: false,
             detail: String::new(),
         }])?;
         db::query!("UPDATE editions SET state='done', results={results} WHERE id={first}")

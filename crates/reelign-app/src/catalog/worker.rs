@@ -826,8 +826,6 @@ pub(super) fn summarize(
                 .map(|(_, reason)| Gap::File(reason.clone()))
                 .collect();
             match kept.get(&target) {
-                // Nobody has to repeat an old search for a language that is fine now.
-                Some(_) if verdict == Verdict::InSync => {}
                 Some(earlier) => gaps.extend_from_slice(earlier),
                 None => gaps.extend(batch.report.gap(target)),
             }
@@ -844,6 +842,7 @@ pub(super) fn summarize(
                     name_taken: false,
                     downloaded: false,
                     gaps,
+                    guess: false,
                     detail: detail.into(),
                 };
             };
@@ -855,16 +854,12 @@ pub(super) fn summarize(
                 .and_then(Path::file_name)
                 .and_then(|s| s.to_str())
                 .unwrap_or(&selected.source);
-            if guesses.contains(&first) {
-                gaps.push(Gap::File(format!(
-                    "The language of {name} is a guess, because another subtitle file cannot be read."
-                )));
-            }
             Outcome {
                 target,
                 verdict,
                 downloaded: files.iter().any(|&i| previews[i].downloaded()),
                 gaps,
+                guess: guesses.contains(&first),
                 files,
                 name_taken: previews
                     .iter()

@@ -283,6 +283,10 @@ impl Library {
         if !gaps.is_empty() && !matches!(case.problem, Problem::Result(_, Verdict::Blocked)) {
             content = content.child(soft(reasons(gaps)).mt_2());
         }
+        if self.shelf.outcome(case).is_some_and(|o| o.guess) {
+            let guess = "The file could be in another of your languages. Read the lines first.";
+            content = content.child(soft(guess).mt_2());
+        }
         let candidates = case
             .problem
             .target()
@@ -587,9 +591,9 @@ impl Library {
             .evidence
             .as_ref()
             .is_some_and(|e| matches!(e.state, Loaded::Loading { .. }))
-            && self.shelf.downloaded(case)
+            && self.shelf.needs_own_look(case)
         {
-            return row.child(soft("Loading the downloaded text…"));
+            return row.child(soft("Loading the text…"));
         }
         let Some(fixes) = fixes else {
             return row.child(again()).child(leave("Leave as is"));

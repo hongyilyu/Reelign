@@ -15,6 +15,7 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
             name_taken: false,
             downloaded: false,
             gaps: vec![],
+            guess: false,
             detail: String::new(),
         }],
         error: None,
@@ -240,6 +241,7 @@ fn two_languages_of_one_film_are_separate_decisions() {
         name_taken: false,
         downloaded: false,
         gaps: vec![],
+        guess: false,
         detail: String::new(),
     });
     let shelf = Shelf::new(Catalog {
@@ -534,7 +536,7 @@ fn episodes_share_a_failed_check_only_for_the_same_reason() {
 #[test]
 fn a_guessed_language_is_never_fixed_with_the_rest_of_the_season() {
     let mut guess = episode(2, "Harbor", 1, 2, late(1_800));
-    guess.editions[0].results[0].gaps = vec![Gap::File("The language is a guess.".into())];
+    guess.editions[0].results[0].guess = true;
     let season = |second| shelf(vec![episode(1, "Harbor", 1, 1, late(1_800)), second]);
     let searched = Gap::Search("Plex is unavailable.".into());
     let mut found = episode(2, "Harbor", 1, 2, late(1_800));
@@ -543,9 +545,4 @@ fn a_guessed_language_is_never_fixed_with_the_rest_of_the_season() {
     let apart = season(guess);
     assert_eq!(apart.decisions.len(), 2);
     assert!(apart.needs_own_look(apart.decisions[1].cases[0]));
-    // An unreadable file alone leaves nothing to look at.
-    let mut unread = film(3, "Moon (2009)", Verdict::Blocked);
-    unread.editions[0].results[0].gaps = vec![Gap::File("Cannot check it.".into())];
-    let blocked = shelf(vec![unread]);
-    assert!(!blocked.needs_own_look(blocked.decisions[0].cases[0]));
 }

@@ -332,6 +332,9 @@ pub struct Outcome {
     /// What the check could not cover for this language. It could change the result.
     #[serde(default)]
     pub gaps: Vec<Gap>,
+    /// The file has no label and could be in another requested language too.
+    #[serde(default)]
+    pub guess: bool,
     /// Evidence or reason for the result.
     pub detail: String,
 }
@@ -339,7 +342,7 @@ pub struct Outcome {
 /// A part of the check that failed for one language, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Gap {
-    /// A subtitle file is unreadable, and nothing else settles the language for sure.
+    /// A subtitle file is unreadable, and nothing else settles the language.
     File(String),
     /// An online source failed.
     Search(String),

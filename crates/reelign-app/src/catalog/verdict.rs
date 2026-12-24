@@ -122,7 +122,7 @@ pub(super) fn merge_local_copies(video: &Path, previews: &mut Vec<Preview>, tags
 
 /// A file without a clear label stands for one language: the first requested one
 /// that no labeled file covers and that its writing allows. A language with an
-/// unreadable file of its own comes last. Returns the files that could be in it too.
+/// unreadable file of its own comes last. Returns the files that fit several languages.
 pub(super) fn assign_languages(
     tags: &mut [Hint],
     previews: &[Preview],
@@ -136,19 +136,17 @@ pub(super) fn assign_languages(
             .any(|(tag, file)| labeled(target, tag) && !inspection_fallback(file))
     };
     let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
-    let unread = |target: Target| unreadable.iter().any(|tag| labeled(target, tag));
-    open.sort_by_key(|&target| unread(target));
+    open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));
     let mut guesses = vec![];
     for (i, (tag, file)) in tags.iter_mut().zip(previews).enumerate() {
         if matches!(tag, Hint::Unknown | Hint::Chinese) {
             let written = Script::of(file);
             let fits = |t: &&Target| t.rank(tag).is_some() && Script::expected(**t) == written;
             let both = Hint::Tagged(Target::Bilingual);
-            let fitting: Vec<_> = open.iter().filter(fits).collect();
-            if fitting.len() > 1 && fitting.last().is_some_and(|&&target| unread(target)) {
+            if targets.iter().filter(fits).count() > 1 {
                 guesses.push(i);
             }
-            *tag = match fitting.first() {
+            *tag = match open.iter().find(fits) {
                 Some(target) => Hint::Tagged(target.preferred()),
                 None if written == Script::HanAndLatin
                     && open.iter().any(|t| t.rank(&both).is_some()) =>
@@ -185,25 +183,25 @@ impl Script {
     }
 
     fn of(file: &Preview) -> Self {
-        // Braces hold overrides and comments in a script, but text in an SRT. The name
-        // of an embedded script has the extension too.
-        let mut names = file.source.split(" · ");
-        let script = names.any(|name| crate::discovery::styled(name.as_ref()));
-        let dialogue = file.cues.iter().flat_map(|line| {
-            let mut hidden = false;
-            line.text.chars().filter(move |&c| {
-                hidden = script && (c == '{' || hidden && c != '}');
-                !hidden
+        // Braces hold the overrides and comments of a script. They only count as text
+        // if there is no other.
+        let letters = |braces: bool| {
+            file.cues.iter().flat_map(move |line| {
+                let mut inside = false;
+                line.text.chars().filter(move |&c| {
+                    inside = c == '{' || inside && c != '}';
+                    c.is_alphabetic() && (braces || !inside)
+                })
             })
-        });
+        };
+        let only_braces = letters(false).next().is_none();
         let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
-        for c in dialogue {
+        for c in letters(only_braces) {
             match c {
                 '\u{3040}'..='\u{30ff}' => kana += 1,
                 '\u{3400}'..='\u{9fff}' => han += 1,
                 '\u{ac00}'..='\u{d7af}' => hangul += 1,
-                c if c.is_alphabetic() => other += 1,
-                _ => {}
+                _ => other += 1,
             }
         }
         // Names and signs in a second script are common. A tenth of the text is not.

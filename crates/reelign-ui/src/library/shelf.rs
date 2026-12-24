@@ -315,7 +315,7 @@ impl Shelf {
         }
     }
 
-    fn outcome(&self, case: Case) -> Option<&Outcome> {
+    pub fn outcome(&self, case: Case) -> Option<&Outcome> {
         self.edition(case).outcome(case.problem.target()?)
     }
 
@@ -325,9 +325,7 @@ impl Shelf {
 
     /// The reader has to see the lines before saving: a download, or a guessed language.
     pub fn needs_own_look(&self, case: Case) -> bool {
-        let fix = matches!(case.problem, Problem::Result(_, Verdict::Fix(_)));
-        let guess = fix && self.gaps(case).iter().any(|gap| !gap.is_search());
-        guess || self.downloaded(case)
+        self.outcome(case).is_some_and(|o| o.downloaded || o.guess)
     }
 
     pub fn gaps(&self, case: Case) -> &[Gap] {

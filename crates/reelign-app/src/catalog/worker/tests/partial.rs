@@ -131,21 +131,38 @@ fn an_unreadable_file_only_blocks_languages_it_could_have_supplied() -> Result<(
 }
 
 #[test]
-fn an_unlabeled_file_is_a_guess_beside_an_unreadable_file() -> Result<(), String> {
-    let both = [Target::English, Target::Spanish];
-    let good = || file("srt", Ok(assessment(FITS, "Cierra la puerta.")));
-    let checked = check(vec![unreadable("en.srt"), good()], &both, Report::default())?;
-    assert_eq!(verdicts(&checked), [Blocked, InSync]);
-    assert!(matches!(checked.results[1].gaps[..], [Gap::File(_)]));
-    // Nothing to guess with one language, or with a file that can be read.
-    for (files, targets) in [
-        (vec![unreadable("en.srt"), good()], &both[..1]),
-        (vec![timed("en.srt", FITS), good()], &both[..]),
-        (vec![unreadable("chs.srt"), good()], &both[..]),
+fn an_unlabeled_file_is_a_guess_if_it_fits_several_languages() -> Result<(), String> {
+    let latin = [Target::English, Target::Spanish];
+    let unlabeled = || file("srt", Ok(assessment(LATE, "Cierra la puerta.")));
+    // A language with an unreadable file of its own comes last.
+    for (files, targets, expected, guess) in [
+        (vec![unlabeled()], &latin[..], [FIX, Missing], true),
+        (
+            vec![unlabeled(), unreadable("en.srt")],
+            &latin[..],
+            [Blocked, FIX],
+            true,
+        ),
+        (
+            vec![unlabeled(), timed("en.srt", FITS)],
+            &latin[..],
+            [InSync, FIX],
+            true,
+        ),
+        (
+            vec![unlabeled()],
+            &[Target::English, Target::Simplified],
+            [FIX, Missing],
+            false,
+        ),
     ] {
         let checked = check(files, targets, Report::default())?;
-        assert_eq!(checked.results[0].verdict, InSync);
-        assert!(checked.results.iter().all(|r| r.gaps.is_empty()));
+        assert_eq!(verdicts(&checked), expected);
+        assert_eq!(
+            checked.results.iter().any(|r| r.guess),
+            guess,
+            "{expected:?}"
+        );
     }
     Ok(())
 }
@@ -237,12 +254,11 @@ fn a_check_says_nothing_about_searches_it_did_not_make() -> Result<(), String> {
     assert_eq!(verdicts(&checked), [Blocked, Blocked, Missing]);
     assert_eq!(checked.results[0].gaps, earlier);
     assert_eq!(checked.results[1].gaps, search_gap("Plex selection"));
-    // The old failure matters until English is in sync.
-    for (timing, gaps) in [(LATE, earlier), (FITS, vec![])] {
-        let files = vec![timed("en.srt", timing)];
-        let checked = keeping(files, &targets[..1], Report::default(), &kept)?;
-        assert_eq!(checked.results[0].gaps, gaps);
-    }
+    // Only a new search settles it, even if English is fine by now.
+    let files = vec![timed("en.srt", FITS)];
+    let checked = keeping(files, &targets[..1], Report::default(), &kept)?;
+    assert_eq!(verdicts(&checked), [InSync]);
+    assert_eq!(checked.results[0].gaps, earlier);
     Ok(())
 }
 
@@ -341,15 +357,16 @@ fn a_styled_script_ranks_like_any_other_file_of_its_language() -> Result<(), Str
         assert_eq!(verdicts(&checked), [expected]);
         assert_eq!(checked.results[0].files, [best]);
     }
-    // Letters in style overrides say nothing about a language. Other braces are text.
+    // Overrides and comments say nothing about a language, whatever the file is called.
     let targets = [Target::English, Target::Simplified];
-    let braces = file("srt", Ok(assessment(FITS, "{把门关上。}")));
-    let note = r"{A note for the translator}把门关上。";
-    let mut commented = script(FITS);
-    commented.cues[0].text = note.into();
-    for file in [styled("ass", FITS), file("ass", Ok(commented)), braces] {
-        let checked = check(vec![file], &targets, Report::default())?;
-        assert_eq!(verdicts(&checked), [Missing, InSync]);
+    for text in [
+        r"{\fad(80,80)\fnNoto Sans}把门关上。\N",
+        "{A note for the translator}把门关上。",
+        "{把门关上。}",
+    ] {
+        let files = vec![file("srt", Ok(assessment(FITS, text)))];
+        let checked = check(files, &targets, Report::default())?;
+        assert_eq!(verdicts(&checked), [Missing, InSync], "{text}");
     }
     Ok(())
 }
