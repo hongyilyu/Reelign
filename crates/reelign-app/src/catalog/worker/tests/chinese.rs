@@ -52,6 +52,7 @@ fn the_text_of_a_file_decides_which_chinese_request_it_answers() -> Result<(), S
         ("srt", TRADITIONAL, Traditional, InSync),
         ("chs.srt", BOTH, Bilingual, InSync),
         ("en.srt", BOTH, Bilingual, InSync),
+        ("fr.srt", BOTH, Bilingual, InSync),
         ("srt", BOTH, Bilingual, InSync),
         ("chs.srt", BOTH, PreferSimplified, InSync),
         ("chs.srt", BOTH, Simplified, only(Bilingual)),
@@ -60,7 +61,8 @@ fn the_text_of_a_file_decides_which_chinese_request_it_answers() -> Result<(), S
         // A look settles what a few characters cannot.
         ("zh.srt", UNCLEAR, Simplified, UNSURE),
         ("chs.srt", UNCLEAR, Simplified, UNSURE),
-        ("zh.srt", UNCLEAR, Bilingual, UNSURE),
+        // Its form is unclear, but nothing in it is English.
+        ("zh.srt", UNCLEAR, Bilingual, Missing),
         ("srt", UNCLEAR, Traditional, UNSURE),
         ("chs.srt", "Close the door.", Simplified, Missing),
         ("chs.srt", JAPANESE, Simplified, Missing),
@@ -92,6 +94,8 @@ fn other_languages_still_go_by_the_name() -> Result<(), String> {
         ("srt", JAPANESE, Japanese, InSync),
         ("srt", JAPANESE, Traditional, Missing),
         ("fr.srt", "Fermez la porte.", French, InSync),
+        ("fr.srt", BOTH, French, InSync),
+        ("forced.srt", BOTH, Bilingual, Missing),
         ("srt", "문을 닫아.", Korean, InSync),
     ] {
         let checked = check(
@@ -135,7 +139,11 @@ fn another_form_is_only_mentioned_if_nothing_else_answers_for_it() -> Result<(),
         let checked = check(files, targets, Report::default())?;
         assert_eq!(verdicts(&checked), expected);
     }
-    let files = vec![written("cht.srt", LATE, TRADITIONAL), traditional(FITS)];
+    let files = vec![
+        written("cht.srt", LATE, TRADITIONAL),
+        traditional(FITS),
+        written("双语.srt", LATE, BOTH),
+    ];
     let checked = check(files, &[Simplified], Report::default())?;
     assert_eq!(checked.results[0].files, [1, 0]);
     Ok(())
@@ -177,6 +185,7 @@ fn what_was_found_stays_visible_next_to_what_failed() -> Result<(), String> {
 #[test]
 fn simplified_or_bilingual_takes_whichever_is_usable() -> Result<(), String> {
     let both = |alignment| written("chs&eng.srt", alignment, BOTH);
+    let another = || written("双语.srt", Alignment::Offset(-900), BOTH);
     let simplified = |alignment| written("chs.srt", alignment, SIMPLIFIED);
     let unusable = || {
         let mut file = simplified(FITS);
@@ -189,6 +198,12 @@ fn simplified_or_bilingual_takes_whichever_is_usable() -> Result<(), String> {
     for (files, target, expected, best) in [
         (vec![unusable(), both(FITS)], PreferSimplified, InSync, 1),
         (vec![unusable(), both(LATE)], PreferSimplified, FIX, 1),
+        (
+            vec![unusable(), both(LATE), another()],
+            PreferSimplified,
+            Verdict::Review(Doubt::Choice),
+            1,
+        ),
         (vec![unusable(), both(FITS)], Simplified, doubt, 0),
         (vec![unusable()], PreferSimplified, doubt, 0),
         // A title that plays what was asked for needs no decision.
@@ -209,7 +224,7 @@ fn simplified_or_bilingual_takes_whichever_is_usable() -> Result<(), String> {
     ] {
         let checked = check(files, &[target], Report::default())?;
         assert_eq!(verdicts(&checked), [expected]);
-        assert_eq!(checked.results[0].files, [best]);
+        assert_eq!(checked.results[0].files[0], best);
     }
     Ok(())
 }
@@ -248,6 +263,21 @@ fn a_name_that_agrees_with_the_text_decides_between_two_fixes() -> Result<(), St
         assert_eq!(verdicts(&checked), [expected], "{other}");
         assert_eq!(checked.results[0].files, files, "{other}");
     }
+    // A copy of one of them under another name does not hide it.
+    let candidates = vec![
+        written("chi.srt", LATE, SIMPLIFIED),
+        written("chs.srt", LATE, SIMPLIFIED),
+        written("chs.sdh.srt", earlier, SIMPLIFIED),
+    ];
+    let checked = check(candidates, &[Simplified], Report::default())?;
+    assert_eq!(checked.results[0].files, [1, 2]);
+    // The name has to agree with the text, not with the request.
+    let candidates = vec![
+        written("chs.srt", LATE, BOTH),
+        written("双语.srt", earlier, BOTH),
+    ];
+    let checked = check(candidates, &[PreferSimplified], Report::default())?;
+    assert_eq!(checked.results[0].files, [1]);
     Ok(())
 }
 
@@ -271,7 +301,57 @@ fn a_file_in_an_older_encoding_still_needs_a_copy_that_players_can_show() -> Res
         let explained = checked.previews[0].detail.contains("UTF-8");
         assert_eq!(explained, expected != FIX);
     }
+    // Out of the player's reach it needs a copy beside the video anyway.
+    let mut elsewhere = srt(FITS);
+    elsewhere.path = "/films/Subs/Film (2025).chs.srt".into();
+    let checked = check(vec![elsewhere], &[Simplified], Report::default())?;
+    assert_eq!(verdicts(&checked), [Verdict::Fix(Change::Copy)]);
     Ok(())
+}
+
+#[test]
+fn the_text_and_not_the_name_suggests_a_language_for_saving() -> Result<(), String> {
+    let files = vec![written("chs.srt", LATE, TRADITIONAL)];
+    let checked = check(files, &[Simplified, Traditional], Report::default())?;
+    let languages = checked.previews[0].languages(Path::new(VIDEO), &[Simplified, Traditional]);
+    assert_eq!(languages, [(Traditional, true)]);
+    // An unclear text can be saved as either, and suggests neither.
+    let files = vec![written("chs.srt", LATE, UNCLEAR)];
+    let checked = check(files, &[Simplified, Traditional], Report::default())?;
+    let languages = checked.previews[0].languages(Path::new(VIDEO), &[Simplified, Traditional]);
+    assert_eq!(languages, [(Simplified, false), (Traditional, false)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_form_of_chinese_leaves_the_search_open() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let id = queue_pair(media.path()).await?;
+        for (verdict, allowed) in [(only(Traditional), true), (InSync, false)] {
+            let results = serde_json::to_string(&[crate::Outcome {
+                target: Simplified,
+                verdict,
+                files: vec![],
+                name_taken: false,
+                downloaded: false,
+                gaps: vec![],
+                guess: false,
+                detail: String::new(),
+            }])?;
+            db::query!("UPDATE editions SET state='done', results={results} WHERE id={id}")
+                .update()
+                .await?;
+            let ready = execute(Command::List).await?;
+            let question = ready.items[0].editions[0].question(Some(Simplified));
+            let searched = execute(Command::Search(question)).await;
+            assert_eq!(searched.is_ok(), allowed, "{verdict:?}");
+        }
+        Ok(())
+    })
+    .await
 }
 
 fn download(

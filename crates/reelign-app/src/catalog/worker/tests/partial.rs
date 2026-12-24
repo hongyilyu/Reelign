@@ -51,13 +51,19 @@ pub(super) fn assessment(alignment: Alignment, text: &str) -> Assessment {
 }
 
 fn timed(suffix: &str, alignment: Alignment) -> Candidate {
-    file(suffix, Ok(assessment(alignment, "把门关上。")))
+    file(
+        suffix,
+        Ok(assessment(alignment, "把门关上，我们明天再说吧。")),
+    )
 }
 
 pub(super) fn script(alignment: Alignment) -> Assessment {
     Assessment {
         script: Some("[Events]".into()),
-        ..assessment(alignment, r"{\fad(80,80)\fnNoto Sans}把门关上。\N")
+        ..assessment(
+            alignment,
+            r"{\fad(80,80)\fnNoto Sans}把门关上，我们明天再说吧。\N",
+        )
     }
 }
 
@@ -362,8 +368,8 @@ fn a_styled_script_ranks_like_any_other_file_of_its_language() -> Result<(), Str
     // Overrides and comments say nothing about a language, whatever the file is called.
     let targets = [Target::English, Target::Simplified];
     for text in [
-        r"{\fad(80,80)\fnNoto Sans}把门关上。\N",
-        "{A note for the translator}把门关上。",
+        r"{\fad(80,80)\fnNoto Sans}把门关上，我们明天再说吧。\N",
+        "{A note for the translator}把门关上，我们明天再说吧。",
     ] {
         let files = vec![file("srt", Ok(assessment(FITS, text)))];
         let checked = check(files, &targets, Report::default())?;

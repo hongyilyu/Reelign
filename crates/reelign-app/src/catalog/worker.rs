@@ -750,7 +750,7 @@ pub(super) fn summarize(
         if alignment == Alignment::Unchanged && conflict.is_none() && !playable {
             detail = format!(
                 "{language} · The timing fits, but players {}",
-                if assessment.needs_utf8 {
+                if within_reach {
                     "may show the wrong characters until the file is saved as UTF-8."
                 } else {
                     "need it beside the video."
@@ -790,7 +790,7 @@ pub(super) fn summarize(
             _ if assessment.script.is_some() => Proposal::Inspect,
             _ if let Some(line) = conflict => Proposal::Conflict(line),
             _ if matches!(origin, Provenance::Unknown) => Proposal::Inspect,
-            Alignment::Unchanged if assessment.needs_utf8 => Proposal::Encoded,
+            Alignment::Unchanged if within_reach => Proposal::Encoded,
             Alignment::Unchanged => Proposal::Unchanged,
             Alignment::Offset(_) => Proposal::Offset,
             Alignment::Drift { .. } => Proposal::Drift,

@@ -13,7 +13,7 @@ use super::{
     series::Series,
     targets::{Reading, Target},
 };
-use crate::text::Script;
+use crate::text::{Script, script};
 
 /// Catalog operations. Only explicit publication commands can modify sidecars.
 #[derive(Debug)]
@@ -417,7 +417,7 @@ pub enum Doubt {
     Identity,
     /// The text is Chinese, but too short or too mixed to tell its form.
     Script,
-    /// The only Chinese subtitle is in another form.
+    /// Only another form of Chinese was found.
     Only {
         /// What the text says it is.
         found: Target,
@@ -494,7 +494,7 @@ pub struct Line {
 
 impl Preview {
     pub(super) fn script(&self) -> Script {
-        Script::of(self.cues.iter().map(|line| line.text.as_str()))
+        script(self.cues.iter().map(|line| line.text.as_str()))
     }
 
     pub(super) fn reading(&self, video: &Path) -> Reading {

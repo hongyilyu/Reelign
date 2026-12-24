@@ -20,7 +20,7 @@ fn show(root: &Path, source: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-const SRT: &str = "1\n00:00:00,100 --> 00:00:00,750\nFirst line\n第二行\n";
+const SRT: &str = "1\n00:00:00,100 --> 00:00:00,750\nWhat is this?\n这是什么？\n";
 
 fn queue(catalog: &Catalog) -> Command {
     Command::Check {
@@ -328,7 +328,7 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     fs::rename(&media, root.join("disconnected"))?;
     let previews = backend.runtime.block_on(backend.inspect(edition.id))?.files;
     assert_eq!(previews.len(), 2);
-    assert_eq!(previews[0].cues[0].text, "First line\n第二行");
+    assert_eq!(previews[0].cues[0].text, "What is this?\n这是什么？");
     assert_eq!(previews[0].cues[0].original, 100..750);
     fs::rename(root.join("disconnected"), &media)?;
 

@@ -326,10 +326,11 @@ impl Library {
                         .cues
                         .iter()
                         .all(|line| line.proposed.as_ref() == Some(&line.original));
+                    if file.downloaded() {
+                        content = content.child(soft(file.source.clone()).mt_2());
+                    }
                     if looks_fine || matches!(file.proposal, Proposal::Conflict(_)) {
                         content = content.child(soft(file.detail.clone()).mt_2());
-                    } else if file.downloaded() {
-                        content = content.child(soft(file.source.clone()).mt_2());
                     }
                     content = content
                         .child(
@@ -561,33 +562,12 @@ impl Library {
             }
             Problem::Result(_, verdict) => verdict,
         };
-        let open = || {
-            let path = edition.path.clone();
-            primary(ANSWER, "Open video")
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    window.focus(&view.focus, cx);
-                    view.read_video(path.clone(), cx);
-                    cx.notify();
-                }))
-        };
-        if let Verdict::Review(doubt @ (Doubt::Script | Doubt::Only { .. })) = verdict {
-            let row = if matches!(doubt, Doubt::Only { ready: false, .. }) {
-                row.child(open()).child(leave("Leave as is"))
-            } else {
-                // It plays already, so the only question is whether the text is welcome.
-                row.child(accept(primary(ANSWER, "Leave as is")))
-            };
-            return row
-                .when(online, |row| row.child(search(quiet("search", label))))
-                .child(check(quiet("check-again", "Check again")));
-        }
         let retry = |row: Div| {
             row.when(unreadable || failed && !online, |row| {
                 row.child(check(quiet("check-again", "Check again")))
             })
             .when(failed && online, |row| {
-                row.child(search(quiet("search", label)))
+                row.child(search(quiet("search", label.clone())))
             })
         };
         let savable = matches!(
@@ -595,8 +575,24 @@ impl Library {
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut)
         );
         if !savable {
-            let row = row
-                .when_some(self.disputed_candidate(case), |row, index| {
+            let other_form = matches!(verdict, Verdict::Review(Doubt::Only { .. }));
+            // The file plays already, or there is no file, so only its text is in question.
+            let text_only = matches!(
+                verdict,
+                Verdict::Review(Doubt::Script | Doubt::Only { ready: true, .. })
+            ) || other_form && self.shelf.downloaded(case);
+            let row = if text_only {
+                row.child(accept(primary(ANSWER, "Leave as is")))
+            } else {
+                let path = edition.path.clone();
+                let open = primary(ANSWER, "Open video")
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        window.focus(&view.focus, cx);
+                        view.read_video(path.clone(), cx);
+                        cx.notify();
+                    }));
+                row.when_some(self.disputed_candidate(case), |row, index| {
                     let name = file_name(edition);
                     let id = edition.id;
                     row.child(self.action(
@@ -607,8 +603,16 @@ impl Library {
                         },
                     ))
                 })
-                .child(open())
-                .child(leave("Leave as is"));
+                .child(open)
+                .child(leave("Leave as is"))
+            };
+            if gaps.is_empty() && (text_only || other_form) {
+                return row
+                    .when(online && other_form, |row| {
+                        row.child(search(quiet("search", label)))
+                    })
+                    .child(check(quiet("check-again", "Check again")));
+            }
             return retry(row);
         }
         if self.workflow().is_none() {
@@ -693,9 +697,18 @@ impl Library {
                 "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
                     .into()
             }
-            (Save::Alternate, _) if destination != SavePreference::Alternate => format!(
-                "Your own {file} the name a player looks for, so the {copy} into the same folder under another name. Your files stay as they are."
-            ),
+            (Save::Alternate, _) if destination != SavePreference::Alternate => {
+                let path = fix.target.alternate_path(&self.shelf.edition(case).path);
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let what = if many {
+                    "each copy gets another name".into()
+                } else {
+                    format!("this saves {name}")
+                };
+                format!(
+                    "Your own {file} the name a player looks for, so {what} next to the video. Your files stay as they are."
+                )
+            }
             (Save::Alternate, _) => {
                 "Keeps an alternate beside the subtitle or, for downloads, the video. \
                  An occupied name sends the copy to exports."

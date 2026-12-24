@@ -1,5 +1,4 @@
 use std::{
-    borrow::Cow,
     collections::HashSet,
     fs::File,
     io::{self, Read},
@@ -12,7 +11,7 @@ use std::{
 use super::{Alignment, Cue, Fit, ReviewReason, discovery::Name, review::Guide};
 use crate::{
     services::{Failure, Outcome, Report},
-    text::{Decoded, decode},
+    text::{Format, decode},
 };
 use reelign_core::{SpeechFit, SpeechTrack};
 
@@ -388,7 +387,7 @@ fn parse(path: &Path, input: &[u8], remaining: &mut u64) -> io::Result<Parsed> {
             COMPARISON_LIMIT / MIB
         )));
     }
-    let Decoded { text, legacy } =
+    let (text, format) =
         decode(input).ok_or_else(|| invalid("Unknown text encoding. Save it as UTF-8 first"))?;
     let styled = crate::discovery::styled(path);
     let cues = if styled {
@@ -401,8 +400,12 @@ fn parse(path: &Path, input: &[u8], remaining: &mut u64) -> io::Result<Parsed> {
     };
     let parsed = Parsed {
         cues,
-        // Players know a UTF-16 script by its mark.
-        needs_utf8: legacy || !styled && matches!(text, Cow::Owned(_)),
+        needs_utf8: match format {
+            Format::Utf8 => false,
+            // Players know a UTF-16 script by its mark.
+            Format::Utf16 => !styled,
+            Format::OldChinese => true,
+        },
         script: styled.then(|| text.into_owned()),
     };
     *remaining -= bytes;

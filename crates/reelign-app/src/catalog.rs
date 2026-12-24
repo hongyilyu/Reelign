@@ -194,7 +194,6 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                 AND ((state = 'done' AND EXISTS (SELECT 1 FROM json_each(results)
                     WHERE value ->> '$.target' = json_extract({request}, '$.target')
                     AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gaps[0]' IS NOT NULL
-                        OR value ->> '$.verdict.Review' = 'Script'
                         OR value ->> '$.verdict.Review.Only' IS NOT NULL)))
                 OR (state = 'blocked' AND json_extract(search_request, '$.target') = json_extract({request}, '$.target')))"
             ).update().await? == 0 {

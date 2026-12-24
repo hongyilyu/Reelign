@@ -91,21 +91,22 @@ fn weigh(
     if !playable.is_empty() {
         return (Verdict::InSync, playable);
     }
+    let mut fixable = files.clone();
+    fixable
+        .retain(|&i| previews[i].change().is_some() && previews[i].supports_target(video, target));
+    // Among files with the right text, a name that says the same settles which one is meant.
+    let named = |i: &usize| readings[*i].name == readings[*i].hint(target);
+    if fixable.iter().any(named) {
+        fixable.retain(named);
+    }
     let mut fixes: Vec<usize> = vec![];
-    for &i in &files {
-        if previews[i].change().is_some()
-            && previews[i].supports_target(video, target)
-            && !fixes
-                .iter()
-                .any(|&f| same_result(&previews[f], &previews[i]))
+    for i in fixable {
+        if !fixes
+            .iter()
+            .any(|&f| same_result(&previews[f], &previews[i]))
         {
             fixes.push(i);
         }
-    }
-    // Among files with the right text, a name that says so settles which one is meant.
-    let named = |i: &usize| readings[*i].name == Hint::Tagged(target.preferred());
-    if fixes.iter().any(named) {
-        fixes.retain(named);
     }
     let sections = with(Proposal::Sections);
     if !identified && !(fixes.is_empty() && sections.is_empty()) {
@@ -344,7 +345,7 @@ mod tests {
             assigned("東京都知事選挙に立候補する。", &several),
             Hint::Tagged(Target::Japanese)
         );
-        for text in ["把门关上。", "문을 닫아."] {
+        for text in ["把门关上，我们明天再说吧。", "문을 닫아."] {
             assert_eq!(assigned(text, &several), Hint::Other);
         }
     }

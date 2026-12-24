@@ -27,11 +27,16 @@ impl Target {
     pub fn sidecar_path(self, video: &Path) -> PathBuf {
         video.with_extension(format!("{}.srt", language(self)))
     }
+
+    /// A distinct name beside the video, for when another file has the usual one.
+    pub fn alternate_path(self, video: &Path) -> PathBuf {
+        video.with_extension(format!("reelign.{}.srt", language(self)))
+    }
 }
 
 impl Provenance {
     pub(super) fn alternate_path(&self, video: &Path, target: Target) -> PathBuf {
-        let mut path = video.with_extension(format!("reelign.{}.srt", language(target)));
+        let mut path = target.alternate_path(video);
         if let Some(folder) = self.path().and_then(Path::parent)
             && let Some(name) = path.file_name()
         {
@@ -62,11 +67,12 @@ impl Preview {
 
     /// A configured target may still be inconsistent with this particular candidate.
     pub fn supports_target(&self, video: &Path, target: Target) -> bool {
-        !self.supported(video, &[target]).is_empty()
+        !self.languages(video, &[target]).is_empty()
     }
 
-    /// The targets this candidate can be saved for, after reading its text once.
-    pub fn supported(&self, video: &Path, targets: &[Target]) -> Vec<Target> {
+    /// The targets this candidate can be saved for, after reading its text once. `true` marks
+    /// a language that can be suggested to the reviewer. It cannot authorize a save.
+    pub fn languages(&self, video: &Path, targets: &[Target]) -> Vec<(Target, bool)> {
         let reading = self.reading(video);
         let local = self
             .origin
@@ -78,12 +84,9 @@ impl Preview {
         let supports = |&target: &Target| {
             reading.rank(target).is_some() && (local || reading.hint(target) != Hint::Unknown)
         };
-        targets.iter().copied().filter(supports).collect()
-    }
-
-    /// The language can prompt the reviewer but cannot authorize a save.
-    pub fn tagged_for(&self, video: &Path, target: Target) -> bool {
-        self.reading(video).hint(target) == Hint::Tagged(target)
+        let suggest = |target| (target, reading.hint(target) == Hint::Tagged(target));
+        let targets = targets.iter().copied();
+        targets.filter(supports).map(suggest).collect()
     }
 
     /// Move every proposed time by the reviewer's adjustment.
@@ -120,8 +123,8 @@ impl Preview {
 pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
     let original = file.origin.original()?;
     let unreadable = || Error::Invalid("Cannot read the inspected source.");
-    let source = decode(&original).ok_or_else(unreadable)?;
-    let cues = reelign_core::parse_srt(&source.text).map_err(|_| unreadable())?;
+    let (source, _) = decode(&original).ok_or_else(unreadable)?;
+    let cues = reelign_core::parse_srt(&source).map_err(|_| unreadable())?;
     if cues.len() != file.cues.len()
         || cues
             .iter()
@@ -132,7 +135,7 @@ pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
     }
     let mut bytes = Vec::new();
     if matches!(file.proposal, Proposal::Unchanged | Proposal::Encoded) {
-        bytes = source.text.into_owned().into_bytes();
+        bytes = source.into_owned().into_bytes();
     } else {
         for (index, cue) in file.cues.iter().enumerate() {
             let range = cue

@@ -176,7 +176,7 @@ pub(super) enum Topic {
     Speed,
     Copy,
     Look,
-    /// Chinese was asked for in the first form and only found in the second.
+    /// Chinese was asked for in the first form and found in the second.
     Only(Target, Target),
     /// No subtitles in this language, and the user has not said whether they need them.
     Ask(Target),
@@ -206,7 +206,7 @@ impl Topic {
             ),
             Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
             Self::Only(asked, found) => format!(
-                "{n} {} only {}, not {}",
+                "{n} {} {} instead of {}",
                 if one { "has" } else { "have" },
                 found.label(),
                 asked.label()
@@ -302,9 +302,9 @@ impl Shelf {
                 x == y && self.topic(a) == self.topic(b)
             }
             (
-                Problem::Result(x, one @ Verdict::Review(Doubt::Only { ready: true, .. })),
+                Problem::Result(x, one @ Verdict::Review(Doubt::Only { .. })),
                 Problem::Result(y, two),
-            ) => (x, one) == (y, two),
+            ) => (x, one) == (y, two) && !self.needs_own_look(a) && !self.needs_own_look(b),
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
                 let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
                 x == y
@@ -335,13 +335,17 @@ impl Shelf {
         self.outcome(case).is_some_and(|o| o.downloaded)
     }
 
-    /// The reader has to see the lines before answering: a download, a guessed language,
-    /// or a file that nobody asked for and that does not play yet.
+    /// The reader has to see the lines before answering: a download, a guessed language, or
+    /// another form of Chinese that does not play or hides an unreadable file.
     pub fn needs_own_look(&self, case: Case) -> bool {
-        let unready =
-            |o: &Outcome| matches!(o.verdict, Verdict::Review(Doubt::Only { ready: false, .. }));
+        let unasked = |o: &Outcome| match o.verdict {
+            Verdict::Review(Doubt::Only { ready, .. }) => {
+                !ready || o.gaps.iter().any(|gap| !gap.is_search())
+            }
+            _ => false,
+        };
         self.outcome(case)
-            .is_some_and(|o| o.downloaded || o.guess || unready(o))
+            .is_some_and(|o| o.downloaded || o.guess || unasked(o))
     }
 
     pub fn gaps(&self, case: Case) -> &[Gap] {
@@ -496,7 +500,7 @@ impl Shelf {
         if self.language(case).is_some()
             && let Some(result) = self.outcome(case)
         {
-            what = format!("{} {what}", label(result));
+            what = about(result, what);
         }
         match self.titles(decision) {
             1 => what,
@@ -530,7 +534,7 @@ impl Shelf {
                     "The subtitle is stored separately. Check it before copying without a shift.".into()
                 }
                 Verdict::Fix(Change::Encode) => {
-                    "The timing fits, but the file uses an older text format, so players may show the wrong characters. A new copy fixes that."
+                    "The timing fits, but some players can’t read the text format of this file. A new copy fixes that."
                         .into()
                 }
                 Verdict::Missing => {
@@ -553,7 +557,7 @@ impl Shelf {
                     Doubt::Only { found, ready } => {
                         let rest = if ready { "" } else { ", and that file can’t be used as it is" };
                         let (found, asked) = (found.label(), target.label());
-                        return format!("Only {found} was found, not {asked}{rest}.");
+                        return format!("{found} was found instead of {asked}{rest}.");
                     }
                 }
                 .into(),
@@ -820,6 +824,14 @@ pub(super) fn label(result: &Outcome) -> String {
     }
 }
 
+/// Which language this is about. Another form of Chinese already says so.
+fn about(result: &Outcome, what: String) -> String {
+    match result.verdict {
+        Verdict::Review(Doubt::Only { .. }) => what,
+        _ => format!("{} {what}", label(result)),
+    }
+}
+
 /// What the check could not cover, in full sentences.
 pub(super) fn reasons(gaps: &[Gap]) -> String {
     let reasons: Vec<_> = gaps.iter().map(Gap::reason).collect();
@@ -842,7 +854,7 @@ pub(super) fn brief(problem: Problem) -> String {
                 Doubt::ReadOnly => "can’t save here",
                 Doubt::Identity => "unclear name",
                 Doubt::Script => "unclear kind of Chinese",
-                Doubt::Only { found, .. } => return format!("only in {}", found.label()),
+                Doubt::Only { found, .. } => return format!("{} instead", found.label()),
             }
             .into(),
         },
@@ -858,7 +870,7 @@ pub(super) fn brief_change(change: Change) -> String {
         ),
         Change::Speed { .. } => "drifting".into(),
         Change::Copy => "copy as is".into(),
-        Change::Encode => "older text format".into(),
+        Change::Encode => "unusual text format".into(),
     }
 }
 
@@ -877,9 +889,7 @@ pub(super) fn status(item: &Item) -> String {
                 let result = problem.target().and_then(|t| edition.outcome(t));
                 match result {
                     // The other languages can be fine.
-                    Some(result) if edition.results.len() > 1 => {
-                        format!("{} {}", label(result), brief(problem))
-                    }
+                    Some(result) if edition.results.len() > 1 => about(result, brief(problem)),
                     _ => brief(problem),
                 }
             })

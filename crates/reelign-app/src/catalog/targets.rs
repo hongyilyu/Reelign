@@ -2,8 +2,6 @@ use std::{ffi::OsStr, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::Script;
-
 /// Independent subtitle requests. A tag in a file name is a hint, never proof of its language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Target {
@@ -144,31 +142,27 @@ impl Hint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reading {
     pub name: Hint,
-    /// `Hint::Other` if the text is not Chinese, or the name says a language other than English.
+    /// `Hint::Other` if the text is not Chinese.
     pub text: Hint,
 }
 
 impl Reading {
     pub fn new<'a>(name: Hint, cues: impl Iterator<Item = &'a str>) -> Self {
-        // A bilingual file can be named after either half.
-        let readable =
-            name.chinese() || matches!(name, Hint::Unknown | Hint::Tagged(Target::English));
-        let text = match readable.then(|| Script::of_chinese(cues)).flatten() {
-            Some(Script::Simplified) => Hint::Tagged(Target::Simplified),
-            Some(Script::Traditional) => Hint::Tagged(Target::Traditional),
-            Some(Script::Bilingual) => Hint::Tagged(Target::Bilingual),
-            Some(Script::Chinese) => Hint::Chinese,
-            _ => Hint::Other,
+        let text = match name {
+            // Signs in Japanese can look like Chinese.
+            Hint::Forced | Hint::Other | Hint::Tagged(Target::Japanese) => Hint::Other,
+            _ => crate::text::chinese(cues),
         };
         Self { name, text }
     }
 
     /// The part that decides about this request.
     pub fn hint(&self, target: Target) -> Hint {
-        if target.chinese() {
-            self.text
-        } else {
-            self.name
+        match self.text {
+            _ if !target.chinese() => self.name,
+            // Only its form is unclear. It has no translation.
+            Hint::Chinese if target == Target::Bilingual => Hint::Other,
+            text => text,
         }
     }
 
@@ -195,9 +189,8 @@ pub(crate) fn language_tag(part: &str) -> Hint {
         "hant" | "traditional" | "cht" | "繁體" | "繁體中文" | "繁体" | "繁体中文" | "繁中"
         | "tc" => Traditional,
         "zheng" | "chseng" | "chteng" | "中英" | "简英" | "簡英" | "繁英" | "双语" | "雙語"
-        | "中英双语" | "中英雙語" | "简英双语" | "繁英雙語" | "双语字幕" | "中英字幕" => {
-            Bilingual
-        }
+        | "中英双语" | "中英雙語" | "简英双语" | "簡英雙語" | "繁英双语" | "繁英雙語"
+        | "双语字幕" | "中英字幕" => Bilingual,
         "en" | "eng" | "english" | "英文" | "英语" | "英語" => English,
         "es" | "spa" | "spanish" => Spanish,
         "fr" | "fre" | "fra" | "french" => French,
@@ -286,11 +279,9 @@ pub(crate) fn download_language(path: &Path, language: &str) -> Option<Hint> {
     }
     match (&tagged, &declared) {
         (Hint::Other | Hint::Forced | Hint::Unknown, _) => None,
-        (
-            Hint::Tagged(Bilingual),
-            Hint::Chinese | Hint::Tagged(English | Simplified | Traditional),
-        ) => Some(tagged),
-        (Hint::Chinese, Hint::Tagged(Simplified | Traditional)) => Some(declared),
+        (Hint::Tagged(Bilingual), Hint::Tagged(English)) => Some(tagged),
+        // The text tells which form it is.
+        _ if tagged.chinese() && declared.chinese() => Some(tagged),
         _ if tagged == declared => Some(declared),
         _ => None,
     }
@@ -473,10 +464,13 @@ mod tests {
         assert_eq!(tag("Film.en.HI.srt", "en"), Some(Hint::Tagged(English)));
         assert_eq!(tag("It.en.srt", "en"), Some(Hint::Tagged(English)));
         assert_eq!(tag("It.srt", "en"), Some(Hint::Tagged(English)));
-        assert_eq!(tag("zh-TW.srt", "zh-cn"), None);
         assert_eq!(tag("zh-TW.srt", "zh-tw"), Some(Hint::Tagged(Traditional)));
         assert_eq!(tag("fr-CA.srt", "fr"), Some(Hint::Tagged(French)));
-        assert_eq!(tag("Film.zh-cn.srt", "zh-tw"), None);
+        assert_eq!(
+            tag("Film.zh-cn.srt", "zh-tw"),
+            Some(Hint::Tagged(Simplified))
+        );
+        assert_eq!(tag("Film.zh-cn.srt", "fr"), None);
         assert_eq!(
             tag("Film.zh.en.srt", "zh-cn"),
             Some(Hint::Tagged(Bilingual))

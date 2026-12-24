@@ -608,21 +608,21 @@ fn another_form_of_chinese_is_named_and_accepted_once_per_season() {
     assert_eq!(
         briefs,
         [
-            "2 episodes, only in Traditional Chinese",
-            "only in Chinese + English",
-            "only in Traditional Chinese",
+            "2 episodes, Traditional Chinese instead",
+            "Chinese + English instead",
+            "Traditional Chinese instead",
         ]
     );
     let film = &shelf.decisions[2];
     assert_eq!(
         shelf.sentence(film),
-        "Only Traditional Chinese was found, not Simplified Chinese."
+        "Traditional Chinese was found instead of Simplified Chinese."
     );
     let topic = shelf.topic(film.cases[0]);
     assert_eq!(topic, shelf.topic(shelf.decisions[0].cases[0]));
     assert_eq!(
         topic.headline(3, None),
-        "3 have only Traditional Chinese, not Simplified Chinese"
+        "3 have Traditional Chinese instead of Simplified Chinese"
     );
     assert_eq!(mark(&shelf.catalog.items[3]), Mark::Decide);
     assert!(shelf.fix(film.cases[0], None, 0).is_none());
@@ -641,9 +641,37 @@ fn another_form_of_chinese_is_named_and_accepted_once_per_season() {
     let first = &shelf.decisions[0];
     assert_eq!(
         shelf.sentence(first),
-        "Only Traditional Chinese was found, not Simplified Chinese, and that file can’t be used as it is."
+        "Traditional Chinese was found instead of Simplified Chinese, and that file can’t be used as it is."
     );
     assert!(shelf.needs_own_look(first.cases[0]));
+}
+
+#[test]
+fn another_form_of_chinese_reads_well_beside_other_languages_and_failures() {
+    let only = Verdict::Review(Doubt::Only {
+        found: Target::Traditional,
+        ready: true,
+    });
+    let simplified = |mut item: Item, gaps| {
+        let results = &mut item.editions[0].results;
+        results.push(Outcome {
+            target: Target::Simplified,
+            verdict: only,
+            gaps,
+            ..results[0].clone()
+        });
+        two_languages(vec![item])
+    };
+    let fine = film(1, "Moon (2009)", Verdict::InSync);
+    let shelf = simplified(fine.clone(), vec![]);
+    let text = "Traditional Chinese instead";
+    assert_eq!(shelf.brief(&shelf.decisions[0]), text);
+    assert_eq!(status(&shelf.catalog.items[0]), text);
+    assert!(!shelf.needs_own_look(shelf.decisions[0].cases[0]));
+    // The unreadable file could be the right one, so nobody accepts this unseen.
+    let gap = Gap::File("Cannot check Moon.chs.srt.".into());
+    let shelf = simplified(fine, vec![gap]);
+    assert!(shelf.needs_own_look(shelf.decisions[0].cases[0]));
 }
 
 #[test]
@@ -653,7 +681,7 @@ fn a_copy_for_an_older_text_format_goes_where_players_will_use_it() {
     taken.editions[0].results[0].name_taken = true;
     let shelf = shelf(vec![film(1, "Moon (2009)", encode), taken]);
     let saves = shelf.decisions.iter().map(|d| {
-        assert!(shelf.sentence(d).contains("older text format"));
+        assert!(shelf.sentence(d).contains("text format"));
         assert_eq!(shelf.topic(d.cases[0]), Topic::Copy);
         shelf.fix(d.cases[0], None, 0).map(|fix| fix.save)
     });

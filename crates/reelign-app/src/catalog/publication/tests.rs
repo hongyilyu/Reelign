@@ -583,7 +583,7 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let mut f = Fixture::new().await?;
-        // Two characters could belong to any form of Chinese.
+        // Two characters could be Simplified or Traditional.
         let short = |text: &str| {
             text.replace("<i>Keep me</i>\r\n", "")
                 .replace("<i>Keep me</i>\n", "")
@@ -591,7 +591,7 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
         f.rename("zh", short(ORIGINAL).as_bytes())?;
         execute(Command::Targets(vec![
             Target::Simplified,
-            Target::Bilingual,
+            Target::Traditional,
         ]))
         .await?;
         let mut preview = f.preview(Proposal::Offset);
@@ -609,7 +609,7 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
         execute(choose(Target::Simplified, Save::BesideVideo)).await?;
         let dest = f.video.with_extension("zh.srt");
         // Both use the name `.zh.srt`, so the second copy goes to the exports folder.
-        let exports = execute(choose(Target::Bilingual, Save::BesideVideo)).await?;
+        let exports = execute(choose(Target::Traditional, Save::BesideVideo)).await?;
         let local = &exports.items[0].editions[0].publications[0];
         assert_eq!(local.state, SaveState::Exported);
         assert_ne!(local.path, dest);
@@ -983,8 +983,8 @@ async fn the_inspector_can_warn_about_source_names_and_unconfirmed_languages() -
     app.scope(async || {
         let f = Fixture::new().await?;
         let mut file = f.preview(Proposal::Offset);
-        assert!(file.tagged_for(&f.video, Target::English));
-        assert!(!file.tagged_for(&f.video, Target::French));
+        let languages = file.languages(&f.video, &[Target::English, Target::French]);
+        assert_eq!(languages, [(Target::English, true)]);
         assert!(!file.occupies_destination(&f.video, Target::English));
         file.origin = f.output.clone().into();
         assert!(file.occupies_destination(&f.video, Target::English));

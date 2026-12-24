@@ -698,14 +698,14 @@ fn equivalent_download_keeps_the_playable_or_writable_local_file()
             "zh.srt",
             "zh-cn",
             Target::Simplified,
-            "把门关上。",
+            "把门关上，我们明天再说吧。",
         ),
         (
             Origin::File,
             "zh.srt",
             "zh-tw",
             Target::Traditional,
-            "把門關上。",
+            "把門關上，我們明天再說吧。",
         ),
     ] {
         let embedded = matches!(origin, Origin::Embedded(_));

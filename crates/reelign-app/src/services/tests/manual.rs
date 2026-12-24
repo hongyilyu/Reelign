@@ -332,6 +332,23 @@ fn an_earlier_download_is_kept_for_the_language_of_its_text() -> Test {
 }
 
 #[test]
+fn a_new_plex_track_replaces_only_a_text_in_the_same_form() -> Test {
+    let track = |id: &str, line: &str| {
+        let text = format!("1\n00:00:01,000 --> 00:00:02,000\n{line}\n");
+        Track::read("selected.srt", id.into(), "chi", text.into())
+    };
+    let traditional = "你說什麼？我們還沒準備好。";
+    for (line, kept) in [("你说什么？我们还没准备好。", 2), (traditional, 1)] {
+        let mut report = Report::default();
+        report.record(Source::PlexSelected, "", track("1", traditional));
+        report.carry_tracks(|_| true);
+        report.record(Source::PlexSelected, "", track("2", line));
+        assert_eq!(report.attempts.len(), kept, "{line}");
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_provider_codes_retain_text_without_claiming_a_fresh_lookup() -> Test {
     let mut report = Report::default();
     let source = Source::SubDl;

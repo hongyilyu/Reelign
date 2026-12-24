@@ -62,6 +62,8 @@ pub(crate) enum Failure {
     Unmapped,
     #[error("Unreadable service response or subtitle")]
     InvalidResponse,
+    #[error("Unknown text encoding in the subtitle")]
+    UnknownEncoding,
     #[error("Subtitle or response exceeds the size limit")]
     TooLarge,
 }
@@ -158,7 +160,7 @@ impl Track {
             return Err(Failure::TooLarge);
         }
         let path = Path::new(name);
-        let text = decode(&bytes).ok_or(Failure::InvalidResponse)?.text;
+        let (text, _) = decode(&bytes).ok_or(Failure::UnknownEncoding)?;
         let tag = targets::download_language(path, language);
         let track = Self {
             id,

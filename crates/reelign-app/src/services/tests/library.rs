@@ -791,10 +791,17 @@ fn downloads_in_older_encodings_keep_their_characters() -> Test {
         // The provider said Simplified.
         assert_eq!(track.reading().rank(Target::Traditional), Some(0));
         assert_eq!(track.reading().rank(Target::Simplified), None);
+        // So did the file name, and the text settles it.
+        let bytes = encoding.encode(&text).0.into_owned();
+        let Outcome::Track(track) = Track::read("Film.cht.srt", "42".into(), "zh-cn", bytes)?
+        else {
+            panic!("missing track")
+        };
+        assert!(!track.language_conflict);
     }
     let french = encoding_rs::WINDOWS_1252.encode("1\n00:00:01,000 --> 00:00:02,000\nOù ?\n");
     let read = Track::read("Film.srt", "42".into(), "fr", french.0.into_owned());
-    assert!(matches!(read, Err(Failure::InvalidResponse)));
+    assert!(matches!(read, Err(Failure::UnknownEncoding)));
     Ok(())
 }
 
