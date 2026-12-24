@@ -104,11 +104,13 @@ fn weigh(
     }
     let mut fixes: Vec<usize> = vec![];
     for i in fixable {
-        if !fixes
-            .iter()
-            .any(|&f| same_result(&previews[f], &previews[i]))
-        {
-            fixes.push(i);
+        let parts = |file: usize| previews[file].proposal == Proposal::Matched;
+        let same = |file: &&mut usize| same_result(&previews[**file], &previews[i]);
+        match fixes.iter_mut().find(same) {
+            // The simpler change is the safer one.
+            Some(file) if parts(*file) && !parts(i) => *file = i,
+            Some(_) => {}
+            None => fixes.push(i),
         }
     }
     let sections = with(Proposal::Sections);
@@ -241,7 +243,7 @@ fn expected(target: Target) -> Script {
 /// a cut. Then either one will do.
 fn same_result(a: &Preview, b: &Preview) -> bool {
     let near = |(a, b): &(&Line, &Line)| match (&a.proposed, &b.proposed) {
-        (Some(a), Some(b)) => a.start.abs_diff(b.start) <= 700,
+        (Some(a), Some(b)) => a.start.abs_diff(b.start).max(a.end.abs_diff(b.end)) <= 700,
         _ => false,
     };
     let lines = || a.cues.iter().zip(&b.cues);
@@ -338,6 +340,36 @@ mod tests {
             decide(vec![first(), other], true),
             (Verdict::Review(Doubt::Choice), vec![0, 1])
         );
+        // One shift for the whole file is safer than many.
+        let parts = file("Subs/Harbor.S02E01.en.srt", Proposal::Matched, -2_400);
+        assert_eq!(
+            decide(vec![parts, first()], true),
+            (Verdict::Fix(Change::Shift(-2_400)), vec![1])
+        );
+        // Or they come up together, but stay on screen for longer.
+        let mut longer = first();
+        for line in &mut longer.cues {
+            line.proposed = line.proposed.clone().map(|t| t.start..t.end + 5_000);
+        }
+        assert_eq!(
+            decide(vec![longer, first()], true),
+            (Verdict::Review(Doubt::Choice), vec![0, 1])
+        );
+    }
+
+    #[test]
+    fn one_result_may_differ_in_a_tenth_of_the_lines() {
+        let mut file = file("Harbor.S02E01.en.srt", Proposal::Matched, 0);
+        file.cues = vec![file.cues[0].clone(); 10];
+        let moved = |count: usize, ms: u32| {
+            let mut other = file.clone();
+            for line in &mut other.cues[..count] {
+                line.proposed = line.proposed.clone().map(|t| t.start + ms..t.end + ms);
+            }
+            same_result(&file, &other)
+        };
+        assert!(moved(10, 700) && !moved(10, 701));
+        assert!(moved(1, 5_000) && !moved(2, 5_000));
     }
 
     #[test]

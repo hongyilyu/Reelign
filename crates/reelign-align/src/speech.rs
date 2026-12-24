@@ -22,7 +22,7 @@ const DELAYS: usize = 2 * REACH + 1;
 // These values were chosen on 27 films and then tried on 14 others.
 /// What every part of a file has to show.
 const CLEAR: f32 = 5.;
-/// Not even clear lines can show that much in a tenth of fewer.
+/// With fewer lines, a tenth is too small to show that much.
 const FEWEST: usize = 30;
 /// What is left of the odds for a line that touches no voice. One such line proves little.
 const MISS: f32 = 0.7;
@@ -56,6 +56,8 @@ pub struct SpeechFit {
 struct Path {
     speed: f64,
     delays: Vec<usize>,
+    /// The evidence of each line alone.
+    own: Vec<f32>,
     /// Evidence before each line and after the last, less the price of every cut.
     evidence: Vec<f32>,
 }
@@ -162,6 +164,7 @@ impl SpeechTrack {
             end = from;
         }
         let mut total = if speed == 1. { 0. } else { -SPEED_PRICE };
+        let mut own = vec![];
         let mut evidence = vec![total];
         for (i, line) in lines.iter().enumerate() {
             let delay = delays[i];
@@ -169,12 +172,14 @@ impl SpeechTrack {
                 total -= cut(delays[i - 1])[delay];
             }
             let (starts, stops) = self.heard(line, speed);
-            total += starts[delay] + stops[delay];
+            own.push(starts[delay] + stops[delay]);
+            total += own[i];
             evidence.push(total);
         }
         Path {
             speed,
             delays,
+            own,
             evidence,
         }
     }
@@ -213,28 +218,40 @@ impl Path {
             && (0..=lines - 2 * tenth).all(|from| clear(from, from + 2 * tenth))
     }
 
-    /// The lines of a scene that the film lacks have no place in it. Of the lines that would be
-    /// out of order, those with the most evidence keep their times. The others give way.
-    fn make_way(&self, lines: &[Range<f64>], shifts: &mut [f64]) {
-        let start = |line: usize, shifts: &[f64]| lines[line].start + shifts[line];
+    /// Lines that nobody speaks can end up anywhere, even out of order. Then those with the most
+    /// evidence keep their times. The others follow the lines around them. If those moved apart,
+    /// the film lacks a scene, and its lines have to give way.
+    fn make_way(&self, lines: &mut [Range<f64>], shifts: &mut [f64]) {
+        let time = |(line, shift): (&Range<f64>, &f64)| line.start + shift;
+        let mut starts: Vec<_> = lines.iter().zip(&*shifts).map(time).collect();
         // For each line, the most evidence that lines in order can have up to it, and the line
         // before it.
         let mut best: Vec<(f32, Option<usize>)> = Vec::with_capacity(lines.len());
         for i in 0..lines.len() {
-            let earlier = (0..i).filter(|&j| start(j, shifts) <= start(i, shifts));
+            let earlier = (0..i).filter(|&j| starts[j] <= starts[i]);
             let before = earlier.max_by(|&a, &b| best[a].0.total_cmp(&best[b].0));
-            let own = (self.evidence[i + 1] - self.evidence[i]).max(0.01);
-            best.push((own + before.map_or(0., |line| best[line].0), before));
+            let before_it = before.map_or(0., |line| best[line].0);
+            best.push((before_it + self.own[i].max(0.01), before));
         }
         let most = |a: &usize, b: &usize| best[*a].0.total_cmp(&best[*b].0);
         let mut kept = (0..lines.len()).max_by(most);
+        let mut after = None;
         for i in (0..lines.len()).rev() {
             if kept == Some(i) {
                 kept = best[i].1;
-            } else if i + 1 < lines.len() {
-                // Right before the next line, where nobody will notice them.
-                shifts[i] = start(i + 1, shifts) - 1. - lines[i].start;
+                after = Some(shifts[i]);
+                continue;
             }
+            let before = kept.map(|line| shifts[line]);
+            match (before, after) {
+                (Some(a), Some(b)) if f64::abs(a - b) > AGREEMENT_MS => {
+                    // Right before the next line and very short, so that nobody will notice.
+                    shifts[i] = starts[i + 1] - 1. - lines[i].start;
+                    lines[i].end = lines[i].start + 1.;
+                }
+                _ => shifts[i] = after.or(before).unwrap_or_default(),
+            }
+            starts[i] = lines[i].start + shifts[i];
         }
     }
 
@@ -244,7 +261,8 @@ impl Path {
         let scaled = |line: &Range<u32>| {
             f64::from(line.start) * self.speed..f64::from(line.end) * self.speed
         };
-        let scaled: Vec<_> = lines.iter().map(scaled).collect();
+        let mut scaled: Vec<_> = lines.iter().map(scaled).collect();
+        self.make_way(&mut scaled, &mut shifts);
         let fits = |shifts: &[f64]| {
             let moves = lines.iter().zip(&scaled).zip(shifts);
             let mut moves =
@@ -266,8 +284,6 @@ impl Path {
         let together = sorted[sorted.len() - 1] - sorted[0] <= AGREEMENT_MS && !fits(&one);
         if together {
             shifts = one;
-        } else {
-            self.make_way(&scaled, &mut shifts);
         }
         SpeechFit {
             alignment: if !together {

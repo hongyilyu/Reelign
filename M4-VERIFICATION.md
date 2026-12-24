@@ -30,7 +30,7 @@ Each title has four eligible writes. They cover an unchanged separate track, a u
 
 ### Additional Linux timing experiments
 
-Two one-time diagnostics used synthetic masks without writing any files. They tested the engine before the current speech matcher. With it, speech alone would have admitted 73 of 144 edits across a long silence and 38 of 144 short edits. One 120 ms short edit would have left a 110 ms error. The earlier engine admitted 103 and 38 respectively. These are potential decisions on deliberately adversarial data.
+Two one-time diagnostics used synthetic masks without writing any files. They tested the engine before the current speech matcher. With that engine, speech alone would have admitted 73 of 144 edits across a long silence and 38 of 144 short edits. One 120 ms short edit would have left a 110 ms error. The earlier engine admitted 103 and 38 respectively. These are potential decisions on deliberately adversarial data.
 
 A separate set of eight titles tested the guide requirement against 64 clean and 432 edited inputs, including 1–3 and 4–6 line changes and cuts across silence. The ideal guide selected 40 of 64 eligible inputs (62.5%) and none of the 432 edits. It sent 456 of 496 to review, including all 24 speed changes across silence. Across 4,320 selected boundaries the median error was 10 ms, p95 was 11 ms and the maximum was 12 ms. These are timing predictions with a truth-derived guide. No automatic files were saved in either diagnostic. The in-repository regression exercises the guide veto with four close speech fits.
 

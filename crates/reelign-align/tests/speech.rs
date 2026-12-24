@@ -146,7 +146,9 @@ fn lines_of_a_scene_that_the_film_lacks_give_way() -> Result<(), ReviewReason> {
     let lines = dialogue(600);
     let audio = speech(&lines, 2_600_000);
     for (extra, at) in [(10, 150), (60, 150), (60, 450)] {
-        let missing = scene(extra, lines[at - 1].end, 3_850, random(17));
+        let mut missing = scene(extra, lines[at - 1].end, 3_850, random(17));
+        // They stay on screen for a while, so they overlap.
+        missing.iter_mut().for_each(|line| line.end += 4_000);
         let longer = missing[missing.len() - 1].end - lines[at - 1].end;
         let mut shown = lines[..at].to_vec();
         shown.extend(missing);
@@ -154,8 +156,25 @@ fn lines_of_a_scene_that_the_film_lacks_give_way() -> Result<(), ReviewReason> {
         let mut fit = audio.assess(&shown)?;
         assert_eq!(fit.alignment, Alignment::Parts);
         assert!(fit.times.is_sorted_by_key(|line| line.start));
-        fit.times.drain(at..at + extra as usize);
-        assert!(wrong(&fit, &lines, 700) <= 2, "{extra} {at}");
+        let missing: Vec<_> = fit.times.drain(at..at + extra as usize).collect();
+        assert!(wrong(&fit, &lines, 700) <= 1, "{extra} {at}");
+        let late = missing.iter().filter(|line| line.end > lines[at].end);
+        assert!(late.count() <= 1, "{extra} {at}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_song_that_nobody_speaks_stays_with_the_lines_around_it() -> Result<(), ReviewReason> {
+    let lines = dialogue(600);
+    for song in [0..30, 300..330, 570..600] {
+        let mut spoken = lines.clone();
+        spoken.drain(song);
+        let audio = speech(&spoken, 2_600_000);
+        assert_eq!(audio.assess(&lines)?.alignment, Alignment::Unchanged);
+        let fit = audio.assess(&retime(&lines, |ms| ms + 3_000))?;
+        assert!(matches!(fit.alignment, Alignment::Offset(_)));
+        assert_eq!(wrong(&fit, &lines, 60), 0);
     }
     Ok(())
 }
