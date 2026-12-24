@@ -2,7 +2,7 @@ use std::{ffi::OsStr, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::{Timed, chinese};
+use crate::text::{Timed, chinese, language};
 
 /// Independent subtitle requests. A tag in a file name is a hint, never proof of its language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -140,22 +140,25 @@ impl Hint {
 }
 
 /// What a file's name and its text say about the language. Characters tell the forms of
-/// Chinese apart, so a request for Chinese goes by the text. Any other goes by the name.
+/// Chinese apart, so a request for Chinese goes by the text. Any other goes by the name, or
+/// by the text if the name has no language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reading {
     pub name: Hint,
-    /// `Hint::Other` if the text is not Chinese.
+    /// The form of Chinese, or `Hint::Other` if it is not Chinese. For a name without a
+    /// language it can also be another language, or unknown.
     pub text: Hint,
     /// The check read this file but could not settle its timing.
     pub untimed: bool,
 }
 
 impl Reading {
-    pub fn new<'a>(name: Hint, cues: impl Iterator<Item = Timed<'a>>) -> Self {
+    pub fn new<'a>(name: Hint, cues: impl Iterator<Item = Timed<'a>> + Clone) -> Self {
         // A file named in another language only answers for Chinese if it has both.
-        let text = match chinese(cues) {
+        let text = match chinese(cues.clone()) {
             _ if name == Hint::Forced => Hint::Other,
             text @ Hint::Tagged(Target::Bilingual) => text,
+            Hint::Other if name == Hint::Unknown => language(cues),
             text if name.chinese() || name == Hint::Unknown => text,
             _ => Hint::Other,
         };
@@ -169,7 +172,9 @@ impl Reading {
     /// The part that decides about this request.
     pub fn hint(&self, target: Target) -> Hint {
         match self.text {
+            text if self.name == Hint::Unknown && text != Hint::Unknown && !text.chinese() => text,
             _ if !target.chinese() => self.name,
+            Hint::Unknown => Hint::Other,
             // Only its form is unclear. It has no translation.
             Hint::Chinese if target == Target::Bilingual => Hint::Other,
             text => text,
@@ -181,7 +186,7 @@ impl Reading {
     }
 
     pub fn label(&self) -> &'static str {
-        if self.text.chinese() || self.name.chinese() {
+        if self.text.chinese() || self.name.chinese() || self.name == Hint::Unknown {
             self.text.label()
         } else {
             self.name.label()

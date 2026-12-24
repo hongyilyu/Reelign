@@ -83,12 +83,7 @@ impl Preview {
     /// read it before it is saved. A file with just the name of its video needs no such look.
     pub(in crate::catalog) fn unproven(&self, video: &Path, target: Target) -> bool {
         let named = |path| !same_name(video, path);
-        self.origin.path().is_some_and(named)
-            && matches!(
-                self.reading(video).hint(target),
-                Hint::Unknown | Hint::Chinese
-            )
-            && self.language() != Some(target)
+        self.origin.path().is_some_and(named) && self.reading(video).hint(target) == Hint::Unknown
     }
 
     /// The targets this candidate can be saved for, after reading its text once. `true` marks
@@ -105,13 +100,7 @@ impl Preview {
         let supports = |&target: &Target| {
             reading.rank(target).is_some() && (local || reading.hint(target) != Hint::Unknown)
         };
-        let mut shown = reading;
-        if reading.name == Hint::Unknown
-            && let Some(language) = self.language()
-        {
-            shown.name = Hint::Tagged(language);
-        }
-        let suggest = |target| (target, shown.hint(target) == Hint::Tagged(target));
+        let suggest = |target| (target, reading.hint(target) == Hint::Tagged(target));
         let targets = targets.iter().copied();
         targets.filter(supports).map(suggest).collect()
     }
@@ -138,12 +127,6 @@ impl Preview {
             self.proposal = Proposal::Offset;
         }
         Ok(())
-    }
-
-    /// Whether the candidate already occupies the primary sidecar path.
-    pub fn occupies_destination(&self, video: &Path, target: Target) -> bool {
-        let output = target.sidecar_path(video);
-        self.origin.path() == Some(output.as_path())
     }
 }
 

@@ -55,7 +55,7 @@ pub(super) fn other_form(
 ) -> (Verdict, Vec<usize>) {
     let asked = |i: usize| targets.iter().any(|&t| readings[i].rank(t).is_some());
     let unasked = |i: usize| match readings[i].text {
-        Hint::Tagged(form) if target.chinese() && !asked(i) => {
+        Hint::Tagged(form) if target.chinese() && form.chinese() && !asked(i) => {
             Some((previews[i].proposal != Proposal::InSync, form, i))
         }
         _ => None,
@@ -187,10 +187,10 @@ pub(super) fn merge_local_copies(
     }
 }
 
-/// A file without a label stands for one language: the one its text is clearly in, or else the
-/// first requested one that no labeled file covers and that its writing allows. Chinese goes by
-/// the text instead. A language with an unreadable file of its own comes last. Returns the files
-/// that fit several languages.
+/// If neither its name nor its text shows the language, a file stands for one language: the
+/// first requested one that no labeled file covers and that its writing allows. So does one that
+/// already plays, whatever its text says. A language with an unreadable file of its own comes
+/// last. Returns the files that fit several languages.
 pub(super) fn assign_languages(
     readings: &mut [Reading],
     previews: &[Preview],
@@ -211,13 +211,19 @@ pub(super) fn assign_languages(
         if reading.name != Hint::Unknown {
             continue;
         }
+        let clear = !reading.text.chinese() && reading.text != Hint::Unknown;
+        if clear && file.proposal != Proposal::InSync {
+            continue;
+        }
         let script = file.script();
-        // One that already fits stays available, whatever it is in.
-        let known = file
-            .language()
-            .filter(|language| targets.contains(language) || file.proposal != Proposal::InSync);
-        let fits = |&&target: &&Target| {
-            !target.chinese() && known.map_or(expected(target) == script, |known| known == target)
+        let asked = |target: &Target| reading.text == Hint::Tagged(*target);
+        let fits = |target: &&Target| {
+            !target.chinese()
+                && if clear && targets.iter().any(asked) {
+                    asked(target)
+                } else {
+                    expected(**target) == script
+                }
         };
         if targets.iter().filter(fits).count() > 1 {
             guesses.push(i);

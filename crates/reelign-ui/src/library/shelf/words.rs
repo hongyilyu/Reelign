@@ -1,10 +1,13 @@
 //! What lists, headlines and sentences call things.
 
+use std::path::PathBuf;
+
 use reelign_app::{
-    AiTiming, Change, Doubt, Gap, Item, Outcome, Problem, Save, SavePreference, SaveState, Verdict,
+    AiTiming, Change, Doubt, Gap, Item, Outcome, Place, Problem, Publication, Save, SavePreference,
+    SaveState, Verdict,
 };
 
-use super::{Case, Mark, Place, Shelf, mark};
+use super::{Case, Mark, Shelf, mark};
 
 impl Shelf {
     /// Where a fix will go. The original always stays as it is.
@@ -22,6 +25,10 @@ impl Shelf {
             return "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
                 .into();
         }
+        let name = |path: PathBuf| {
+            let name = path.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned()
+        };
         let place = match (save, self.place(case)) {
             (Save::Alternate, _) => {
                 return "Keeps an alternate beside the subtitle or, for downloads, the video. \
@@ -31,30 +38,58 @@ impl Shelf {
             (Save::Export, _) if chosen == SavePreference::Export => {
                 return "Saves to Reelign’s exports folder as selected in Settings.".into();
             }
-            (Save::Export, _) if many => {
-                "Nothing can be saved next to these videos, so the copies go to Reelign’s exports folder.".into()
-            }
-            (Save::Export, _) => {
-                "Nothing can be saved next to this video, so the copy goes to Reelign’s exports folder.".into()
-            }
-            (_, Place::Usual) if many => "Saves a new file next to each video.".into(),
-            _ if many => {
+            (_, Place::Usual(_)) if many => "Saves a new file next to each video.".into(),
+            (_, Place::Usual(path)) => format!("Saves {} next to the video.", name(path)),
+            (_, Place::Second(_)) if many => {
                 "The names a player looks for are taken, so each copy gets another name next to its video.".into()
             }
-            (_, place) => {
-                let target = case.problem.target();
-                let path = target.and_then(|target| self.edition(case).copy_path(target));
-                let path = path.unwrap_or_default();
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                match place {
-                    Place::Usual => format!("Saves {name} next to the video."),
-                    _ => format!(
-                        "The name a player looks for is taken, so this saves {name} next to the video."
-                    ),
-                }
+            (_, Place::Second(path)) => format!(
+                "The name a player looks for is taken, so this saves {} next to the video.",
+                name(path)
+            ),
+            (_, Place::Exports) if many => {
+                "The copies can’t go next to these videos, so they go to Reelign’s exports folder.".into()
+            }
+            (_, Place::Exports) => {
+                "The copy can’t go next to this video, so it goes to Reelign’s exports folder.".into()
             }
         };
         format!("{place} Your files stay as they are.")
+    }
+
+    /// Where the copies of a save are. Each belongs to the file with this number.
+    pub fn saved(&self, copies: &[(i64, &Publication)]) -> String {
+        const EXPORTS: &str = "in Reelign’s exports folder";
+        let place = |&(id, copy): &(i64, &Publication)| {
+            let video = self.find(id).and_then(|(_, edition)| edition.path.parent());
+            match copy.state {
+                SaveState::Exported => EXPORTS,
+                _ if copy.path.parent() == video => "next to the video",
+                _ => "next to the subtitle",
+            }
+        };
+        let files = copies.iter().map(|&(id, _)| id).collect();
+        let mut text = format!("Saved {}", self.names(&files));
+        let places: Vec<_> = copies.iter().map(place).collect();
+        match places.iter().filter(|&&place| place == EXPORTS).count() {
+            0 if places.iter().any(|&place| place != places[0]) => text.push('.'),
+            exported if exported == 0 || exported == places.len() => {
+                let many = if exported == 0 && places.len() > 1 {
+                    "s"
+                } else {
+                    ""
+                };
+                text.push_str(&format!(" {}{many}.", places[0]));
+            }
+            n => text.push_str(&format!(
+                ". {} went to Reelign’s exports folder.",
+                number(n)
+            )),
+        }
+        if copies.iter().any(|(_, copy)| copy.needs_refresh) {
+            text.push_str(" Plex refresh pending. Retry from the saved copy.");
+        }
+        text
     }
 }
 

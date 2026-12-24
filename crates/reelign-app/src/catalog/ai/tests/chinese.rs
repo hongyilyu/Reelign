@@ -11,7 +11,12 @@ type Files<'a> = &'a [(&'a str, &'a str, u32, Proposal)];
 
 /// A film with these subtitles: the end of the name, the words, how late they are and
 /// what the check made of them. AI timing gets those the check could not settle.
-async fn film(library: &Library, files: Files<'_>, gbk: bool) -> Result<i64, Error> {
+async fn film(
+    library: &Library,
+    target: Target,
+    files: Files<'_>,
+    gbk: bool,
+) -> Result<i64, Error> {
     let id = (library.film("Harbor", 3_000).await).map_err(|_| Error::Invalid("no film"))?;
     let video = library.media.path().join("Harbor.mkv");
     fs::remove_file(video.with_extension("en.srt"))?;
@@ -37,7 +42,7 @@ async fn film(library: &Library, files: Files<'_>, gbk: bool) -> Result<i64, Err
         });
     }
     let open = |&i: &usize| files[i].3 == Proposal::Inspect;
-    result.target = Target::Simplified;
+    result.target = target;
     result.untimed = (0..files.len())
         .filter(open)
         .map(|file| Untimed { file, guess: false })
@@ -61,7 +66,7 @@ async fn an_older_encoding_becomes_unicode_even_if_the_times_fit() -> Test {
             .send(Command::Targets(vec![Target::Simplified]))
             .await?;
         let files = [("chs.srt", SIMPLIFIED, late, Proposal::Inspect)];
-        let id = film(&library, &files, true).await?;
+        let id = film(&library, Target::Simplified, &files, true).await?;
         let catalog = library.finish().await?;
         let film = edition(&catalog, id);
         assert_eq!(film.results[0].verdict, Verdict::Fix(change));
@@ -87,15 +92,20 @@ async fn an_older_encoding_becomes_unicode_even_if_the_times_fit() -> Test {
 
 #[tokio::test]
 async fn a_name_without_a_language_leaves_it_to_the_text_or_the_reader() -> Test {
-    for (text, late, verdict, guess) in [
-        (SIMPLIFIED, 400, Verdict::InSync, false),
-        (SIMPLIFIED, 3_000, Verdict::Fix(Change::Matched), false),
-        (UNCLEAR, 3_000, Verdict::Fix(Change::Matched), true),
+    use Target::{English, Simplified};
+    let fixed = Verdict::Fix(Change::Matched);
+    for (target, text, late, verdict, guess) in [
+        (Simplified, SIMPLIFIED, 400, Verdict::InSync, false),
+        (Simplified, SIMPLIFIED, 3_000, fixed, false),
+        (Simplified, UNCLEAR, 3_000, fixed, true),
+        (English, "Good morning, my friend.", 3_000, fixed, false),
+        (English, "Hello?", 3_000, fixed, true),
+        (English, "Hello?", 400, Verdict::InSync, false),
     ] {
         let service = Service::start(|_, body| in_order(body)).await?;
         let mut library = Library::new(&service).await?;
         let files = [("YYeTs.srt", text, late, Proposal::Inspect)];
-        let id = film(&library, &files, false).await?;
+        let id = film(&library, target, &files, false).await?;
         let catalog = library.finish().await?;
         let result = &edition(&catalog, id).results[0];
         assert_eq!((result.verdict, result.guess), (verdict, guess), "{text}");
@@ -120,7 +130,7 @@ async fn a_file_that_fits_but_cannot_be_saved_is_not_missing() -> Test {
         let service = Service::start(|_, body| in_order(body)).await?;
         let mut library = Library::new(&service).await?;
         let files = [("en-ja.srt", SIMPLIFIED, late, Proposal::Inspect)];
-        let id = film(&library, &files, gbk).await?;
+        let id = film(&library, Target::Simplified, &files, gbk).await?;
         let catalog = library.finish().await?;
         let result = &edition(&catalog, id).results[0];
         assert_eq!((result.verdict, &result.files[..]), (verdict, &[0][..]));
@@ -134,7 +144,7 @@ async fn a_file_that_fits_but_cannot_be_saved_is_not_missing() -> Test {
         ("en-ja.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
         ("chs.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
     ];
-    let id = film(&library, &files, false).await?;
+    let id = film(&library, Target::Simplified, &files, false).await?;
     let catalog = library.finish().await?;
     let result = &edition(&catalog, id).results[0];
     let fix = Verdict::Fix(Change::Matched);
@@ -151,7 +161,7 @@ async fn a_file_that_fits_but_cannot_be_saved_is_not_missing() -> Test {
         ("chs.srt", SIMPLIFIED, 9_000, Proposal::Inspect),
         ("en-ja.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
     ];
-    let id = film(&library, &files, false).await?;
+    let id = film(&library, Target::Simplified, &files, false).await?;
     let catalog = library.finish().await?;
     let result = &edition(&catalog, id).results[0];
     assert_eq!(result.gaps, [Gap::Ai(UNUSABLE.into())]);
@@ -167,7 +177,7 @@ async fn an_unclear_kind_of_chinese_still_needs_a_look() -> Test {
         let service = Service::start(|_, body| in_order(body)).await?;
         let mut library = Library::new(&service).await?;
         let files = [("zh.srt", UNCLEAR, late, Proposal::Inspect)];
-        let id = film(&library, &files, false).await?;
+        let id = film(&library, Target::Simplified, &files, false).await?;
         let catalog = library.finish().await?;
         let result = &edition(&catalog, id).results[0];
         assert_eq!((result.verdict, result.guess), (verdict, guess));
@@ -186,7 +196,7 @@ async fn another_form_of_chinese_is_named_if_nothing_else_fits() -> Test {
             ("chs.srt", SIMPLIFIED, 3_000, Proposal::Inspect),
             ("cht.srt", TRADITIONAL, 0, proposal),
         ];
-        let id = film(&library, &files, false).await?;
+        let id = film(&library, Target::Simplified, &files, false).await?;
         let catalog = library.finish().await?;
         let result = &edition(&catalog, id).results[0];
         let found = Target::Traditional;

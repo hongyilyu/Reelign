@@ -24,7 +24,7 @@ pub(crate) use ai::{Lane, supervise as supervise_ai};
 use model::CheckedEdition;
 pub use model::{
     AiTiming, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line,
-    Needs, Outcome, Preview, Problem, Question, Untimed, Verdict,
+    Needs, Outcome, Place, Preview, Problem, Question, Untimed, Verdict,
 };
 pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
@@ -469,6 +469,10 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
             ),
         );
     }
+    // A second video with the same name could claim a copy that was promised to the first.
+    let name = |(file, _): &(scan::Found, _)| file.path.with_extension("");
+    let new = (inventory.files.iter()).filter(|(file, _)| !existing.contains_key(&file.path));
+    let twins: HashSet<_> = new.map(name).collect();
     for (file, inputs) in inventory.files {
         let stamp = &inputs.stamp;
         let title = file.title;
@@ -476,7 +480,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
         let episode = file.episode.map(i64::from);
         let ambiguous = file.ambiguous;
         if let Some((id, old, has_evidence)) = existing.get(&file.path) {
-            let changed = old != stamp;
+            let changed = old != stamp || twins.contains(&file.path.with_extension(""));
             let policy = if *has_evidence {
                 inputs::VideoPolicy::RequireMatch
             } else {

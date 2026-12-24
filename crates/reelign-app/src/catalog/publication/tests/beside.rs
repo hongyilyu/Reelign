@@ -1,7 +1,7 @@
 //! The user's own file can have the name a player looks for. The copy then goes beside it.
 
 use super::*;
-use crate::{Catalog, Change, Outcome, Verdict};
+use crate::{Catalog, Change, Outcome, Place, Verdict};
 use std::os::unix::fs::PermissionsExt;
 
 impl Fixture {
@@ -47,12 +47,11 @@ impl Fixture {
     }
 
     /// Problems left, and where the next copy would go.
-    fn state(&self, catalog: &Catalog) -> (usize, Option<PathBuf>) {
+    fn state(&self, catalog: &Catalog) -> (usize, Place) {
         let editions = catalog.items.iter().flat_map(|item| &item.editions);
         let edition = editions.into_iter().find(|e| e.id == self.edition);
-        edition.map_or((0, None), |e| {
-            (e.problems().count(), e.copy_path(Target::English))
-        })
+        let edition = edition.unwrap_or_else(|| panic!("no edition"));
+        (edition.problems().count(), edition.place(Target::English))
     }
 }
 
@@ -65,7 +64,7 @@ async fn a_taken_name_sends_the_copy_beside_it_and_settles_the_title() -> Result
             let f = Fixture::occupied().await?;
             let approval = f.result(Proposal::Offset).await?;
             let before = execute(Command::List).await?;
-            assert_eq!(f.state(&before), (1, Some(f.second())));
+            assert_eq!(f.state(&before), (1, Place::Second(f.second())));
             let saved = execute(save(approval)).await?;
             let copy = &saved.items[0].editions[0].publications[0];
             assert_eq!((copy.state, &copy.path), (SaveState::Saved, &f.second()));
@@ -84,7 +83,7 @@ async fn a_taken_name_sends_the_copy_beside_it_and_settles_the_title() -> Result
     app.scope(async || {
         assert_eq!(f.state(&execute(Command::List).await?).0, 0);
         let undone = execute(Command::Undo(vec![id])).await?;
-        assert_eq!(f.state(&undone), (1, Some(f.second())));
+        assert_eq!(f.state(&undone), (1, Place::Second(f.second())));
         assert!(!f.second().exists());
         assert_eq!(fs::read_to_string(&f.output)?, ORIGINAL);
         Ok(())
@@ -105,7 +104,7 @@ async fn a_copy_is_exported_if_both_names_are_taken_or_the_folder_is_closed() ->
                 fs::write(f.second(), "mine too")?;
             }
             let approval = f.result(Proposal::Offset).await?;
-            assert_eq!(f.state(&execute(Command::List).await?), (1, None));
+            assert_eq!(f.state(&execute(Command::List).await?), (1, Place::Exports));
             let saved = execute(save(approval)).await;
             fs::set_permissions(f.root.path(), fs::Permissions::from_mode(0o700))?;
             let copy = &saved?.items[0].editions[0].publications[0];
@@ -131,12 +130,19 @@ async fn a_second_video_with_the_same_name_is_noticed_before_saving() -> Result<
         f.result(Proposal::Offset).await?;
         assert_eq!(
             f.state(&execute(Command::List).await?),
-            (1, Some(f.output.clone()))
+            (1, Place::Usual(f.output.clone()))
         );
         fs::write(f.video.with_extension("mp4"), "another cut")?;
-        execute(Command::Rescan(f.folder)).await?;
+        // The first video needs a new check, so nobody can act on the old promise.
+        let catalog = execute(Command::Rescan(f.folder)).await?;
+        let editions = catalog.items.iter().flat_map(|item| &item.editions);
+        assert!(editions.clone().count() == 2 && editions.clone().all(|e| !e.current));
+        assert_eq!(f.state(&catalog).0, 0);
+        let again = execute(Command::Rescan(f.folder)).await?;
+        assert_eq!(again, catalog);
         let approval = f.result(Proposal::Offset).await?;
-        assert_eq!(f.state(&execute(Command::List).await?), (1, None));
+        execute(Command::Rescan(f.folder)).await?;
+        assert_eq!(f.state(&execute(Command::List).await?), (1, Place::Exports));
         execute(save(approval)).await?;
         assert!(!f.output.exists() && !f.second().exists());
         Ok(())

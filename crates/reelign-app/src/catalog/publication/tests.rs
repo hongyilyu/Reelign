@@ -942,19 +942,14 @@ async fn deleted_exports_can_be_recreated_under_a_symlinked_profile() -> Result<
 }
 
 #[tokio::test]
-async fn the_inspector_can_warn_about_source_names_and_unconfirmed_languages() -> Result<(), Error>
-{
+async fn the_inspector_can_warn_about_unconfirmed_languages() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let f = Fixture::new().await?;
-        let mut file = f.preview(Proposal::Offset);
+        let file = f.preview(Proposal::Offset);
         let languages = file.languages(&f.video, &[Target::English, Target::French]);
         assert_eq!(languages, [(Target::English, true)]);
-        assert!(!file.occupies_destination(&f.video, Target::English));
-        file.origin = f.output.clone().into();
-        assert!(file.occupies_destination(&f.video, Target::English));
-        assert!(!file.occupies_destination(&f.video, Target::French));
         Ok(())
     })
     .await

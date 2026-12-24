@@ -1,9 +1,12 @@
 //! What the library looks like to the user: rows of titles and the decisions they need.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    mem::discriminant,
+};
 
 use reelign_app::{
-    AiTiming, Catalog, Change, Doubt, Edition, EditionState, Fix, Gap, Item, Needs, Outcome,
+    AiTiming, Catalog, Change, Doubt, Edition, EditionState, Fix, Gap, Item, Needs, Outcome, Place,
     Problem, Save, SaveState, Target, Verdict,
 };
 
@@ -105,17 +108,6 @@ pub(super) fn mark(item: &Item) -> Mark {
         None if !item.editions.iter().any(Edition::wanted) => Mark::Skipped,
         None => Mark::Fine,
     }
-}
-
-/// Where a copy goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Place {
-    /// Beside the video, under the name a player looks for.
-    Usual,
-    /// Beside the video, under another name.
-    Second,
-    /// Nothing can be saved beside the video.
-    Exports,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -352,7 +344,7 @@ impl Shelf {
                 Problem::Result(y, two),
             ) => (x, one) == (y, two) && !self.needs_own_look(a) && !self.needs_own_look(b),
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
-                let same = |case| (self.place(case), self.by_ai(case));
+                let same = |case| (discriminant(&self.place(case)), self.by_ai(case));
                 x == y
                     && !self.needs_own_look(a)
                     && !self.needs_own_look(b)
@@ -401,14 +393,8 @@ impl Shelf {
 
     /// Where a copy for this case goes.
     pub fn place(&self, case: Case) -> Place {
-        let edition = self.edition(case);
         let target = case.problem.target();
-        let path = target.and_then(|target| Some((target, edition.copy_path(target)?)));
-        match path {
-            None => Place::Exports,
-            Some((target, path)) if path == target.sidecar_path(&edition.path) => Place::Usual,
-            Some(_) => Place::Second,
-        }
+        target.map_or(Place::Exports, |target| self.edition(case).place(target))
     }
 
     pub fn by_ai(&self, case: Case) -> bool {
@@ -439,7 +425,7 @@ impl Shelf {
             Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Topic::Look,
             // A guess needs a look of its own. The other files need not wait for it.
             Problem::Result(_, Verdict::Fix(_))
-                if self.by_ai(case) && self.needs_own_look(case) =>
+                if self.outcome(case).is_some_and(|result| result.guess) =>
             {
                 Topic::Look
             }
@@ -895,4 +881,4 @@ pub(super) fn open_search(item: &Item) -> Option<(&Edition, &Outcome)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

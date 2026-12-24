@@ -442,7 +442,7 @@ impl Plan {
         .await?;
         for row in saved {
             let copy = path(row.try_get("destination")?);
-            if paths.contains(&copy) && fs::symlink_metadata(&copy).is_ok() {
+            if paths.contains(&copy) {
                 return Ok(copy);
             }
         }

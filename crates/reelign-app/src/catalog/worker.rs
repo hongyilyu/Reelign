@@ -881,7 +881,7 @@ pub(super) fn summarize(
                     target,
                     verdict,
                     files,
-                    taken: [false; 2],
+                    taken: [true; 2],
                     downloaded: false,
                     gaps,
                     guess: false,
@@ -924,7 +924,7 @@ pub(super) fn summarize(
                     .collect(),
                 ai: false,
                 files,
-                taken: [false; 2],
+                taken: [true; 2],
                 detail: if verdict == Verdict::InSync && identity.is_none() {
                     format!(
                         "Available for playback. Verify the edition, language and timing · {name}"

@@ -13,7 +13,7 @@ use super::{
     series::Series,
     targets::{Reading, Target},
 };
-use crate::text::{Script, Timed, language, script};
+use crate::text::{Script, Timed, script};
 
 /// Catalog operations. Only explicit publication commands can modify sidecars.
 #[derive(Debug)]
@@ -342,18 +342,23 @@ impl Edition {
         self.results.iter().find(|r| r.target == target)
     }
 
-    /// Where a new copy beside the video would go. `None` means that it has to be exported.
-    pub fn copy_path(&self, target: Target) -> Option<PathBuf> {
-        let taken = self.outcome(target)?.taken;
+    /// Where a new copy for this language goes, unless the user chose another place.
+    pub fn place(&self, target: Target) -> Place {
+        let taken = self
+            .outcome(target)
+            .map_or([true; 2], |result| result.taken);
         let ours = |path: &Path| {
             let mut copies = self.publications.iter();
             copies.any(|p| {
                 p.path == path && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
             })
         };
-        let paths = target.copy_paths(&self.path).into_iter().zip(taken);
-        let mut free = paths.filter(|(path, taken)| !taken && !ours(path));
-        free.next().map(|(path, _)| path)
+        let [usual, second] = target.copy_paths(&self.path);
+        match taken {
+            [false, _] if !ours(&usual) => Place::Usual(usual),
+            [_, false] if !ours(&second) => Place::Second(second),
+            _ => Place::Exports,
+        }
     }
 
     /// Permission to save this candidate, while its check is current.
@@ -376,6 +381,17 @@ impl Edition {
     }
 }
 
+/// Where a copy goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// Beside the video, under the name a player looks for.
+    Usual(PathBuf),
+    /// Beside the video, under another name.
+    Second(PathBuf),
+    /// Nothing can be saved beside the video.
+    Exports,
+}
+
 /// Target-specific conclusion of a read-only check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
@@ -386,7 +402,7 @@ pub struct Outcome {
     /// Positions of the previews behind the verdict, best first.
     pub files: Vec<usize>,
     /// Which names a copy beside the video cannot have: the one a player looks for, and the
-    /// second one for when that is taken. Noted at the end of a check.
+    /// second one for when that is taken. The end of a check finds out. Until then, neither.
     pub taken: [bool; 2],
     /// A proposed file comes from a provider and needs individual review.
     #[serde(default)]
@@ -394,7 +410,7 @@ pub struct Outcome {
     /// What the check could not cover for this language. It could change the result.
     #[serde(default)]
     pub gaps: Vec<Gap>,
-    /// The file has no label and could be in another requested language too.
+    /// Nothing shows that the file is in this language, so its lines have to be read first.
     #[serde(default)]
     pub guess: bool,
     /// Files whose timing the check could not settle but AI timing might, best first.
@@ -577,11 +593,6 @@ pub struct Line {
 impl Preview {
     pub(super) fn script(&self) -> Script {
         script(self.timed())
-    }
-
-    /// The language other than Chinese that the text is clearly in.
-    pub(super) fn language(&self) -> Option<Target> {
-        language(self.timed())
     }
 
     pub(super) fn reading(&self, video: &Path) -> Reading {

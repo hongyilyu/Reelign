@@ -3,7 +3,7 @@ mod places;
 use super::*;
 use reelign_app::{Episode, Gap, Outcome, Series, Shared, Target};
 
-fn edition(id: i64, verdict: Verdict) -> Edition {
+pub(in crate::library) fn edition(id: i64, verdict: Verdict) -> Edition {
     Edition {
         id,
         root_id: 1,
@@ -559,6 +559,9 @@ fn a_guessed_language_is_never_fixed_with_the_rest_of_the_season() {
     let apart = season(guess);
     assert_eq!(apart.decisions.len(), 2);
     assert!(apart.needs_own_look(apart.decisions[1].cases[0]));
+    // The others need not wait for it in the summary either.
+    let topics = apart.decisions.iter().map(|d| apart.topic(d.cases[0]));
+    assert!(topics.eq([Topic::Shift, Topic::Look]));
 }
 
 #[test]
@@ -740,9 +743,9 @@ fn a_copy_for_an_older_text_format_goes_where_players_will_use_it() {
         assert_eq!(shelf.topic(d.cases[0]), Topic::Copy);
         let save = shelf.fix(d.cases[0], None, 0).map(|fix| fix.save);
         assert_eq!(save, Some(Save::BesideVideo));
-        shelf.place(d.cases[0])
+        matches!(shelf.place(d.cases[0]), Place::Second(_))
     });
-    assert!(places.eq([Place::Second, Place::Usual]));
+    assert!(places.eq([true, false]));
 }
 
 fn timed_by_ai(id: i64, title: &str, verdict: Verdict) -> Item {

@@ -26,6 +26,10 @@ const SPANISH_TALK: &str = "¿Dónde estabas anoche? Te esperé durante horas. P
     hospital con mi hermano. ¿Qué le ha pasado? Se cayó de la bicicleta. ¿Está bien? Sí, \
     lo tendrán allí hasta el viernes. Deberíamos ir a verlo. No creo que quiera visitas. \
     Venga, vámonos de aquí. ¿Tienes las llaves? Están";
+const RUSSIAN_TALK: &str = "Где ты был вчера вечером? Я ждала тебя несколько часов. \
+    Ты мог мне позвонить. \
+    Я был в больнице с братом. \
+    Что с ним случилось? Он упал с велосипеда. С ним всё в порядке? Да, его оставят там до пятницы. Надо его навестить. Не думаю, что он хочет гостей. Пойдём отсюда. У тебя есть ключи?";
 const STATIONS: &str = "東京駅南口\n東京で降ります。\n東京電車乗場\n電車が遅れます。";
 
 fn written(suffix: &str, alignment: Alignment, text: &str) -> Candidate {
@@ -175,6 +179,9 @@ fn a_name_without_a_language_leaves_it_to_the_text_or_the_reader() -> Result<(),
         // It is clear that this is not English, but one that plays already stays as it was.
         ("YYeTs.srt", SPANISH_TALK, LATE, &[English], Missing, false),
         ("YYeTs.srt", SPANISH_TALK, FITS, &[English], InSync, false),
+        ("YYeTs.srt", RUSSIAN_TALK, LATE, &[English], Missing, false),
+        ("YYeTs.srt", RUSSIAN_TALK, FITS, &[English], InSync, false),
+        ("srt", RUSSIAN_TALK, LATE, &[English], Missing, false),
         ("YYeTs.srt", SHORT, LATE, &[English], FIX, true),
         ("YYeTs.srt", SHORT, FITS, &[English], InSync, false),
         // The name of the video alone was always enough.
@@ -206,7 +213,45 @@ fn a_name_without_a_language_leaves_it_to_the_text_or_the_reader() -> Result<(),
     let files = vec![written("YYeTs.srt", LATE, SPANISH_TALK)];
     let checked = check(files, &[English, Spanish], Report::default())?;
     let languages = checked.previews[0].languages(Path::new(VIDEO), &[English, Spanish]);
-    assert_eq!(languages, [(English, false), (Spanish, true)]);
+    assert_eq!(languages, [(Spanish, true)]);
+    Ok(())
+}
+
+#[test]
+fn a_clear_text_counts_beside_a_file_with_the_language_in_its_name() -> Result<(), String> {
+    let doubtful = || {
+        let mut file = written("en.srt", FITS, ENGLISH_TALK);
+        if let Ok(a) = &mut file.result {
+            a.timing = Err(crate::ReviewReason::SpeechMismatch);
+        }
+        file
+    };
+    let late = || written("en.srt", Alignment::Offset(-900), ENGLISH_TALK);
+    let group = |text| written("YYeTs.srt", LATE, text);
+    let fitting = written("YYeTs.srt", FITS, ENGLISH_TALK);
+    let earlier = Verdict::Fix(Change::Shift(-900));
+    let doubt = Verdict::Review(Doubt::Timing);
+    for (labeled, other, expected, files) in [
+        (doubtful(), group(ENGLISH_TALK), FIX, [1]),
+        (doubtful(), group(SPANISH_TALK), doubt, [0]),
+        (doubtful(), group("Yes."), doubt, [0]),
+        // The name settles which of two fixes is meant.
+        (late(), group(ENGLISH_TALK), earlier, [0]),
+        // A player shows the late one.
+        (late(), fitting, earlier, [0]),
+    ] {
+        let checked = check(vec![labeled, other], &[English], Report::default())?;
+        assert_eq!(verdicts(&checked), [expected]);
+        assert_eq!(checked.results[0].files, files);
+    }
+    // To pick one of these, the reader has to see the lines.
+    let files = vec![
+        written("YYeTs.srt", LATE, "Yes."),
+        written("WiKi.srt", LATE, "No."),
+    ];
+    let result = &check(files, &[English], Report::default())?.results[0];
+    assert_eq!(result.verdict, Verdict::Review(Doubt::Choice));
+    assert!(result.guess);
     Ok(())
 }
 

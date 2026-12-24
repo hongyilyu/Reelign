@@ -1,7 +1,9 @@
+use std::path::Path;
+
 use gpui::{Context, Div, ListState, Role, Task, Window, div, list, prelude::*};
 use reelign_app::{
-    Approval, Command, Cue, Edition, Fix, Inspection, Preview, Proposal, Save, SavePreference,
-    Target, WorkflowSettings,
+    Approval, Command, Cue, Edition, Fix, Inspection, Place, Preview, Proposal, Save,
+    SavePreference, Target, WorkflowSettings,
 };
 
 use super::{
@@ -41,35 +43,37 @@ fn show_lines(rows: &ListState, file: &Preview) {
     }
 }
 
+/// The ways to save a file. `alternate` is the path of a copy beside it.
 fn options(
-    file: &Preview,
+    proposal: Proposal,
+    alternate: &Path,
     edition: &Edition,
     target: Target,
     preferred: SavePreference,
 ) -> Vec<(&'static str, Save)> {
-    let prior = |path: &std::path::Path| {
-        edition
-            .publications
-            .iter()
-            .find(|p| p.replaces(path, target))
-            .map(|p| p.id)
+    let prior = |path: &Path| {
+        let mut copies = edition.publications.iter();
+        copies.find(|p| p.replaces(path, target)).map(|p| p.id)
     };
-    let usual = target.sidecar_path(&edition.path);
     let second = target.alternate_path(&edition.path);
-    let alternate = file.alternate_path(&edition.path, target);
-    let beside = prior(&usual).or_else(|| prior(&second));
-    let place = edition.copy_path(target);
+    let place = edition.place(target);
+    let beside = prior(&target.sidecar_path(&edition.path)).or_else(|| prior(&second));
     let mut actions = choices(
-        file.proposal,
-        file.occupies_destination(&edition.path, target) || beside.is_none() && place.is_none(),
+        proposal,
+        beside.is_none() && place == Place::Exports,
         beside,
-        prior(&alternate),
+        prior(alternate),
         preferred,
     );
-    // Beside the video, an alternate has the second name too.
+    // Beside the video, an alternate has the second name too. Offer each path once.
     actions.dedup_by_key(|(_, action)| *action);
-    if alternate == second && place.is_none() {
-        actions.retain(|(_, action)| *action != Save::Alternate);
+    let gone = edition.outcome(target).is_none_or(|result| result.taken[1]);
+    if alternate == second && (gone || !matches!(place, Place::Usual(_))) {
+        let repeated = match place {
+            Place::Second(_) if preferred == SavePreference::Alternate => Save::BesideVideo,
+            _ => Save::Alternate,
+        };
+        actions.retain(|(_, action)| *action != repeated);
     }
     actions
 }
@@ -142,7 +146,9 @@ impl Library {
             return None;
         }
         let preferred = workflow.destination;
-        prepared(preferred, &options(file, edition, *target, preferred))
+        let alternate = file.alternate_path(&edition.path, *target);
+        let actions = options(file.proposal, &alternate, edition, *target, preferred);
+        prepared(preferred, &actions)
     }
 
     pub(super) fn inspect_candidate(
@@ -438,11 +444,10 @@ impl Library {
                 ),
                 Save::BesideVideo => (
                     "Save the copy",
-                    edition
-                        .copy_path(target)
-                        .unwrap_or_default()
-                        .display()
-                        .to_string(),
+                    match edition.place(target) {
+                        Place::Usual(path) | Place::Second(path) => path.display().to_string(),
+                        Place::Exports => "Reelign’s exports folder".to_string(),
+                    },
                 ),
             };
             let publish = self.folder_action(
@@ -505,10 +510,15 @@ impl Library {
             )));
         } else if file.proposal == Proposal::Sections {
             controls = controls.child(note("Estimated cuts can only go to the exports folder."));
-        } else if file.occupies_destination(&edition.path, target) {
-            controls = controls.child(note("Your own file already uses this name."));
         }
-        let actions = options(file, edition, target, workflow.destination);
+        let alternate = file.alternate_path(&edition.path, target);
+        let actions = options(
+            file.proposal,
+            &alternate,
+            edition,
+            target,
+            workflow.destination,
+        );
         if workflow.destination == SavePreference::Replace
             && !matches!(file.proposal, Proposal::Sections | Proposal::Conflict(_))
             && !actions
@@ -573,5 +583,76 @@ mod tests {
             Some(Save::Alternate)
         );
         assert_eq!(prepared(preference, &occupied), None);
+    }
+
+    #[test]
+    fn each_path_is_offered_once_and_a_saved_copy_only_for_replacement() {
+        use reelign_app::{Publication, SaveState, Verdict};
+        let mut edition = crate::library::shelf::tests::edition(1, Verdict::InSync);
+        edition.path = "/films/Moon.mkv".into();
+        let second = Path::new("/films/Moon.reelign.en.srt");
+        let elsewhere = Path::new("/films/Subs/Moon.reelign.en.srt");
+        let offered = |edition: &Edition, alternate, preferred| {
+            let actions = options(
+                Proposal::Offset,
+                alternate,
+                edition,
+                Target::English,
+                preferred,
+            );
+            actions
+                .into_iter()
+                .map(|(_, save)| save)
+                .collect::<Vec<_>>()
+        };
+        use Save::{Alternate, BesideVideo, Export, Replace};
+        let beside = SavePreference::BesideVideo;
+        for (taken, alternate, preferred, expected) in [
+            (
+                [false; 2],
+                second,
+                beside,
+                &[BesideVideo, Alternate, Export][..],
+            ),
+            ([true, false], second, beside, &[BesideVideo, Export]),
+            (
+                [true, false],
+                second,
+                SavePreference::Alternate,
+                &[Alternate, Export],
+            ),
+            (
+                [true, false],
+                elsewhere,
+                beside,
+                &[BesideVideo, Alternate, Export],
+            ),
+            ([false, true], second, beside, &[BesideVideo, Export]),
+            ([true; 2], second, beside, &[Export]),
+            ([true; 2], elsewhere, beside, &[Alternate, Export]),
+        ] {
+            edition.results[0].taken = taken;
+            assert_eq!(
+                offered(&edition, alternate, preferred),
+                expected,
+                "{taken:?}"
+            );
+        }
+        edition.results[0].taken = [true, false];
+        edition.publications.push(Publication {
+            id: 7,
+            target: Target::English,
+            path: second.into(),
+            state: SaveState::Saved,
+            detail: None,
+            needs_refresh: false,
+            refreshed: false,
+            has_backup: false,
+        });
+        assert_eq!(offered(&edition, second, beside), [Replace(7), Export]);
+        assert_eq!(
+            offered(&edition, elsewhere, beside),
+            [Replace(7), Alternate, Export]
+        );
     }
 }

@@ -6,7 +6,7 @@ use gpui::{
 };
 use reelign_app::{
     AiTiming, Change, Command, Doubt, Edition, Fix, Gap, Item, Outcome, Preview, Problem, Proposal,
-    Publication, SaveState, Shared, Target, Verdict,
+    SaveState, Shared, Target, Verdict,
 };
 
 use super::{
@@ -97,37 +97,13 @@ impl Library {
         let mut exported = None;
         let text = match answer {
             Answer::Saved(saved) => {
-                let copies = || {
-                    let copy = |&(id, copy): &(i64, i64)| Some((id, self.copy(id, copy)?));
-                    saved.iter().filter_map(copy)
-                };
-                let mut exports = copies().filter(|(_, c)| c.state == SaveState::Exported);
+                let copy = |&(id, copy): &(i64, i64)| Some((id, self.copy(id, copy)?));
+                let copies: Vec<_> = saved.iter().filter_map(copy).collect();
+                let mut exports = copies
+                    .iter()
+                    .filter(|(_, c)| c.state == SaveState::Exported);
                 exported = exports.next().map(|(_, copy)| copy.path.clone());
-                let away = usize::from(exported.is_some()) + exports.count();
-                let files = copies().map(|(id, _)| id).collect();
-                let beside = |(id, copy): (i64, &Publication)| {
-                    let video = self.shelf.find(id).and_then(|(_, e)| e.path.parent());
-                    copy.state == SaveState::Saved && copy.path.parent() == video
-                };
-                let place = match copies().count() {
-                    _ if !copies().all(beside) => "",
-                    1 => " next to the video",
-                    _ => " next to the videos",
-                };
-                let mut text = format!("Saved {}{place}.", self.shelf.names(&files));
-                if copies().any(|(_, copy)| copy.needs_refresh) {
-                    text.push_str(" Plex refresh pending. Retry from the saved copy.");
-                }
-                match away {
-                    0 => {}
-                    n if n == copies().count() => {
-                        text.push_str(" Saved in Reelign’s exports folder.");
-                    }
-                    n => {
-                        text.push_str(&format!(" {} went to Reelign’s exports folder.", number(n)))
-                    }
-                }
-                text
+                self.shelf.saved(&copies)
             }
             Answer::Left(left) => {
                 let files = left.iter().map(|q| q.edition).collect();
@@ -304,7 +280,9 @@ impl Library {
                 "The file name doesn’t show the language. Read the lines first."
             };
             content = content.child(soft(doubt).mt_2());
-        } else if matches!(case.problem, Problem::Result(_, Verdict::Missing)) {
+        } else if let Problem::Result(target, Verdict::Missing) = case.problem
+            && !target.chinese()
+        {
             let other = |r: &&Outcome| r.guess && !r.target.chinese();
             let note = edition.results.iter().find(other).map(guess_note);
             content = content.children(note.map(|note| soft(note).mt_2()));
@@ -904,7 +882,7 @@ fn sentence_case(text: &str) -> String {
 
 fn guess_note(result: &Outcome) -> String {
     let language = result.target.label();
-    format!("The name of the file for {language} doesn’t show its language.")
+    format!("The file for {language} could be in another of your languages.")
 }
 
 fn file_name(edition: &Edition) -> String {

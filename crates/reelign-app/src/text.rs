@@ -98,12 +98,13 @@ pub(crate) fn script<'a>(cues: impl Iterator<Item = Timed<'a>>) -> Script {
     }
 }
 
-/// The language of a text that is not Chinese, if there is enough of it and it leaves no doubt.
-pub(crate) fn language<'a>(cues: impl Iterator<Item = Timed<'a>> + Clone) -> Option<Target> {
+/// The language of a text that is not Chinese. `Hint::Other` if nobody can ask for it,
+/// `Hint::Unknown` if there is too little text or it leaves a doubt.
+pub(crate) fn language<'a>(cues: impl Iterator<Item = Timed<'a>> + Clone) -> Hint {
     match script(cues.clone()) {
-        Script::Kana => return Some(Target::Japanese),
-        Script::Hangul => return Some(Target::Korean),
-        Script::Han => return None,
+        Script::Kana => return Hint::Tagged(Target::Japanese),
+        Script::Hangul => return Hint::Tagged(Target::Korean),
+        Script::Han => return Hint::Unknown,
         Script::Other => {}
     }
     let text: String = cues
@@ -116,19 +117,20 @@ pub(crate) fn language<'a>(cues: impl Iterator<Item = Timed<'a>> + Clone) -> Opt
     let found: Vec<_> = (stretches.iter())
         .map(|words| detect_language(&words.join(" ")))
         .collect();
-    let clear = |&(language, _): &(Lang, Target)| {
-        let same = found.iter().filter(|&&other| other == language).count();
+    let clear = |language: &&Lang| {
+        let same = found.iter().filter(|other| other == language).count();
         found.len() >= 5 && same * 10 >= found.len() * 9
     };
-    let languages = [
-        (Lang::Eng, Target::English),
-        (Lang::Spa, Target::Spanish),
-        (Lang::Fra, Target::French),
-        (Lang::Deu, Target::German),
-        (Lang::Por, Target::Portuguese),
-        (Lang::Ita, Target::Italian),
-    ];
-    languages.into_iter().find(clear).map(|(_, target)| target)
+    match found.iter().find(clear) {
+        None => Hint::Unknown,
+        Some(Lang::Eng) => Hint::Tagged(Target::English),
+        Some(Lang::Spa) => Hint::Tagged(Target::Spanish),
+        Some(Lang::Fra) => Hint::Tagged(Target::French),
+        Some(Lang::Deu) => Hint::Tagged(Target::German),
+        Some(Lang::Por) => Hint::Tagged(Target::Portuguese),
+        Some(Lang::Ita) => Hint::Tagged(Target::Italian),
+        Some(_) => Hint::Other,
+    }
 }
 
 /// The form of Chinese in a text, `Hint::Chinese` if it is unclear whether that is Simplified
@@ -299,45 +301,49 @@ mod tests {
         for (text, expected) in [
             (
                 "Where were you last night? I waited for hours. You could have called me. I was at the hospital with my brother. What happened to him? He fell off his bike. Is he all right? Yes, they are keeping him until Friday. We should go and see him. I don't think he wants visitors. Come on, let's get out of here. Do",
-                Some(Target::English),
+                Hint::Tagged(Target::English),
             ),
             (
                 "¿Dónde estabas anoche? Te esperé durante horas. Podías haberme llamado. Estaba en el hospital con mi hermano. ¿Qué le ha pasado? Se cayó de la bicicleta. ¿Está bien? Sí, lo tendrán allí hasta el viernes. Deberíamos ir a verlo. No creo que quiera visitas. Venga, vámonos de aquí. ¿Tienes las llaves? Están en la mesa. Gracias por todo. Eso no importa ahora,",
-                Some(Target::Spanish),
+                Hint::Tagged(Target::Spanish),
             ),
             (
                 "Où étais-tu hier soir ? Je t'ai attendu pendant des heures. Tu aurais pu m'appeler. J'étais à l'hôpital avec mon frère. Qu'est-ce qui lui est arrivé ? Il est tombé de vélo. Il va bien ? Oui, ils le gardent jusqu'à vendredi. On devrait aller le voir. Je ne crois pas qu'il veuille des visites. Allez, partons d'ici. Tu as les clés",
-                Some(Target::French),
+                Hint::Tagged(Target::French),
             ),
             (
                 "Wo warst du gestern Abend? Ich habe stundenlang gewartet. Du hättest mich anrufen können. Ich war mit meinem Bruder im Krankenhaus. Was ist ihm passiert? Er ist vom Fahrrad gefallen. Geht es ihm gut? Ja, sie behalten ihn bis Freitag dort. Wir sollten ihn besuchen. Ich glaube nicht, dass er Besuch will. Komm, lass uns hier verschwinden. Hast du die Schlüssel? Sie",
-                Some(Target::German),
+                Hint::Tagged(Target::German),
             ),
             (
                 "Dov'eri ieri sera? Ti ho aspettato per ore. Potevi chiamarmi. Ero in ospedale con mio fratello. Che cosa gli è successo? È caduto dalla bicicletta. Sta bene? Sì, lo tengono lì fino a venerdì. Dovremmo andare a trovarlo. Non credo che voglia visite. Dai, andiamocene da qui. Hai le chiavi? Sono sul tavolo. Grazie di tutto. Adesso non importa, dobbiamo sbrigarci.",
-                Some(Target::Italian),
+                Hint::Tagged(Target::Italian),
             ),
             (
                 "Onde você estava ontem à noite? Eu esperei por horas. Você podia ter me ligado. Eu estava no hospital com meu irmão. O que aconteceu com ele? Ele caiu da bicicleta. Ele está bem? Sim, vão ficar com ele até sexta-feira. Devíamos ir vê-lo. Não acho que ele queira visitas. Vamos, vamos sair daqui. Você tem as chaves? Estão na mesa. Obrigado",
-                Some(Target::Portuguese),
+                Hint::Tagged(Target::Portuguese),
             ),
             (
                 "Var var du i går kväll? Jag väntade i timmar. Du kunde ha ringt mig. Jag var på sjukhuset med min bror. Vad har hänt honom? Han ramlade av cykeln. Mår han bra? Ja, de behåller honom till på fredag. Vi borde hälsa på honom. Jag tror inte att han vill ha besök. Kom nu, så går vi härifrån. Har du nycklarna?",
-                None,
+                Hint::Other,
             ),
             (
                 "Unde ai fost aseară? Te-am așteptat ore întregi. Puteai să mă suni. Am fost la spital cu fratele meu. Ce s-a întâmplat cu el? A căzut de pe bicicletă. Este bine? Da, îl țin acolo până vineri. Ar trebui să mergem să-l vedem. Nu cred că vrea vizitatori. Haide, să plecăm de aici. Ai cheile? Sunt pe masă. Mulțumesc pentru tot. Nu",
-                None,
+                Hint::Unknown,
             ),
             (
                 "On eres ahir a la nit? Et vaig esperar hores. Em podies haver trucat. Era a l'hospital amb el meu germà. Què li ha passat? Va caure de la bicicleta. Està bé? Sí, el tindran allà fins divendres. Hauríem d'anar a veure'l. No crec que vulgui visites. Va, marxem d'aquí. Tens les claus? Són a la taula. Gràcies per tot. Ara això",
-                None,
+                Hint::Unknown,
+            ),
+            (
+                "Где ты был вчера вечером? Я ждала тебя несколько часов. Ты мог мне позвонить. Я был в больнице с братом. Что с ним случилось? Он упал с велосипеда. С ним всё в порядке? Да, его оставят там до пятницы. Надо его навестить. Не думаю, что он хочет гостей. Пойдём отсюда. У тебя есть ключи? Они на столе. Спасибо за всё.",
+                Hint::Other,
             ),
             // Too little of it.
-            ("Close the door. Where were you last night?", None),
-            ("문을 닫아.", Some(Target::Korean)),
-            ("何を言っているの？", Some(Target::Japanese)),
-            (SIMPLIFIED, None),
+            ("Close the door. Where were you last night?", Hint::Unknown),
+            ("문을 닫아.", Hint::Tagged(Target::Korean)),
+            ("何を言っているの？", Hint::Tagged(Target::Japanese)),
+            (SIMPLIFIED, Hint::Unknown),
         ] {
             assert_eq!(spoken(text), expected, "{text}");
         }
