@@ -29,7 +29,7 @@ use tokio::{
 };
 
 pub use catalog::{
-    Approval, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line,
+    Approval, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line,
     Needs, Outcome, Preview, Problem, Proposal, Publication, Question, Save, SaveState, Series,
     Shared, Target, Verdict,
 };

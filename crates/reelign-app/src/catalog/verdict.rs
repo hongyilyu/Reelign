@@ -121,19 +121,31 @@ pub(super) fn merge_local_copies(video: &Path, previews: &mut Vec<Preview>, tags
 }
 
 /// A file without a clear label stands for one language: the first requested one
-/// that no labeled file covers and that its writing allows.
-pub(super) fn assign_languages(tags: &mut [Hint], previews: &[Preview], targets: &[Target]) {
+/// that no labeled file covers and that its writing allows. A language with an
+/// unreadable file of its own comes last. Returns the files that fit several languages.
+pub(super) fn assign_languages(
+    tags: &mut [Hint],
+    previews: &[Preview],
+    targets: &[Target],
+    unreadable: &[Hint],
+) -> Vec<usize> {
+    let labeled = |target: Target, tag: &Hint| matches!(target.rank(tag), Some(0 | 1));
     let covered = |target: Target| {
-        tags.iter().zip(previews).any(|(tag, file)| {
-            matches!(target.rank(tag), Some(0 | 1)) && !inspection_fallback(file)
-        })
+        tags.iter()
+            .zip(previews)
+            .any(|(tag, file)| labeled(target, tag) && !inspection_fallback(file))
     };
-    let open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
-    for (tag, file) in tags.iter_mut().zip(previews) {
+    let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
+    open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));
+    let mut guesses = vec![];
+    for (i, (tag, file)) in tags.iter_mut().zip(previews).enumerate() {
         if matches!(tag, Hint::Unknown | Hint::Chinese) {
             let written = Script::of(file);
             let fits = |t: &&Target| t.rank(tag).is_some() && Script::expected(**t) == written;
             let both = Hint::Tagged(Target::Bilingual);
+            if targets.iter().filter(fits).count() > 1 {
+                guesses.push(i);
+            }
             *tag = match open.iter().find(fits) {
                 Some(target) => Hint::Tagged(target.preferred()),
                 None if written == Script::HanAndLatin
@@ -145,6 +157,7 @@ pub(super) fn assign_languages(tags: &mut [Hint], previews: &[Preview], targets:
             };
         }
     }
+    guesses
 }
 
 /// What the characters alone say about a language.
@@ -170,14 +183,21 @@ impl Script {
     }
 
     fn of(file: &Preview) -> Self {
+        // Braces hold the overrides and comments of a script, not dialogue.
+        let letters = file.cues.iter().flat_map(|line| {
+            let mut inside = false;
+            line.text.chars().filter(move |&c| {
+                inside = c == '{' || inside && c != '}';
+                c.is_alphabetic() && !inside
+            })
+        });
         let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
-        for c in file.cues.iter().flat_map(|line| line.text.chars()) {
+        for c in letters {
             match c {
                 '\u{3040}'..='\u{30ff}' => kana += 1,
                 '\u{3400}'..='\u{9fff}' => han += 1,
                 '\u{ac00}'..='\u{d7af}' => hangul += 1,
-                c if c.is_alphabetic() => other += 1,
-                _ => {}
+                _ => other += 1,
             }
         }
         // Names and signs in a second script are common. A tenth of the text is not.
@@ -230,7 +250,7 @@ mod tests {
     fn decide(files: Vec<(Hint, Preview)>, identified: bool) -> (Verdict, Vec<usize>) {
         let (mut tags, previews): (Vec<_>, Vec<_>) = files.into_iter().unzip();
         let video = Path::new("/tv/Harbor.S02E01.mkv");
-        assign_languages(&mut tags, &previews, &[Target::English]);
+        assign_languages(&mut tags, &previews, &[Target::English], &[]);
         judge(video, Target::English, &previews, &tags, identified)
     }
 
@@ -294,7 +314,7 @@ mod tests {
             preview.cues[0].text = text.into();
             preview.cues[1].text = text.into();
             let mut tags = [tag];
-            assign_languages(&mut tags, &[preview], targets);
+            assign_languages(&mut tags, &[preview], targets, &[]);
             tags[0]
         };
         let both = [Target::Simplified, Target::English, Target::French];

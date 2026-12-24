@@ -197,9 +197,15 @@ fn display_names_without_a_verified_download_cannot_produce_a_library_copy()
             }),
         });
     }
-    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
-        .evidence
-        .ok_or("no evidence")?;
+    let checked = worker::summarize(
+        batch,
+        "Audio".into(),
+        &[Target::English],
+        vec![],
+        None,
+        &Default::default(),
+    )?
+    .evidence?;
     let files = checked.previews;
     assert_eq!(files.len(), 5);
     for p in &files[..4] {
@@ -281,9 +287,15 @@ fn actual_episode_conflicts_and_disagreeing_image_guides_are_inspection_only()
             }),
         });
     }
-    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
-        .evidence
-        .ok_or("no evidence")?;
+    let checked = worker::summarize(
+        batch,
+        "Audio".into(),
+        &[Target::English],
+        vec![],
+        None,
+        &Default::default(),
+    )?
+    .evidence?;
     assert_eq!(checked.previews.len(), 3);
     assert!(
         checked
@@ -322,8 +334,15 @@ fn a_check_records_language_identity_and_a_taken_name() -> Result<(), Box<dyn st
         let lookup = identified
             .then(|| crate::services::Lookup::from_title("Film (2025)", None))
             .flatten();
-        let report = worker::summarize(batch, "Audio".into(), &targets, vec![], lookup.as_ref())?;
-        Ok(report.evidence.ok_or("no evidence")?.results)
+        let report = worker::summarize(
+            batch,
+            "Audio".into(),
+            &targets,
+            vec![],
+            lookup.as_ref(),
+            &Default::default(),
+        )?;
+        Ok(report.evidence?.results)
     };
     let fix = Verdict::Fix(Change::Shift(-1000));
     let unlabeled = check("srt", true)?;
@@ -366,9 +385,15 @@ fn incomplete_maps_are_inspection_only() -> Result<(), Box<dyn std::error::Error
             }),
         });
     }
-    let checked = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
-        .evidence
-        .ok_or("no evidence")?;
+    let checked = worker::summarize(
+        batch,
+        "Audio".into(),
+        &[Target::English],
+        vec![],
+        None,
+        &Default::default(),
+    )?
+    .evidence?;
     assert_eq!(checked.previews.len(), 2);
     for file in checked.previews {
         assert!(file.cues[0].proposed.is_none());
@@ -412,9 +437,16 @@ async fn a_checked_fix_saves_the_file_it_was_measured_on() -> Result<(), Error> 
         ];
         let targets = [Target::English, Target::French, Target::Spanish];
         let lookup = crate::services::Lookup::from_title("Film (2025)", None);
-        let report = worker::summarize(batch, "Audio".into(), &targets, vec![], lookup.as_ref())
-            .map_err(Error::Scan)?;
-        let checked = report.evidence.ok_or(Error::Invalid("no evidence"))?;
+        let report = worker::summarize(
+            batch,
+            "Audio".into(),
+            &targets,
+            vec![],
+            lookup.as_ref(),
+            &Default::default(),
+        )
+        .map_err(Error::Scan)?;
+        let checked = report.evidence.map_err(Error::Scan)?;
         f.check(&checked.previews).await?;
         let (id, results) = (f.edition, serde_json::to_string(&checked.results)?);
         db::query!("UPDATE editions SET results = {results} WHERE id = {id}")
@@ -479,9 +511,15 @@ fn unchanged_timing_only_needs_a_copy_for_external_text() -> Result<(), Box<dyn 
             }),
         });
     }
-    let result = worker::summarize(batch, "Audio".into(), &[Target::English], vec![], None)?
-        .evidence
-        .ok_or("no evidence")?;
+    let result = worker::summarize(
+        batch,
+        "Audio".into(),
+        &[Target::English],
+        vec![],
+        None,
+        &Default::default(),
+    )?
+    .evidence?;
     assert_eq!(result.results[0].verdict, crate::Verdict::InSync);
     let files = result.previews;
     assert_eq!(files[0].proposal, Proposal::Unchanged);
@@ -528,9 +566,9 @@ fn disputed_boundary_is_a_review_only_above_the_limit_or_when_unpaired()
             &[Target::English],
             vec![],
             lookup.as_ref(),
+            &Default::default(),
         )?
-        .evidence
-        .ok_or("missing comparison")?;
+        .evidence?;
         let verdict = checked.results[0].verdict;
         assert_eq!(checked.results[0].files[0], 1);
         let proposal = checked.previews[1].proposal;
@@ -605,9 +643,9 @@ fn an_identical_shifted_stream_or_conflicting_hit_cannot_absorb_a_download()
         &[Target::English],
         vec![],
         lookup.as_ref(),
+        &Default::default(),
     )?
-    .evidence
-    .ok_or("no evidence")?;
+    .evidence?;
     let answer = &checked.results[0];
     assert_eq!(answer.verdict, Verdict::Fix(Change::Shift(-1000)));
     assert!(answer.downloaded);
@@ -703,18 +741,18 @@ fn equivalent_download_keeps_the_playable_or_writable_local_file()
                 &[target],
                 vec![],
                 lookup.as_ref(),
+                &Default::default(),
             )?
-            .evidence
-            .ok_or("no single result")?;
+            .evidence?;
             let checked = worker::summarize(
                 batch,
                 "Audio".into(),
                 &[Target::French, target],
                 vec![],
                 lookup.as_ref(),
+                &Default::default(),
             )?
-            .evidence
-            .ok_or("no evidence")?;
+            .evidence?;
             assert_eq!(checked.results[0].verdict, Verdict::Missing);
             let answer = &checked.results[1];
             let expected = if alignment == Alignment::Unchanged {
@@ -798,9 +836,9 @@ fn timed_ass_download_is_inspectable_without_displacing_an_untagged_local()
             &[Target::English],
             vec![],
             lookup.as_ref(),
+            &Default::default(),
         )?
-        .evidence
-        .ok_or("missing result")?;
+        .evidence?;
         let answer = &checked.results[0];
         assert_eq!(checked.previews[0].proposal, Proposal::Inspect);
         assert!(!checked.previews[0].supports_target(video, Target::English));

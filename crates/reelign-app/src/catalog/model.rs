@@ -230,7 +230,7 @@ pub struct Edition {
 /// What an edition needs from the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
-    /// The check could not finish. The edition holds the reason.
+    /// The whole file could not be checked. The edition holds the reason.
     Blocked,
     /// A save was interrupted, or its result could not be verified.
     Unconfirmed(i64),
@@ -255,6 +255,7 @@ impl Edition {
     }
 
     /// Problems in the order they should be handled, excluding settled ones.
+    /// A language that could not be checked comes after those with something to decide.
     pub fn problems(&self) -> impl Iterator<Item = Problem> {
         let checked = self.wanted() && self.state == EditionState::Checked;
         let left = self.left.contains(&None);
@@ -273,7 +274,7 @@ impl Edition {
         let results = self
             .results
             .iter()
-            .filter(move |r| {
+            .filter(|r| {
                 checked
                     && r.verdict != Verdict::InSync
                     && !self.left.contains(&Some(r.target))
@@ -284,7 +285,9 @@ impl Edition {
                     })
             })
             .map(|r| Problem::Result(r.target, r.verdict));
-        whole.into_iter().chain(results)
+        let (blocked, open): (Vec<_>, Vec<_>) =
+            results.partition(|p| matches!(p, Problem::Result(_, Verdict::Blocked)));
+        whole.into_iter().chain(open).chain(blocked)
     }
 
     /// Result of the last check for this target.
@@ -326,8 +329,39 @@ pub struct Outcome {
     /// A proposed file comes from a provider and needs individual review.
     #[serde(default)]
     pub downloaded: bool,
+    /// What the check could not cover for this language. It could change the result.
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
+    /// The file has no label and could be in another requested language too.
+    #[serde(default)]
+    pub guess: bool,
     /// Evidence or reason for the result.
     pub detail: String,
+}
+
+/// A part of the check that failed for one language, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Gap {
+    /// A subtitle file is unreadable, and nothing else settles the language.
+    File(String),
+    /// An online source failed.
+    Search(String),
+    /// Plex offers a subtitle without its text, and nothing else was found.
+    Listing(String),
+}
+
+impl Gap {
+    /// A new online search could close it.
+    pub fn is_search(&self) -> bool {
+        !matches!(self, Self::File(_))
+    }
+
+    /// Explanation for the user.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::File(reason) | Self::Search(reason) | Self::Listing(reason) => reason,
+        }
+    }
 }
 
 /// Conclusion for one target. Only an explicit request can turn a fix into a save.
@@ -341,6 +375,8 @@ pub enum Verdict {
     Review(Doubt),
     /// Search completed without a candidate.
     Missing,
+    /// No candidate, but the check has gaps that could have held one.
+    Blocked,
 }
 
 /// A change that keeps every line and applies to the whole file.

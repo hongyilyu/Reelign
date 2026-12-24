@@ -145,7 +145,7 @@ impl Library {
         let review = cases
             .iter()
             .copied()
-            .find(|&case| self.shelf.downloaded(case));
+            .find(|&case| self.shelf.needs_own_look(case));
         let action = if review.is_some() { Topic::Look } else { topic };
         if matches!(action, Topic::Shift | Topic::Speed | Topic::Copy) && self.workflow().is_none()
         {
@@ -159,7 +159,7 @@ impl Library {
             Topic::Copy if all => "Copy all",
             Topic::Copy => "Copy",
             Topic::Ask(_) => "Yes",
-            Topic::Missing(_) | Topic::Blocked => "Check again",
+            Topic::Missing(_) | Topic::Blocked(_) => "Check again",
         };
         let strong = |button: Stateful<Div>| {
             let button = button.text_color(rgb(INK));

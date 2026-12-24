@@ -225,6 +225,7 @@ impl Library {
         };
         self.workflow().is_some_and(|workflow| workflow.prepare)
             && matches!(case.problem, Problem::Result(_, Verdict::Fix(_)))
+            && self.shelf.gaps(*case).is_empty()
             && self.panel.is_none()
             && self.settings.is_none()
             && matches!(self.page, Page::Overview)

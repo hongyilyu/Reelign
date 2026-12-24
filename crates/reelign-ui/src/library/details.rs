@@ -9,7 +9,7 @@ use super::{
     Library,
     inspector::Inspector,
     panel::alert,
-    shelf::{brief, item_name},
+    shelf::{brief, item_name, label},
 };
 use crate::theme::{INK, LINE, SOFT, TODO, quiet, secondary};
 
@@ -136,7 +136,7 @@ impl Library {
                 EditionState::Queued => ("Waiting", SOFT),
                 EditionState::Paused => ("Paused", SOFT),
                 EditionState::Checking => ("Checking", INK),
-                EditionState::Blocked => ("Couldn’t check", TODO),
+                EditionState::Blocked => ("Couldn’t be checked", TODO),
                 EditionState::Checked => ("Checked", SOFT),
             }
         };
@@ -203,7 +203,8 @@ impl Library {
                 let state = brief(Problem::Result(result.target, result.verdict));
                 div()
                     .mt_1()
-                    .child(format!("{}: {state}", result.target.label()))
+                    .child(format!("{}: {state}", label(result)))
+                    .children(result.gaps.iter().map(|gap| note(gap.reason().to_owned())))
                     .child(note(result.detail.clone()))
             }))
     }

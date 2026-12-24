@@ -191,7 +191,7 @@ async fn library_rechecks_a_listing_without_repeating_completed_provider_searche
         .run(&langs, [0; 32], None)
         .await;
     assert!(first.summary().contains("1 listed"));
-    first.retry_listings(&BTreeSet::from(["en"]));
+    first.forget_answers();
     let saved = serde_json::to_vec(&first)?;
     let next = library
         .admit(Path::new(FILE), Some(&lookup()), None)
@@ -240,5 +240,137 @@ async fn retry_discards_results_when_checked_inputs_change() -> Test {
         .await;
     assert_eq!(server.requests().len(), 2);
     assert!(second.attempts[0].result.is_err());
+    Ok(())
+}
+
+#[test]
+fn a_retry_repeats_failures_and_asks_again_where_nothing_was_found() -> Test {
+    let mut report = Report::default();
+    let failed = || Err(Failure::Unavailable);
+    let selected = Track::read("Show.S02E04.en.srt", "81".into(), "en", SRT.into())?;
+    // The match in Plex can change, so its text stays until it is read again.
+    report.record(Source::PlexSelected, "", Ok(selected));
+    report.record(Source::OpenSubtitles, "en", failed());
+    report.record(Source::SubDl, "en", Ok(Outcome::Empty));
+    report.record(Source::SubDl, "fr", Ok(Outcome::Empty));
+    // Plex lists Chinese without a script.
+    report.record(Source::PlexSearch, "zh", Ok(Outcome::Empty));
+    report.record(Source::SubDl, "zh-cn", failed());
+    report.forget_answers();
+    report.resume_library();
+    let kept = report.attempts.iter().map(|a| (a.source, &*a.language));
+    assert!(kept.eq([
+        (Source::PlexSelected, ""),
+        (Source::OpenSubtitles, "en"),
+        (Source::SubDl, "en"),
+        (Source::PlexSearch, "zh"),
+        (Source::SubDl, "zh-cn"),
+    ]));
+    assert!(!report.reusable(Source::PlexSelected, ""));
+    assert!(report.reusable(Source::SubDl, "en"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn earlier_text_stands_in_for_a_failed_source_but_not_for_a_new_answer() -> Test {
+    let selected = || {
+        metadata(vec![item(
+            "10",
+            json!({"streamType":3,"codec":"srt","languageCode":"eng","selected":1,
+                "id":81,"key":"/library/streams/81"}),
+        )])
+    };
+    let server = Server::serve(|_| {
+        vec![
+            selected(),
+            selected(),
+            response("200 OK", SRT),
+            response("503 Offline", ""),
+            metadata(vec![item("10", json!({"streamType":1}))]),
+        ]
+    })
+    .await?;
+    let library = LibrarySources {
+        automatic: true,
+        sources: Ok(Some(server.sources(plex_config(&server.url, false))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    };
+    let langs = BTreeSet::from(["en".into()]);
+    let query = lookup();
+    let request = SearchRequest {
+        target: Target::English,
+        revision: Default::default(),
+    };
+    let mut saved = None;
+    let mut found = vec![];
+    for request in [None, None, Some(request)] {
+        let search = library.admit(Path::new(FILE), Some(&query), request).await;
+        let mut report = search.run(&langs, [0; 32], saved.as_deref()).await;
+        found.push((report.downloaded(), report.gap(Target::English).is_some()));
+        report.carry_tracks(|_| true);
+        saved = Some(serde_json::to_vec(&report)?);
+    }
+    assert_eq!(found, [(true, false), (true, true), (false, false)]);
+    assert_eq!(server.requests().len(), 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn text_for_a_match_that_plex_no_longer_knows_is_dropped() -> Test {
+    let stream = json!({"streamType":3,"codec":"srt","languageCode":"eng","selected":1,
+        "id":81,"key":"/library/streams/81"});
+    let server = Server::serve(|_| {
+        vec![
+            metadata(vec![item("10", stream.clone())]),
+            metadata(vec![item("10", stream)]),
+            response("200 OK", SRT),
+            metadata(vec![]),
+        ]
+    })
+    .await?;
+    let query = lookup();
+    let langs = BTreeSet::from(["en".into()]);
+    let mut saved = None;
+    let mut found = vec![];
+    for _ in 0..2 {
+        // Each worker reads the section again.
+        let library = LibrarySources {
+            automatic: true,
+            sources: Ok(Some(server.sources(plex_config(&server.url, false))?)),
+            revision: Default::default(),
+            discovery: Default::default(),
+        };
+        let search = library.admit(Path::new(FILE), Some(&query), None).await;
+        let report = search.run(&langs, [0; 32], saved.as_deref()).await;
+        found.push((report.downloaded(), report.edition.is_some()));
+        saved = Some(serde_json::to_vec(&report)?);
+    }
+    assert_eq!(found, [(true, true), (false, false)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_request_outside_the_plex_folders_says_so() -> Test {
+    let server = Server::serve(|_| vec![]).await?;
+    let library = LibrarySources {
+        automatic: false,
+        sources: Ok(Some(server.sources(plex_config(&server.url, false))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    };
+    let request = SearchRequest {
+        target: Target::English,
+        revision: Default::default(),
+    };
+    let video = Path::new("/elsewhere/Show.S02E04.mkv");
+    assert!(library.covers(Path::new(FILE)) && !library.covers(video));
+    let query = lookup();
+    let search = library.admit(video, Some(&query), Some(request)).await;
+    let report = search.run(&BTreeSet::new(), [0; 32], None).await;
+    assert_eq!(
+        report.attempts[0].result.as_ref().err(),
+        Some(&Failure::OutsideMapping)
+    );
     Ok(())
 }

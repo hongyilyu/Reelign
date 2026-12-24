@@ -66,6 +66,10 @@ A subtitle file stored alongside its video. An embedded track lives inside the v
 
 An assessment of one edition and one target against the selected reference. A result applies only while its inputs and rules remain current.
 
+### Gap
+
+A part of a check that failed for one target, such as an unreadable file or an unfinished search. Without another candidate, the target could not be checked.
+
 ### Review
 
 A decision reserved for a person because the proposed match, correction or destination is uncertain.

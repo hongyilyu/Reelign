@@ -254,7 +254,12 @@ impl PlexClient {
                     Err(Failure::PlexConflict)
                 }
                 Err(err) => {
-                    report.edition = previous;
+                    if err == Failure::Unmapped && previous.is_some() {
+                        // Nothing found through the old match stands without it.
+                        report.attempts.clear();
+                    } else {
+                        report.edition = previous;
+                    }
                     let result = Err(err);
                     self.cooldown.observe(&result);
                     report.record(Source::PlexSelected, "", result);

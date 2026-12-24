@@ -317,12 +317,16 @@ async fn evaluate(
             review: None,
         }),
     });
-    let report = worker::summarize(batch, "Synthetic".into(), &[Target::English], vec![], None)
-        .map_err(io::Error::other)?;
-    let mut previews = report
-        .evidence
-        .ok_or(Error::Invalid("No preview"))?
-        .previews;
+    let report = worker::summarize(
+        batch,
+        "Synthetic".into(),
+        &[Target::English],
+        vec![],
+        None,
+        &Default::default(),
+    )
+    .map_err(io::Error::other)?;
+    let mut previews = report.evidence.map_err(Error::Scan)?.previews;
     if matches!(case, Duplicate | Competing) {
         let mut other = previews[0].clone();
         other.source = "Second release".into();

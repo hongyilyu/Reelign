@@ -231,7 +231,7 @@ impl Library {
             let open = open.filter(|e| self.chosen.contains(&id) && e.about.1 == target);
             let (picked, shift) = open.map_or((None, 0), |e| (e.picked, e.shift));
             let mut fix = self.shelf.fix(case, picked, shift)?;
-            if self.shelf.downloaded(case) && !matches!(&open?.state, Loaded::Ready(_)) {
+            if self.shelf.needs_own_look(case) && !matches!(&open?.state, Loaded::Ready(_)) {
                 return None;
             }
             fix.save = panel_save(case.problem, fix.save, destination);

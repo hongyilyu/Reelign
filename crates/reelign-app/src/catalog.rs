@@ -21,8 +21,8 @@ use reelign_core::{EditionState, LibraryRoot};
 use super::{Error, Snapshot};
 use model::CheckedEdition;
 pub use model::{
-    Catalog, Change, Command, Doubt, Edition, Episode, Fix, Inspection, Item, Line, Needs, Outcome,
-    Preview, Problem, Question, Verdict,
+    Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line, Needs,
+    Outcome, Preview, Problem, Question, Verdict,
 };
 pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
@@ -33,7 +33,7 @@ pub(crate) use worker::run_pending;
 pub(crate) use worker::{managed_worker_count, prepare_worker, supervise};
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 7;
+const CHECK_VERSION: i64 = 8;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
@@ -160,13 +160,13 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             tx.commit().await?;
         }
         Command::Check { editions, recheck } => {
-            // Check again can resume an automatic retry, but never repeats a one-off search.
+            // Check again can resume a failed search, but never repeats a one-off search.
             let mut tx = db::begin().await?;
             for id in editions {
                 db::query!(
                     tx,
                     "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
-                    source_retry = CASE WHEN state != 'done' AND search_request IS NULL THEN source_retry END,
+                    source_retry = CASE WHEN search_request IS NULL THEN source_retry END,
                     search_request = NULL
                     WHERE id = {id} AND unavailable = 0 AND state NOT IN ('queued', 'checking')
                     AND (state != 'done' OR {recheck})"
@@ -193,7 +193,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                 AND id NOT IN (SELECT id FROM skipped_editions)
                 AND ((state = 'done' AND EXISTS (SELECT 1 FROM json_each(results)
                     WHERE value ->> '$.target' = json_extract({request}, '$.target')
-                    AND value ->> '$.verdict' = 'Missing'))
+                    AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gaps[0]' IS NOT NULL)))
                 OR (state = 'blocked' AND json_extract(search_request, '$.target') = json_extract({request}, '$.target')))"
             ).update().await? == 0 {
                 return Err(Error::Invalid("This search is stale. Check the edition again."));
@@ -614,7 +614,7 @@ async fn snapshot() -> Snapshot {
             .unwrap_or_default();
         let unavailable = row.try_get::<bool>("unavailable")?;
         if unavailable || state != "done" {
-            results.retain(|r| r.verdict != Verdict::Missing);
+            results.retain(|r| !matches!(r.verdict, Verdict::Missing | Verdict::Blocked));
         }
         let edition = Edition {
             id,

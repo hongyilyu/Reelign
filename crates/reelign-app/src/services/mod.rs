@@ -25,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    Target,
+    Gap, Target,
     catalog::targets::{self, Hint},
     comparison::{COMPARISON_LIMIT, FILE_LIMIT},
 };
@@ -184,6 +184,14 @@ pub(crate) struct Attempt {
     carried: bool,
 }
 
+impl Attempt {
+    // A Plex selection and the settings have no language. Plex lists Chinese without a script.
+    fn concerns(&self, target: Target) -> bool {
+        let mut codes = target.languages().iter();
+        codes.any(|code| code.starts_with(&self.language))
+    }
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Report {
     pub edition: Option<plex::Edition>,
@@ -194,6 +202,25 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    /// What the search left open for this target. A listing only matters if nothing was found.
+    pub fn gap(&self, target: Target) -> Option<Gap> {
+        let concerned = || self.attempts.iter().filter(|a| a.concerns(target));
+        let failed = concerned().find_map(|a| {
+            let error = a.result.as_ref().err()?.to_string();
+            let (source, error) = (a.source.label(), error.trim_end_matches('.'));
+            Some(Gap::Search(format!(
+                "The online search is incomplete. {source}: {error}."
+            )))
+        });
+        let listed = concerned().any(|a| matches!(a.result, Ok(Outcome::Listings(_))));
+        failed.or(listed.then(|| {
+            Gap::Listing(
+                "Plex offers are listings only. Add a text subtitle or try a direct provider."
+                    .into(),
+            )
+        }))
+    }
+
     pub fn summary(&self) -> String {
         let mut rows = Vec::new();
         if let Some(edition) = &self.edition {
@@ -239,23 +266,50 @@ impl Report {
     }
 
     fn resume_library(&mut self) {
-        // A fresh queue worker builds one current section index for the batch.
-        // Old misses must not trigger another full index read on every edition.
-        self.attempts.retain(|a| {
-            !(a.source == Source::PlexSelected
-                && matches!(a.result, Err(Failure::Unmapped | Failure::PlexConflict)))
+        // The match and the selection can change in Plex at any time, so read them again.
+        // A fresh queue worker builds one current section index for the batch. Old misses
+        // must not trigger another full index read on every edition.
+        self.attempts.retain_mut(|a| {
+            if a.source != Source::PlexSelected {
+                return true;
+            }
+            a.carried = matches!(a.result, Ok(Outcome::Track(_)));
+            a.carried || matches!(a.result, Err(Failure::Throttled(_)))
         });
     }
 
-    pub(crate) fn retry_listings(&mut self, needed: &BTreeSet<&str>) {
-        self.attempts
-            .retain(|attempt| match (attempt.source, &attempt.result) {
-                (Source::PlexSelected, Ok(Outcome::Empty | Outcome::ImageOnly)) => false,
-                (Source::PlexSearch, Ok(Outcome::Listings(_))) => {
-                    !needed.contains(attempt.language.as_str())
-                }
-                _ => true,
-            });
+    /// Drop the answers a retry should ask for again. An empty one stays only while its
+    /// language has a failure or a listing, so the retry repeats just that.
+    pub(crate) fn forget_answers(&mut self) {
+        let open: Vec<_> = self
+            .attempts
+            .iter()
+            .filter(|a| matches!(a.result, Err(_) | Ok(Outcome::Listings(_))))
+            .map(|a| a.language.clone())
+            .collect();
+        self.attempts.retain(|a| match a.result {
+            Err(_) | Ok(Outcome::Track(_)) => true,
+            Ok(Outcome::Empty) => open
+                .iter()
+                .any(|code| a.language.starts_with(code) || code.starts_with(&a.language)),
+            Ok(_) => false,
+        });
+    }
+
+    /// Carried text in the languages asked for only stands in for a source that fails now.
+    fn drop_replaced(&mut self, asked: impl Fn(Hint) -> bool) {
+        let failed: Vec<_> = self
+            .attempts
+            .iter()
+            .filter(|a| a.result.is_err())
+            .map(|a| (a.source, a.language.clone()))
+            .collect();
+        self.attempts.retain(|a| match &a.result {
+            Ok(Outcome::Track(track)) if a.carried && asked(track.hint()) => {
+                failed.contains(&(a.source, a.language.clone()))
+            }
+            _ => true,
+        });
     }
 
     // Keep useful text without suppressing a new request for the same provider key.
@@ -405,6 +459,15 @@ impl LibrarySources {
         }
     }
 
+    /// Whether a request could search for this video, even if regular checks stay local.
+    pub fn covers(&self, path: &Path) -> bool {
+        match &self.sources {
+            Ok(Some(sources)) => sources.plex_covers(path) || sources.has_providers(),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
     // Acquire only for opted-in remote work. The job checks its claim again
     // after admission, before consuming this permit to start any requests.
     pub async fn admit<'a>(
@@ -423,7 +486,7 @@ impl LibrarySources {
             return Search::Offline(report);
         }
         match &self.sources {
-            Ok(Some(sources)) if sources.plex_covers(path) || sources.has_providers() => {
+            Ok(Some(sources)) if self.covers(path) => {
                 if let Some(lookup) = lookup {
                     return Search::Online {
                         _permit: self.discovery.lock().await,
@@ -431,11 +494,15 @@ impl LibrarySources {
                         path,
                         lookup,
                         revision: self.revision,
+                        only: request.map(|request| request.target),
                     };
                 }
                 report.record(Source::Settings, "", Err(Failure::Ambiguous));
             }
             Err(err) => report.record(Source::Settings, "", Err(*err)),
+            Ok(Some(_)) if request.is_some() => {
+                report.record(Source::PlexSelected, "", Err(Failure::OutsideMapping))
+            }
             _ if request.is_some() => {
                 report.record(Source::Settings, "", Err(Failure::Configuration))
             }
@@ -453,6 +520,7 @@ pub(crate) enum Search<'a> {
         path: &'a Path,
         lookup: &'a Lookup,
         revision: config::Revision,
+        only: Option<Target>,
     },
 }
 
@@ -463,15 +531,16 @@ impl Search<'_> {
         inputs: [u8; 32],
         retry: Option<&[u8]>,
     ) -> Report {
-        let (sources, path, lookup, revision, _permit) = match self {
+        let (sources, path, lookup, revision, only, _permit) = match self {
             Self::Offline(report) => return report,
             Self::Online {
                 sources,
                 path,
                 lookup,
                 revision,
+                only,
                 _permit,
-            } => (sources, path, lookup, revision, _permit),
+            } => (sources, path, lookup, revision, only, _permit),
         };
         let mut report = Report::default();
         if let Some(saved) = retry.and_then(|data| serde_json::from_slice::<Report>(data).ok())
@@ -483,9 +552,11 @@ impl Search<'_> {
         }
         report.inputs = Some(inputs);
         report.revision = revision;
-        sources
+        let mut report = sources
             .discover(path, Some(lookup), languages, report)
-            .await
+            .await;
+        report.drop_replaced(|hint| only.is_none_or(|target| target.rank(&hint).is_some()));
+        report
     }
 }
 

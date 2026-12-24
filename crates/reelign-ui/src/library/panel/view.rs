@@ -1,11 +1,12 @@
 //! How the open row or title looks.
 
 use gpui::{
-    AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, FontWeight, MouseButton, Role, SharedString, Stateful, div,
+    prelude::*, px, rgb,
 };
 use reelign_app::{
-    Change, Command, Doubt, Edition, Fix, Item, Preview, Problem, Proposal, Save, SavePreference,
-    SaveState, Shared, Verdict,
+    Change, Command, Doubt, Edition, Fix, Gap, Item, Outcome, Preview, Problem, Proposal, Save,
+    SavePreference, SaveState, Shared, Verdict,
 };
 
 use super::{
@@ -16,8 +17,8 @@ use crate::{
     library::{
         map::group_name,
         shelf::{
-            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number, plural,
-            seconds, status, subject,
+            Case, Decision, Key, Kind, Mark, Topic, brief_change, item_name, mark, number,
+            open_search, plural, reasons, seconds, status, subject,
         },
         summary::choice,
     },
@@ -28,7 +29,8 @@ use crate::{
 const ANSWER: &str = "answer";
 
 impl Library {
-    /// What there is to read scrolls. Controls stay below it, in view at any height.
+    /// What there is to read scrolls. Controls stay below it, in view at any height,
+    /// except those of a guess, see `decision`.
     /// `alone` means that the panel fills a small window.
     pub(in crate::library) fn side(&self, alone: bool, cx: &Context<Self>) -> Option<AnyElement> {
         // Room for the picture matters most while the subtitles are being moved.
@@ -66,7 +68,8 @@ impl Library {
                 .py(px(18.))
                 .child(
                     div()
-                        .id("panel")
+                        // Every title starts at its top.
+                        .id(SharedString::from(format!("panel {:?}", self.panel)))
                         .min_h_0()
                         .overflow_y_scroll()
                         .px(px(PANEL_PADDING))
@@ -278,6 +281,19 @@ impl Library {
         if item.editions.len() > 1 && decision.cases.len() == 1 {
             content = content.child(soft(file_name(edition)).text_sm());
         }
+        // The sentence gives them if they are the problem.
+        let gaps = self.shelf.gaps(case);
+        if !gaps.is_empty() && !matches!(case.problem, Problem::Result(_, Verdict::Blocked)) {
+            content = content.child(soft(reasons(gaps)).mt_2());
+        }
+        let guess = self.shelf.outcome(case).is_some_and(|o| o.guess);
+        if guess {
+            let doubt = "The file could be in another of your languages. Read the lines first.";
+            content = content.child(soft(doubt).mt_2());
+        } else if matches!(case.problem, Problem::Result(_, Verdict::Missing)) {
+            let note = edition.results.iter().find(|r| r.guess).map(guess_note);
+            content = content.children(note.map(|note| soft(note).mt_2()));
+        }
         let candidates = case
             .problem
             .target()
@@ -294,7 +310,15 @@ impl Library {
                     content = content.child(file_choice(&inspection.files, candidates, shown, cx));
                 }
                 if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
-                    if matches!(file.proposal, Proposal::Conflict(_)) {
+                    // The picture shows a shift, but not why a file without one needs a look.
+                    let looks_fine = matches!(
+                        case.problem,
+                        Problem::Result(_, Verdict::Review(Doubt::ReadOnly))
+                    ) && file
+                        .cues
+                        .iter()
+                        .all(|line| line.proposed.as_ref() == Some(&line.original));
+                    if looks_fine || matches!(file.proposal, Proposal::Conflict(_)) {
                         content = content.child(soft(file.detail.clone()).mt_2());
                     } else if file.downloaded() {
                         content = content.child(soft(file.source.clone()).mt_2());
@@ -325,6 +349,10 @@ impl Library {
                 let editions: Vec<_> = items.flat_map(|item| &item.editions).collect();
                 el.child(self.links(edition, &editions, asks, cx))
             });
+        if guess {
+            // The buttons scroll with the lines, so that the lines come first.
+            return (content.child(controls), div());
+        }
         (content, controls)
     }
 
@@ -436,11 +464,36 @@ impl Library {
                 view.leave(questions.clone(), cx)
             })
         };
-        let again = || {
+        let check = |button| {
             let cases = decision.cases.iter();
             let editions: Vec<_> = cases.map(|&case| self.shelf.edition(case).id).collect();
-            self.action(primary(ANSWER, "Check again"), cx, move |view, _, cx| {
+            self.action(button, cx, move |view, _, cx| {
                 view.recheck(editions.clone(), cx)
+            })
+        };
+        let again = || check(primary(ANSWER, "Check again"));
+        let online = self.backend.has_sources();
+        let gaps = self.shelf.gaps(case);
+        let unreadable = gaps.iter().any(|gap| !gap.is_search());
+        let failed = gaps.iter().any(Gap::is_search);
+        let mut label = if failed {
+            "Retry online"
+        } else {
+            "Search online"
+        }
+        .to_owned();
+        // A search is about one file, even when a season shares the decision.
+        let item = self.shelf.item(case);
+        if let Some(e) = item.episode.filter(|_| decision.cases.len() > 1) {
+            label.push_str(&format!(" for episode {}", e.number));
+            if item.editions.len() > 1 {
+                label.push_str(&format!(", file {}", case.edition + 1));
+            }
+        }
+        let search = |button| {
+            let request = edition.question(case.problem.target().or(edition.search_target));
+            self.action(button, cx, move |view, _, cx| {
+                view.send(Command::Search(request), cx);
             })
         };
         let verdict = match case.problem {
@@ -470,20 +523,24 @@ impl Library {
                     .when(!interrupted, |row| row.child(leave("Leave as is")));
             }
             Problem::Blocked => {
-                let retry = edition.search_target.filter(|_| self.backend.has_sources());
+                let retry = online && edition.search_target.is_some();
                 return row
-                    .when_some(retry, |row, target| {
-                        let request = edition.question(Some(target));
-                        row.child(self.action(
-                            quiet("retry-online", "Retry online"),
-                            cx,
-                            move |view, _, cx| {
-                                view.send(Command::Search(request), cx);
-                            },
-                        ))
+                    .when(retry, |row| {
+                        row.child(search(quiet("retry-online", "Retry online")))
                     })
                     .child(again())
                     .child(leave("Ignore"));
+            }
+            Problem::Result(_, Verdict::Blocked) => {
+                // Without library search, only a new request can repeat the one that failed.
+                let row = if failed && online {
+                    row.child(search(primary(ANSWER, label)))
+                        .child(check(quiet("check-again", "Check again")))
+                } else {
+                    row.child(again())
+                        .when(online, |row| row.child(search(quiet("search", label))))
+                };
+                return row.child(leave("Ignore"));
             }
             Problem::Result(_, Verdict::Missing) => {
                 let answer = |button, needed| self.answer(button, &decision.cases, needed, cx);
@@ -492,29 +549,20 @@ impl Library {
                         .child(answer(primary(ANSWER, "Yes"), true))
                         .child(answer(quiet("no", "No"), false));
                 }
-                let request = edition.question(case.problem.target());
                 return row
                     .child(again())
-                    .when(self.backend.has_sources(), |row| {
-                        let item = self.shelf.item(case);
-                        let label = match item.episode {
-                            Some(e) if decision.cases.len() > 1 => {
-                                let mut label = format!("Search online for episode {}", e.number);
-                                if item.editions.len() > 1 {
-                                    label.push_str(&format!(", file {}", case.edition + 1));
-                                }
-                                label
-                            }
-                            _ => "Search online".into(),
-                        };
-                        let search = quiet("search", label);
-                        row.child(self.action(search, cx, move |view, _, cx| {
-                            view.send(Command::Search(request), cx);
-                        }))
-                    })
+                    .when(online, |row| row.child(search(quiet("search", label))))
                     .child(answer(quiet("no", "Not needed"), false));
             }
             Problem::Result(_, verdict) => verdict,
+        };
+        let retry = |row: Div| {
+            row.when(unreadable || failed && !online, |row| {
+                row.child(check(quiet("check-again", "Check again")))
+            })
+            .when(failed && online, |row| {
+                row.child(search(quiet("search", label)))
+            })
         };
         let savable = matches!(
             verdict,
@@ -529,7 +577,7 @@ impl Library {
                     view.read_video(path.clone(), cx);
                     cx.notify();
                 }));
-            return row
+            let row = row
                 .when_some(self.disputed_candidate(case), |row, index| {
                     let name = file_name(edition);
                     let id = edition.id;
@@ -543,6 +591,7 @@ impl Library {
                 })
                 .child(open)
                 .child(leave("Leave as is"));
+            return retry(row);
         }
         if self.workflow().is_none() {
             return row
@@ -553,15 +602,15 @@ impl Library {
             .evidence
             .as_ref()
             .is_some_and(|e| matches!(e.state, Loaded::Loading { .. }))
-            && self.shelf.downloaded(case)
+            && self.shelf.needs_own_look(case)
         {
-            return row.child(soft("Loading the downloaded text…"));
+            return row.child(soft("Loading the text…"));
         }
         let Some(fixes) = fixes else {
             return row.child(again()).child(leave("Leave as is"));
         };
         let shift = fixes[0].1.shift_ms;
-        let label = match (verdict, fixes.len()) {
+        let answer = match (verdict, fixes.len()) {
             (Verdict::Review(Doubt::Choice), _) => "Use this file".into(),
             (Verdict::Review(_), _) => "Save a fixed copy".into(),
             (Verdict::Fix(Change::Copy), 1) if shift == 0 => "Copy".into(),
@@ -572,24 +621,26 @@ impl Library {
         let evidence = self.evidence.as_ref();
         let adjustable =
             evidence.is_some_and(|e| matches!(e.state, Loaded::Ready(_)) && !e.adjusting);
-        row.child(
-            self.folder_action(primary(ANSWER, label), cx, move |view, _, cx| {
-                view.publish(fixes.clone(), cx)
-            }),
-        )
-        .child(leave("Leave as is"))
-        .when(adjustable, |row| {
-            row.child(
-                quiet("adjust", "Adjust")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        if let Some(evidence) = &mut view.evidence {
-                            evidence.adjusting = true;
-                            cx.notify();
-                        }
-                    })),
+        let row = row
+            .child(
+                self.folder_action(primary(ANSWER, answer), cx, move |view, _, cx| {
+                    view.publish(fixes.clone(), cx)
+                }),
             )
-        })
+            .child(leave("Leave as is"))
+            .when(adjustable, |row| {
+                row.child(
+                    quiet("adjust", "Adjust")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(evidence) = &mut view.evidence {
+                                evidence.adjusting = true;
+                                cx.notify();
+                            }
+                        })),
+                )
+            });
+        retry(row)
     }
 
     fn disputed_candidate(&self, case: Case) -> Option<usize> {
@@ -672,6 +723,30 @@ impl Library {
                     .mt_2(),
             );
         }
+        let mut results = item
+            .editions
+            .iter()
+            .filter(|e| e.wanted())
+            .flat_map(|e| &e.results);
+        if state == Mark::Fine
+            && let Some(result) = results.find(|r| r.verdict == Verdict::InSync && r.guess)
+        {
+            content = content.child(soft(guess_note(result)).mt_2());
+        }
+        let open = open_search(item);
+        if let Some((edition, result)) = open {
+            let mut text = reasons(&result.gaps);
+            if edition.results.len() > 1 {
+                text = format!("{}. {text}", result.target.label());
+            }
+            if item.editions.len() > 1 {
+                text = format!("{}. {text}", file_name(edition));
+            }
+            content = content.child(soft(text).mt_2());
+        }
+        let retry = open
+            .filter(|_| self.backend.has_sources())
+            .map(|(edition, result)| edition.question(Some(result.target)));
         if let Some(evidence) = &self.evidence
             && let Loaded::Ready(inspection) = &evidence.state
             && state == Mark::Fine
@@ -701,11 +776,16 @@ impl Library {
                 } else {
                     "Check again"
                 };
-                el.child(div().mt_5().flex().ml(px(-11.)).child(self.action(
-                    quiet("check-title", label),
-                    cx,
-                    move |view, _, cx| view.recheck(editions.clone(), cx),
-                )))
+                let check = self.action(quiet("check-title", label), cx, move |view, _, cx| {
+                    view.recheck(editions.clone(), cx)
+                });
+                let row = div().mt_5().flex().ml(px(-11.)).child(check);
+                el.child(row.when_some(retry, |row, request| {
+                    let button = quiet("search", "Retry online");
+                    row.child(self.action(button, cx, move |view, _, cx| {
+                        view.send(Command::Search(request), cx);
+                    }))
+                }))
             })
             .child(self.links(
                 edition,
@@ -770,6 +850,11 @@ fn sentence_case(text: &str) -> String {
     let mut chars = text.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string());
     format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+}
+
+fn guess_note(result: &Outcome) -> String {
+    let language = result.target.label();
+    format!("The file for {language} could be in another of your languages.")
 }
 
 fn file_name(edition: &Edition) -> String {

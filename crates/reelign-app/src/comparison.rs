@@ -404,9 +404,12 @@ fn parse(path: &Path, input: &[u8], remaining: &mut u64) -> io::Result<Parsed> {
     }
     let parsed = if crate::discovery::styled(path) {
         let text = decode_script(input)?;
+        let mut cues = reelign_core::parse_ass(&text)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        // Scripts often group signs or speakers. Players go by time alone.
+        cues.sort_by_key(|cue| cue.timing.start);
         Parsed {
-            cues: reelign_core::parse_ass(&text)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
+            cues,
             script: Some(text),
         }
     } else {

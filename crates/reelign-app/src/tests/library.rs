@@ -346,21 +346,26 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     backend.send(queue(&changed))?;
     assert!(worker().status()?.success());
     let blocked = backend.send(Command::List)?;
-    assert_eq!(counts(&blocked), [0, 0, 29, 1]);
-    assert!(!has(&blocked.items[0], |v| v == Verdict::Missing));
+    assert_eq!(counts(&blocked), [0, 0, 30, 0]);
+    let english = blocked.items[0].editions[0].outcome(Target::English);
+    assert_eq!(english.map(|r| r.verdict), Some(Verdict::Blocked));
     assert!(blocked.items[0].editions[0].has_preview);
     assert_eq!(fs::read_to_string(&subtitle)?, "broken");
     let inspect = || backend.runtime.block_on(backend.inspect(edition.id));
-    let partial = inspect()?;
+    let partial = inspect()?.files;
+    let again = || Command::Check {
+        editions: blocked.items[0].editions.iter().map(|e| e.id).collect(),
+        recheck: true,
+    };
     fs::rename(&media, root.join("disconnected"))?;
-    backend.send(queue(&blocked))?;
-    assert_eq!(inspect()?, partial);
+    backend.send(again())?;
+    assert_eq!(inspect()?.files, partial);
     assert!(worker().status()?.success());
     assert_eq!(counts(&backend.send(Command::List)?), [0, 0, 29, 1]);
-    assert_eq!(inspect()?, partial);
+    assert_eq!(inspect()?.files, partial);
     fs::rename(root.join("disconnected"), &media)?;
     fs::write(&subtitle, SRT)?;
-    backend.send(queue(&blocked))?;
+    backend.send(again())?;
     assert!(worker().status()?.success());
     assert_eq!(
         any_check(backend.send(Command::Rescan(edition.root_id))?),
