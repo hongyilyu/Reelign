@@ -211,7 +211,8 @@ pub(crate) fn language_tag(part: &str) -> Hint {
     })
 }
 
-/// Region and role tags that can follow a subtitle language.
+/// Region and role tags that can follow a subtitle language, and tags for Japanese and Chinese
+/// in one file, which answers for both.
 pub(crate) fn subtitle_qualifier(part: &str) -> bool {
     matches!(
         part,
@@ -236,6 +237,12 @@ pub(crate) fn subtitle_qualifier(part: &str) -> bool {
             | "hk"
             | "sg"
             | "tw"
+            | "jpsc"
+            | "jptc"
+            | "简日"
+            | "繁日"
+            | "简日双语"
+            | "繁日双语"
     )
 }
 
@@ -506,6 +513,7 @@ mod tests {
             ("It.S01E01.en_zh.srt", Hint::Tagged(Bilingual)),
             ("It.S01E01.双语.srt", Hint::Tagged(Bilingual)),
             ("It.S01E01.简英.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.JPSC.srt", Hint::Unknown),
             ("It.S01E01.简体&英文.srt", Hint::Tagged(Bilingual)),
             ("It.S01E01.chs.双语.srt", Hint::Tagged(Bilingual)),
             ("It.S01E01.ja.双语.srt", Hint::Unknown),

@@ -400,6 +400,8 @@ mod tests {
             "简体&英文",
             "繁體.英文",
             "zh.双语",
+            "JPSC",
+            "简日双语",
         ] {
             let path = dir.path().join(format!("Film.{tag}.srt"));
             fs::write(&path, [])?;

@@ -485,6 +485,14 @@ impl Shelf {
         (self.catalog.targets.len() > 1).then(|| target.label())
     }
 
+    /// Language to name before the sentence, unless the sentence is sure to name it.
+    pub fn prefix(&self, case: Case) -> Option<&'static str> {
+        match self.topic(case) {
+            Topic::Only(..) | Topic::Ask(_) => None,
+            _ => self.language(case),
+        }
+    }
+
     /// Rows of this kind and how many of their titles take part in checks.
     pub fn wanted(&self, kind: Kind) -> Vec<(&Row, usize)> {
         let rows = self.rows.iter().filter(|row| row.kind() == kind);

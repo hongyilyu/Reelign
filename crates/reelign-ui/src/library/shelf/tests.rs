@@ -685,6 +685,38 @@ fn another_form_of_chinese_reads_well_beside_other_languages_and_failures() {
 }
 
 #[test]
+fn a_problem_names_its_language_before_a_sentence_that_does_not() {
+    let gap = Gap::Search("SubDL is offline.".into());
+    let only = Verdict::Review(Doubt::Only {
+        found: Target::Traditional,
+        ready: true,
+    });
+    for (verdict, gaps, expected) in [
+        (Verdict::Blocked, vec![gap], Some("English")),
+        (only, vec![], None),
+        (Verdict::Missing, vec![], None),
+    ] {
+        let mut item = film(1, "Moon (2009)", verdict);
+        let results = &mut item.editions[0].results;
+        results[0].gaps = gaps;
+        results.push(Outcome {
+            target: Target::Bilingual,
+            verdict: Verdict::InSync,
+            gaps: vec![],
+            ..results[0].clone()
+        });
+        let shelf = two_languages(vec![item]);
+        let decision = &shelf.decisions[0];
+        assert_eq!(shelf.prefix(decision.cases[0]), expected);
+        // The sentence can name another language that is fine.
+        let sentence = shelf.sentence(decision);
+        let fine = sentence.contains("Chinese + English");
+        assert_eq!(fine, verdict == Verdict::Blocked);
+        assert!(fine || sentence.contains("English"));
+    }
+}
+
+#[test]
 fn a_text_can_be_accepted_at_once_if_there_is_nothing_to_open() {
     let only = |ready| {
         Verdict::Review(Doubt::Only {

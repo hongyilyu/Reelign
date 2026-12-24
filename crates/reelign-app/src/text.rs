@@ -103,8 +103,8 @@ pub(crate) fn script<'a>(cues: impl Iterator<Item = Timed<'a>>) -> Script {
 /// or Korean, so only the Chinese lines count.
 pub(crate) fn chinese<'a>(cues: impl Iterator<Item = Timed<'a>>) -> Hint {
     let count = Count::of(cues);
-    // Some Japanese lines have no kana either.
-    if count.chinese * 10 <= count.moments || count.kana + count.hangul > count.han * 2 {
+    // Films in other languages have Chinese signs, and some Japanese lines have no kana.
+    if count.chinese * 5 <= count.moments * 2 || count.kana + count.hangul > count.han * 2 {
         return Hint::Other;
     }
     // Signs in a Japanese film look like Chinese, but no dialogue does without these characters.
@@ -359,14 +359,12 @@ mod tests {
             ("東京都知事選挙に立候補する。".into(), Hint::Other),
             ("문을 닫아.".into(), Hint::Other),
             ("What did you say?".into(), Hint::Other),
-            // An English text can quote a Chinese line.
+            // Chinese signs in an English film, and English signs in a Chinese one.
             (
-                format!(
-                    "{}你说什么？我们还没准备好。",
-                    "Close the door.\n\n".repeat(20)
-                ),
+                "Close the door.\n\nWait here.\n\n出口在左边。\n\n".repeat(6),
                 Hint::Other,
             ),
+            ("Studio Nine\n\n我们还没准备好。\n\n".repeat(6), simplified),
             ("♪ 1999".into(), Hint::Other),
         ] {
             assert_eq!(read(&text), expected, "{text}");
@@ -403,13 +401,8 @@ mod tests {
             (pairs(pinyin, "\n"), simplified),
             // An English text that shows Chinese now and then.
             (
-                pairs(english, "\n") + &"\n\nDon't go any further.".repeat(8),
+                pairs(english, "\n") + &"\n\nDon't go any further.".repeat(5),
                 simplified,
-            ),
-            // Signs in an English text.
-            (
-                format!("停\n\n{}", "Don't go any further.\n\n".repeat(8)),
-                Hint::Chinese,
             ),
             ("Tom，走。".into(), Hint::Chinese),
             // Mixing in a word or two is not a translation either.

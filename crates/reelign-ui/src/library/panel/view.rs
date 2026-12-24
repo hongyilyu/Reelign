@@ -275,9 +275,7 @@ impl Library {
         let case = case.unwrap_or(decision.cases[0]);
         let (item, edition) = (self.shelf.item(case), self.shelf.edition(case));
         let sentence = self.shelf.sentence(decision);
-        let language = self.shelf.language(case);
-        let language = language.filter(|name| !sentence.contains(name));
-        let language = language.map(|name| format!("{name}."));
+        let language = self.shelf.prefix(case).map(|name| format!("{name}."));
         let scope = join(&language.unwrap_or_default(), &self.scope(decision, item));
         let mut content = heading(self.shelf.title(decision), join(&scope, &sentence));
         if item.editions.len() > 1 && decision.cases.len() == 1 {
