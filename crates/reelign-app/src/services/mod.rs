@@ -26,8 +26,9 @@ use std::{
 
 use crate::{
     Gap, Target,
-    catalog::targets::{self, Hint},
+    catalog::targets::{self, Hint, Reading},
     comparison::{COMPARISON_LIMIT, FILE_LIMIT},
+    text::decode,
 };
 use config::{Config, secret};
 use plex::PlexClient;
@@ -61,6 +62,8 @@ pub(crate) enum Failure {
     Unmapped,
     #[error("Unreadable service response or subtitle")]
     InvalidResponse,
+    #[error("Unknown text encoding in the subtitle")]
+    UnknownEncoding,
     #[error("Subtitle or response exceeds the size limit")]
     TooLarge,
 }
@@ -131,6 +134,20 @@ impl Track {
         }
     }
 
+    fn cues(&self) -> Option<Vec<crate::Cue>> {
+        if matches!(self.extension.as_str(), "ass" | "ssa") {
+            reelign_core::parse_ass(&self.text).ok()
+        } else {
+            reelign_core::parse_srt(&self.text).ok()
+        }
+    }
+
+    pub fn reading(&self) -> Reading {
+        let cues = self.cues().unwrap_or_default();
+        let cues = cues.iter().map(|cue| (&cue.timing, cue.text.as_str()));
+        Reading::new(self.hint(), cues)
+    }
+
     pub fn label(&self, source: Source) -> String {
         let mut label = format!("{} · {} #{}", source.label(), self.language, self.id);
         if self.language_conflict {
@@ -144,14 +161,9 @@ impl Track {
             return Err(Failure::TooLarge);
         }
         let path = Path::new(name);
-        let text = String::from_utf8(bytes).map_err(|_| Failure::InvalidResponse)?;
-        if crate::discovery::styled(path) {
-            reelign_core::parse_ass(&text).map_err(|_| Failure::InvalidResponse)?;
-        } else {
-            reelign_core::parse_srt(&text).map_err(|_| Failure::InvalidResponse)?;
-        }
+        let (text, _) = decode(&bytes).ok_or(Failure::UnknownEncoding)?;
         let tag = targets::download_language(path, language);
-        Ok(Outcome::Track(Self {
+        let track = Self {
             id,
             language: language.to_owned(),
             bilingual: tag == Some(Hint::Tagged(Target::Bilingual)),
@@ -161,8 +173,10 @@ impl Track {
                 .and_then(|e| e.to_str())
                 .ok_or(Failure::InvalidResponse)?
                 .to_ascii_lowercase(),
-            text,
-        }))
+            text: text.into_owned(),
+        };
+        track.cues().ok_or(Failure::InvalidResponse)?;
+        Ok(Outcome::Track(track))
     }
 }
 
@@ -297,7 +311,7 @@ impl Report {
     }
 
     /// Carried text in the languages asked for only stands in for a source that fails now.
-    fn drop_replaced(&mut self, asked: impl Fn(Hint) -> bool) {
+    fn drop_replaced(&mut self, asked: impl Fn(Reading) -> bool) {
         let failed: Vec<_> = self
             .attempts
             .iter()
@@ -305,7 +319,7 @@ impl Report {
             .map(|a| (a.source, a.language.clone()))
             .collect();
         self.attempts.retain(|a| match &a.result {
-            Ok(Outcome::Track(track)) if a.carried && asked(track.hint()) => {
+            Ok(Outcome::Track(track)) if a.carried && asked(track.reading()) => {
                 failed.contains(&(a.source, a.language.clone()))
             }
             _ => true,
@@ -313,10 +327,10 @@ impl Report {
     }
 
     // Keep useful text without suppressing a new request for the same provider key.
-    pub(crate) fn carry_tracks(&mut self, useful: impl Fn(Hint) -> bool) {
+    pub(crate) fn carry_tracks(&mut self, useful: impl Fn(Reading) -> bool) {
         self.attempts.retain_mut(|a| {
             a.carried = true;
-            matches!(&a.result, Ok(Outcome::Track(track)) if useful(track.hint()))
+            matches!(&a.result, Ok(Outcome::Track(track)) if useful(track.reading()))
         });
     }
 
@@ -344,7 +358,7 @@ impl Report {
             // Plex selections share one request key, as do some Chinese targets.
             match (&a.result, &result) {
                 (Ok(Outcome::Track(old)), Ok(Outcome::Track(new))) => {
-                    old.id != new.id && old.hint() != new.hint()
+                    old.id != new.id && old.reading() != new.reading()
                 }
                 _ => true,
             }
@@ -555,7 +569,7 @@ impl Search<'_> {
         let mut report = sources
             .discover(path, Some(lookup), languages, report)
             .await;
-        report.drop_replaced(|hint| only.is_none_or(|target| target.rank(&hint).is_some()));
+        report.drop_replaced(|reading| only.is_none_or(|target| reading.rank(target).is_some()));
         report
     }
 }

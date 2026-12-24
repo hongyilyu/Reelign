@@ -47,11 +47,11 @@ fn moves(file: &Preview, shift: i64) -> bool {
 }
 
 /// Says what the rows of the picture are.
-pub(super) fn legend(file: &Preview, shift: i64) -> Div {
-    let text = if moves(file, shift) {
-        "Speech, the subtitles now, and after the fix."
-    } else {
-        "Speech and subtitles."
+pub(super) fn legend(file: &Preview, shift: i64, fixable: bool) -> Div {
+    let text = match moves(file, shift) {
+        true if fixable => "Speech, the subtitles now, and after the fix.",
+        true => "Speech, the subtitles now, and as proposed.",
+        false => "Speech and subtitles.",
     };
     div().mt_1().text_sm().text_color(rgb(SOFT)).child(text)
 }

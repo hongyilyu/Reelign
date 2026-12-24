@@ -20,7 +20,7 @@ fn show(root: &Path, source: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-const SRT: &str = "1\n00:00:00,100 --> 00:00:00,750\nFirst line\n第二行\n";
+const SRT: &str = "1\n00:00:00,100 --> 00:00:00,750\nWhat is this? I cannot see it.\n这是什么？我根本看不清楚。\n";
 
 fn queue(catalog: &Catalog) -> Command {
     Command::Check {
@@ -328,7 +328,10 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     fs::rename(&media, root.join("disconnected"))?;
     let previews = backend.runtime.block_on(backend.inspect(edition.id))?.files;
     assert_eq!(previews.len(), 2);
-    assert_eq!(previews[0].cues[0].text, "First line\n第二行");
+    assert_eq!(
+        previews[0].cues[0].text,
+        "What is this? I cannot see it.\n这是什么？我根本看不清楚。"
+    );
     assert_eq!(previews[0].cues[0].original, 100..750);
     fs::rename(root.join("disconnected"), &media)?;
 
@@ -726,6 +729,7 @@ async fn disconnected_subtitles_and_replacement_videos_keep_evidence_until_remov
         let root = added.roots[0].id;
         let id = added.items[0].editions[0].id;
         let evidence = serde_json::to_vec(&vec![Preview {
+            online: false,
             source: "Film.en.srt".into(),
             detail: "English".into(),
             origin: Default::default(),

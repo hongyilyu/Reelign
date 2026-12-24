@@ -22,9 +22,9 @@ use process::WorkerGroup;
 pub(crate) use process::managed_worker_count;
 
 use super::{
-    Gap, Line, Outcome, Preview, Target, Verdict, inputs, path,
+    Doubt, Gap, Line, Outcome, Preview, Target, Verdict, inputs, path,
     publication::{Proposal, Provenance, Revision},
-    targets,
+    targets::{self, Reading},
     verdict::{assign_languages, judge},
 };
 use crate::{
@@ -640,12 +640,12 @@ pub(super) fn summarize(
 ) -> Result<Report, String> {
     let speech = batch.speech_levels();
     let mut previews = vec![];
-    let mut tags = vec![];
+    let mut readings: Vec<Reading> = vec![];
     let source_summary = batch.searched().then(|| batch.source_summary());
     let mut unreadable: Vec<(targets::Hint, String)> = vec![];
     for file in std::mem::take(&mut batch.candidates) {
         let origin = Provenance::checked(file.origin, file.path.clone(), &batch.report);
-        let tag = match file.origin {
+        let name_hint = match file.origin {
             _ if file.result.is_err() => targets::Hint::Other,
             Origin::Download(i) if matches!(origin, Provenance::Unknown) => {
                 match batch.report.attempts.get(i).map(|a| &a.result) {
@@ -660,7 +660,7 @@ pub(super) fn summarize(
             Origin::Download(_) => origin.hint(&batch.reference),
             _ => targets::hint(&batch.reference, &file.path),
         };
-        tags.push(tag);
+        let forced = name_hint == targets::Hint::Forced;
         let name = file
             .path
             .file_name()
@@ -678,24 +678,32 @@ pub(super) fn summarize(
             }
             source.push_str(&label);
         }
-        let language = tag.label();
         let assessment = match file.result {
             Ok(a) => a,
             Err(err) => {
-                let hint = targets::hint(&batch.reference, &file.path);
+                let mut hint = targets::hint(&batch.reference, &file.path);
+                if hint.chinese() {
+                    // Only the text could tell its form.
+                    hint = targets::Hint::Chinese;
+                }
                 unreadable.push((hint, format!("Cannot check {name} ({err}).")));
                 previews.push(Preview {
                     source,
+                    online: matches!(file.origin, Origin::Download(_)),
                     detail: err,
                     origin,
                     approval: None,
                     proposal: Proposal::Inspect,
                     cues: vec![],
                 });
+                readings.push(Reading::new(name_hint, std::iter::empty()));
                 continue;
             }
         };
-        let forced = tag == targets::Hint::Forced;
+        let cues = assessment.cues.iter();
+        let reading = Reading::new(name_hint, cues.map(|cue| (&cue.timing, cue.text.as_str())));
+        let language = reading.label();
+        readings.push(reading);
         let alignment = assessment.alignment();
         let timing = match alignment {
             Alignment::Unchanged => "No shift proposed".into(),
@@ -709,7 +717,7 @@ pub(super) fn summarize(
             ),
             Alignment::Review(reason) => reason.to_string(),
         };
-        let mut detail = format!("Tag · {language} · {timing}");
+        let mut detail = format!("{language} · {timing}");
         let mut conflict = None;
         if let Ok(evidence @ Evidence::Speech(fit)) = assessment.timing {
             if let Some((line, discrepancy)) = evidence.disputed_boundary() {
@@ -737,14 +745,18 @@ pub(super) fn summarize(
             detail.push_str(&format!(" · Review timing · {source}"));
         }
         let local = file.origin == Origin::File;
-        let playable = matches!(file.origin, Origin::Embedded(_))
+        let within_reach = matches!(file.origin, Origin::Embedded(_))
             || (local && beside_video(&batch.reference, &file.path));
-        if assessment.script.is_some()
-            && alignment == Alignment::Unchanged
-            && conflict.is_none()
-            && !playable
-        {
-            detail = format!("{language} · The timing fits, but players need it beside the video.");
+        let playable = within_reach && !assessment.needs_utf8;
+        if alignment == Alignment::Unchanged && conflict.is_none() && !playable {
+            detail = format!(
+                "{language} · The timing fits, but players {}",
+                if within_reach {
+                    "may show the wrong characters until the file is saved as UTF-8."
+                } else {
+                    "need it beside the video."
+                }
+            );
         }
         let cues = assessment
             .cues
@@ -779,6 +791,7 @@ pub(super) fn summarize(
             _ if assessment.script.is_some() => Proposal::Inspect,
             _ if let Some(line) = conflict => Proposal::Conflict(line),
             _ if matches!(origin, Provenance::Unknown) => Proposal::Inspect,
+            Alignment::Unchanged if within_reach && assessment.needs_utf8 => Proposal::Encoded,
             Alignment::Unchanged => Proposal::Unchanged,
             Alignment::Offset(_) => Proposal::Offset,
             Alignment::Drift { .. } => Proposal::Drift,
@@ -787,6 +800,7 @@ pub(super) fn summarize(
             Alignment::Review(_) => Proposal::Inspect,
         };
         previews.push(Preview {
+            online: matches!(file.origin, Origin::Download(_)),
             proposal,
             origin,
             approval: None,
@@ -811,14 +825,21 @@ pub(super) fn summarize(
             }
         }
     }
-    super::verdict::merge_local_copies(&batch.reference, &mut previews, &mut tags);
+    super::verdict::merge_local_copies(&batch.reference, &mut previews, &mut readings);
     let hints: Vec<_> = unreadable.iter().map(|&(hint, _)| hint).collect();
-    let guesses = assign_languages(&mut tags, &previews, targets, &hints);
+    let guesses = assign_languages(&mut readings, &previews, targets, &hints);
     let results: Vec<_> = targets
         .iter()
         .map(|&target| {
             let video = &batch.reference;
-            let (verdict, files) = judge(video, target, &previews, &tags, identity.is_some());
+            let (verdict, files) = judge(
+                video,
+                target,
+                targets,
+                &previews,
+                &readings,
+                identity.is_some(),
+            );
             let settled = matches!(verdict, Verdict::InSync | Verdict::Fix(_));
             let mut gaps: Vec<_> = unreadable
                 .iter()
@@ -859,7 +880,9 @@ pub(super) fn summarize(
                 verdict,
                 downloaded: files.iter().any(|&i| previews[i].downloaded()),
                 gaps,
-                guess: guesses.contains(&first),
+                guess: guesses.contains(&first)
+                    || verdict != Verdict::Review(Doubt::Script)
+                        && readings[first].hint(target) == targets::Hint::Chinese,
                 files,
                 name_taken: previews
                     .iter()
@@ -878,10 +901,15 @@ pub(super) fn summarize(
         batch.report.forget_answers();
         source_summary.is_some()
     } else {
-        batch.report.carry_tracks(|hint| {
-            results
-                .iter()
-                .any(|r| r.verdict != Verdict::Missing && r.target.rank(&hint).is_some())
+        batch.report.carry_tracks(|reading| {
+            results.iter().any(|r| match r.verdict {
+                Verdict::Missing => false,
+                // The text in another form is all there is to show.
+                Verdict::Review(Doubt::Only { found, .. }) => {
+                    reading.text == targets::Hint::Tagged(found)
+                }
+                _ => reading.rank(r.target).is_some(),
+            })
         });
         batch.report.downloaded()
     };

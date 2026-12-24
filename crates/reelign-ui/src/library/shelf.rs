@@ -176,6 +176,8 @@ pub(super) enum Topic {
     Speed,
     Copy,
     Look,
+    /// Chinese was asked for in the first form and found in the second.
+    Only(Target, Target),
     /// No subtitles in this language, and the user has not said whether they need them.
     Ask(Target),
     Missing(Target),
@@ -203,6 +205,12 @@ impl Topic {
                 if one { "file can" } else { "files can" }
             ),
             Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
+            Self::Only(asked, found) => format!(
+                "{n} {} {} instead of {}",
+                if one { "has" } else { "have" },
+                found.label(),
+                asked.label()
+            ),
             Self::Ask(_) => format!(
                 "{n} {} no {subtitles}. Do you need {}?",
                 if one { "has" } else { "have" },
@@ -293,6 +301,10 @@ impl Shelf {
             (Problem::Result(x, Verdict::Missing), Problem::Result(y, Verdict::Missing)) => {
                 x == y && self.topic(a) == self.topic(b)
             }
+            (
+                Problem::Result(x, one @ Verdict::Review(Doubt::Only { .. })),
+                Problem::Result(y, two),
+            ) => (x, one) == (y, two) && !self.needs_own_look(a) && !self.needs_own_look(b),
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
                 let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
                 x == y
@@ -300,7 +312,7 @@ impl Shelf {
                     && !self.needs_own_look(b)
                     && taken(a) == taken(b)
                     && match (one, two) {
-                        (Change::Copy, Change::Copy) => true,
+                        (Change::Copy, Change::Copy) | (Change::Encode, Change::Encode) => true,
                         (Change::Shift(a), Change::Shift(b)) => {
                             a.signum() == b.signum() && (a - b).abs() <= 300
                         }
@@ -323,9 +335,17 @@ impl Shelf {
         self.outcome(case).is_some_and(|o| o.downloaded)
     }
 
-    /// The reader has to see the lines before saving: a download, or a guessed language.
+    /// The reader has to see the lines before answering: a download, a guessed language, or
+    /// another form of Chinese that does not play or hides an unreadable file.
     pub fn needs_own_look(&self, case: Case) -> bool {
-        self.outcome(case).is_some_and(|o| o.downloaded || o.guess)
+        let unasked = |o: &Outcome| match o.verdict {
+            Verdict::Review(Doubt::Only { ready, .. }) => {
+                !ready || o.gaps.iter().any(|gap| !gap.is_search())
+            }
+            _ => false,
+        };
+        self.outcome(case)
+            .is_some_and(|o| o.downloaded || o.guess || unasked(o))
     }
 
     pub fn gaps(&self, case: Case) -> &[Gap] {
@@ -345,11 +365,14 @@ impl Shelf {
                     Some(_) => Topic::Missing(target),
                 }
             }
+            Problem::Result(target, Verdict::Review(Doubt::Only { found, .. })) => {
+                Topic::Only(target, found)
+            }
             Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Topic::Look,
             Problem::Result(_, Verdict::Fix(change)) => match change {
                 Change::Shift(_) => Topic::Shift,
                 Change::Speed { .. } => Topic::Speed,
-                Change::Copy => Topic::Copy,
+                Change::Copy | Change::Encode => Topic::Copy,
             },
         }
     }
@@ -462,6 +485,14 @@ impl Shelf {
         (self.catalog.targets.len() > 1).then(|| target.label())
     }
 
+    /// Language to name before the sentence, unless the sentence is sure to name it.
+    pub fn prefix(&self, case: Case) -> Option<&'static str> {
+        match self.topic(case) {
+            Topic::Only(..) | Topic::Ask(_) => None,
+            _ => self.language(case),
+        }
+    }
+
     /// Rows of this kind and how many of their titles take part in checks.
     pub fn wanted(&self, kind: Kind) -> Vec<(&Row, usize)> {
         let rows = self.rows.iter().filter(|row| row.kind() == kind);
@@ -477,7 +508,7 @@ impl Shelf {
         if self.language(case).is_some()
             && let Some(result) = self.outcome(case)
         {
-            what = format!("{} {what}", label(result));
+            what = about(result, what);
         }
         match self.titles(decision) {
             1 => what,
@@ -493,7 +524,7 @@ impl Shelf {
         });
         let varied = shifts.clone().min() != shifts.max();
         match case.problem {
-            Problem::Result(_, verdict) => match verdict {
+            Problem::Result(target, verdict) => match verdict {
                 Verdict::Fix(Change::Shift(ms)) => format!(
                     "Subtitles appear {}{} {}.",
                     if varied { "about " } else { "" },
@@ -509,6 +540,10 @@ impl Shelf {
                 }
                 Verdict::Fix(Change::Copy) => {
                     "The subtitle is stored separately. Check it before copying without a shift.".into()
+                }
+                Verdict::Fix(Change::Encode) => {
+                    "The timing fits, but some players can’t read this text format. A new copy fixes that."
+                        .into()
                 }
                 Verdict::Missing => {
                     if matches!(self.topic(case), Topic::Ask(_)) {
@@ -526,6 +561,12 @@ impl Shelf {
                     Doubt::Timing => "Check the timing against the video before using this track.",
                     Doubt::ReadOnly => "This track is embedded, styled or lacks verified source text. Open the video to work with it.",
                     Doubt::Identity => "The file name doesn’t say clearly which title this is. Open the video to check it yourself.",
+                    Doubt::Script => "The text is too short or too mixed to tell which kind of Chinese it is. Read the lines before you use it.",
+                    Doubt::Only { found, ready } => {
+                        let rest = if ready { "" } else { ", and that file can’t be used as it is" };
+                        let (found, asked) = (found.label(), target.label());
+                        return format!("{found} was found instead of {asked}{rest}.");
+                    }
                 }
                 .into(),
                 Verdict::Blocked => {
@@ -576,6 +617,8 @@ impl Shelf {
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice) if !outcome.name_taken => {
                 Save::BesideVideo
             }
+            // Players would keep showing the file that holds the name.
+            Verdict::Fix(Change::Encode) => Save::Alternate,
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut) => Save::Export,
             _ => return None,
         };
@@ -789,6 +832,23 @@ pub(super) fn label(result: &Outcome) -> String {
     }
 }
 
+/// Only the text is in question, because the file plays already or is not on disk yet.
+pub(super) fn text_only(verdict: Verdict, online: bool) -> bool {
+    match verdict {
+        Verdict::Review(Doubt::Script) => true,
+        Verdict::Review(Doubt::Only { ready, .. }) => ready || online,
+        _ => false,
+    }
+}
+
+/// Which language this is about. Some problems with Chinese already say so.
+fn about(result: &Outcome, what: String) -> String {
+    match result.verdict {
+        Verdict::Review(Doubt::Only { .. } | Doubt::Script) => what,
+        _ => format!("{} {what}", label(result)),
+    }
+}
+
 /// What the check could not cover, in full sentences.
 pub(super) fn reasons(gaps: &[Gap]) -> String {
     let reasons: Vec<_> = gaps.iter().map(Gap::reason).collect();
@@ -810,6 +870,8 @@ pub(super) fn brief(problem: Problem) -> String {
                 Doubt::Timing => "timing unclear",
                 Doubt::ReadOnly => "can’t save here",
                 Doubt::Identity => "unclear name",
+                Doubt::Script => "unclear kind of Chinese",
+                Doubt::Only { found, .. } => return format!("{} instead", found.label()),
             }
             .into(),
         },
@@ -825,6 +887,7 @@ pub(super) fn brief_change(change: Change) -> String {
         ),
         Change::Speed { .. } => "drifting".into(),
         Change::Copy => "copy as is".into(),
+        Change::Encode => "unusual text format".into(),
     }
 }
 
@@ -843,9 +906,7 @@ pub(super) fn status(item: &Item) -> String {
                 let result = problem.target().and_then(|t| edition.outcome(t));
                 match result {
                     // The other languages can be fine.
-                    Some(result) if edition.results.len() > 1 => {
-                        format!("{} {}", label(result), brief(problem))
-                    }
+                    Some(result) if edition.results.len() > 1 => about(result, brief(problem)),
                     _ => brief(problem),
                 }
             })

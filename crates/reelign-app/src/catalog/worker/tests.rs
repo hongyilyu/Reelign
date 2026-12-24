@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{Command, Doubt, EditionState, Error, Preview, Verdict, boot, catalog::execute};
 
+mod chinese;
 mod partial;
 
 async fn queue_pair(media: &std::path::Path) -> Result<i64, Error> {
@@ -534,6 +535,7 @@ async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Res
     let media = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;
     let preview = Preview {
+        online: false,
         source: "Old.en.srt".into(),
         detail: "English".into(),
         origin: Default::default(),

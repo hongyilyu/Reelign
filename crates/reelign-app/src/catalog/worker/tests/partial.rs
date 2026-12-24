@@ -12,13 +12,13 @@ use crate::{
 use Verdict::{Blocked, InSync, Missing};
 use reelign_core::SpeechFit;
 
-const VIDEO: &str = "/films/Film (2025).mkv";
-const FITS: Alignment = Alignment::Unchanged;
-const LATE: Alignment = Alignment::Offset(-1000);
-const FIX: Verdict = Verdict::Fix(Change::Shift(-1000));
+pub(super) const VIDEO: &str = "/films/Film (2025).mkv";
+pub(super) const FITS: Alignment = Alignment::Unchanged;
+pub(super) const LATE: Alignment = Alignment::Offset(-1000);
+pub(super) const FIX: Verdict = Verdict::Fix(Change::Shift(-1000));
 const LOOK: Verdict = Verdict::Review(Doubt::ReadOnly);
 
-fn file(suffix: &str, result: Result<Assessment, String>) -> Candidate {
+pub(super) fn file(suffix: &str, result: Result<Assessment, String>) -> Candidate {
     Candidate {
         path: Path::new(VIDEO).with_extension(suffix),
         origin: Origin::File,
@@ -27,11 +27,11 @@ fn file(suffix: &str, result: Result<Assessment, String>) -> Candidate {
     }
 }
 
-fn unreadable(suffix: &str) -> Candidate {
+pub(super) fn unreadable(suffix: &str) -> Candidate {
     file(suffix, Err("Expected a UTF-8 subtitle".into()))
 }
 
-fn assessment(alignment: Alignment, text: &str) -> Assessment {
+pub(super) fn assessment(alignment: Alignment, text: &str) -> Assessment {
     Assessment {
         timing: Ok(Evidence::Speech(SpeechFit {
             alignment,
@@ -45,18 +45,25 @@ fn assessment(alignment: Alignment, text: &str) -> Assessment {
             text: text.into(),
         }],
         script: None,
+        needs_utf8: false,
         review: None,
     }
 }
 
 fn timed(suffix: &str, alignment: Alignment) -> Candidate {
-    file(suffix, Ok(assessment(alignment, "把门关上。")))
+    file(
+        suffix,
+        Ok(assessment(alignment, "把门关上，我们明天再说吧。")),
+    )
 }
 
-fn script(alignment: Alignment) -> Assessment {
+pub(super) fn script(alignment: Alignment) -> Assessment {
     Assessment {
         script: Some("[Events]".into()),
-        ..assessment(alignment, r"{\fad(80,80)\fnNoto Sans}把门关上。\N")
+        ..assessment(
+            alignment,
+            r"{\fad(80,80)\fnNoto Sans}把门关上，我们明天再说吧。\N",
+        )
     }
 }
 
@@ -64,7 +71,11 @@ fn styled(suffix: &str, alignment: Alignment) -> Candidate {
     file(suffix, Ok(script(alignment)))
 }
 
-fn check(files: Vec<Candidate>, targets: &[Target], report: Report) -> Result<Checked, String> {
+pub(super) fn check(
+    files: Vec<Candidate>,
+    targets: &[Target],
+    report: Report,
+) -> Result<Checked, String> {
     keeping(files, targets, report, &BTreeMap::new())
 }
 
@@ -75,15 +86,24 @@ fn keeping(
     report: Report,
     kept: &BTreeMap<Target, Vec<Gap>>,
 ) -> Result<Checked, String> {
+    summary(files, targets, report, kept)?.evidence
+}
+
+pub(super) fn summary(
+    files: Vec<Candidate>,
+    targets: &[Target],
+    report: Report,
+    kept: &BTreeMap<Target, Vec<Gap>>,
+) -> Result<super::super::Report, String> {
     let mut batch = Comparison::empty(VIDEO.into());
     batch.candidates = files;
     batch.report = report;
     let lookup = Lookup::from_title("Film (2025)", None);
     let audio = "audio".into();
-    summarize(batch, audio, targets, vec![], lookup.as_ref(), kept)?.evidence
+    summarize(batch, audio, targets, vec![], lookup.as_ref(), kept)
 }
 
-fn failed(searches: &[(Source, &str)]) -> Report {
+pub(super) fn failed(searches: &[(Source, &str)]) -> Report {
     let mut report = Report::default();
     for &(source, language) in searches {
         report.record(source, language, Err(Failure::Unavailable));
@@ -97,7 +117,7 @@ fn search_gap(source: &str) -> Vec<Gap> {
     ))]
 }
 
-fn verdicts(checked: &Checked) -> Vec<Verdict> {
+pub(super) fn verdicts(checked: &Checked) -> Vec<Verdict> {
     checked.results.iter().map(|r| r.verdict).collect()
 }
 
@@ -357,8 +377,8 @@ fn a_styled_script_ranks_like_any_other_file_of_its_language() -> Result<(), Str
     // Overrides and comments say nothing about a language, whatever the file is called.
     let targets = [Target::English, Target::Simplified];
     for text in [
-        r"{\fad(80,80)\fnNoto Sans}把门关上。\N",
-        "{A note for the translator}把门关上。",
+        r"{\fad(80,80)\fnNoto Sans}把门关上，我们明天再说吧。\N",
+        "{A note for the translator}把门关上，我们明天再说吧。",
     ] {
         let files = vec![file("srt", Ok(assessment(FITS, text)))];
         let checked = check(files, &targets, Report::default())?;

@@ -583,3 +583,164 @@ fn a_failed_search_stays_in_view_once_its_title_is_settled() {
     needs.insert(Target::English, false);
     assert!(!open(&late));
 }
+
+#[test]
+fn another_form_of_chinese_is_named_and_accepted_once_per_season() {
+    let only = |found| Verdict::Review(Doubt::Only { found, ready: true });
+    let chinese = |mut item: Item| {
+        item.editions[0].results[0].target = Target::Simplified;
+        item
+    };
+    let simplified = |items: Vec<Item>| {
+        Shelf::new(Catalog {
+            items: items.into_iter().map(chinese).collect(),
+            targets: vec![Target::Simplified],
+            ..Catalog::default()
+        })
+    };
+    let shelf = simplified(vec![
+        episode(1, "Harbor", 1, 1, only(Target::Traditional)),
+        episode(2, "Harbor", 1, 2, only(Target::Traditional)),
+        episode(3, "Harbor", 1, 3, only(Target::Bilingual)),
+        film(4, "Moon (2009)", only(Target::Traditional)),
+    ]);
+    let briefs: Vec<_> = shelf.decisions.iter().map(|d| shelf.brief(d)).collect();
+    assert_eq!(
+        briefs,
+        [
+            "2 episodes, Traditional Chinese instead",
+            "Chinese + English instead",
+            "Traditional Chinese instead",
+        ]
+    );
+    let film = &shelf.decisions[2];
+    assert_eq!(
+        shelf.sentence(film),
+        "Traditional Chinese was found instead of Simplified Chinese."
+    );
+    let topic = shelf.topic(film.cases[0]);
+    assert_eq!(topic, shelf.topic(shelf.decisions[0].cases[0]));
+    assert_eq!(
+        topic.headline(3, None),
+        "3 have Traditional Chinese instead of Simplified Chinese"
+    );
+    assert_eq!(mark(&shelf.catalog.items[3]), Mark::Decide);
+    assert!(shelf.fix(film.cases[0], None, 0).is_none());
+    assert!(!shelf.needs_own_look(film.cases[0]));
+    // A file that does not play yet is never accepted along with the others.
+    let late = Verdict::Review(Doubt::Only {
+        found: Target::Traditional,
+        ready: false,
+    });
+    let shelf = simplified(vec![
+        episode(1, "Harbor", 1, 1, late),
+        episode(2, "Harbor", 1, 2, late),
+        episode(3, "Harbor", 1, 3, only(Target::Traditional)),
+    ]);
+    assert_eq!(shelf.decisions.len(), 3);
+    let first = &shelf.decisions[0];
+    assert_eq!(
+        shelf.sentence(first),
+        "Traditional Chinese was found instead of Simplified Chinese, and that file can’t be used as it is."
+    );
+    assert!(shelf.needs_own_look(first.cases[0]));
+}
+
+#[test]
+fn another_form_of_chinese_reads_well_beside_other_languages_and_failures() {
+    let only = Verdict::Review(Doubt::Only {
+        found: Target::Traditional,
+        ready: true,
+    });
+    let fine = film(1, "Moon (2009)", Verdict::InSync);
+    let simplified = |verdict, gaps| {
+        let mut item = fine.clone();
+        let results = &mut item.editions[0].results;
+        results.push(Outcome {
+            target: Target::Simplified,
+            verdict,
+            gaps,
+            ..results[0].clone()
+        });
+        two_languages(vec![item])
+    };
+    for (verdict, text) in [
+        (only, "Traditional Chinese instead"),
+        (Verdict::Review(Doubt::Script), "unclear kind of Chinese"),
+    ] {
+        let shelf = simplified(verdict, vec![]);
+        assert_eq!(shelf.brief(&shelf.decisions[0]), text);
+        assert_eq!(status(&shelf.catalog.items[0]), text);
+    }
+    let shelf = simplified(only, vec![]);
+    assert!(!shelf.needs_own_look(shelf.decisions[0].cases[0]));
+    // A failed search hides no file.
+    let gap = Gap::Search("SubDL is offline.".into());
+    let shelf = simplified(only, vec![gap]);
+    assert!(!shelf.needs_own_look(shelf.decisions[0].cases[0]));
+    // The unreadable file could be the right one, so nobody accepts this unseen.
+    let gap = Gap::File("Cannot check Moon.chs.srt.".into());
+    let shelf = simplified(only, vec![gap]);
+    assert!(shelf.needs_own_look(shelf.decisions[0].cases[0]));
+}
+
+#[test]
+fn a_problem_names_its_language_before_a_sentence_that_does_not() {
+    let gap = Gap::Search("SubDL is offline.".into());
+    let only = Verdict::Review(Doubt::Only {
+        found: Target::Traditional,
+        ready: true,
+    });
+    for (verdict, gaps, expected) in [
+        (Verdict::Blocked, vec![gap], Some("English")),
+        (only, vec![], None),
+        (Verdict::Missing, vec![], None),
+    ] {
+        let mut item = film(1, "Moon (2009)", verdict);
+        let results = &mut item.editions[0].results;
+        results[0].gaps = gaps;
+        results.push(Outcome {
+            target: Target::Bilingual,
+            verdict: Verdict::InSync,
+            gaps: vec![],
+            ..results[0].clone()
+        });
+        let shelf = two_languages(vec![item]);
+        let decision = &shelf.decisions[0];
+        assert_eq!(shelf.prefix(decision.cases[0]), expected);
+        // The sentence can name another language that is fine.
+        let sentence = shelf.sentence(decision);
+        let fine = sentence.contains("Chinese + English");
+        assert_eq!(fine, verdict == Verdict::Blocked);
+        assert!(fine || sentence.contains("English"));
+    }
+}
+
+#[test]
+fn a_text_can_be_accepted_at_once_if_there_is_nothing_to_open() {
+    let only = |ready| {
+        Verdict::Review(Doubt::Only {
+            found: Target::Traditional,
+            ready,
+        })
+    };
+    assert!(text_only(only(true), false));
+    assert!(text_only(only(false), true));
+    assert!(!text_only(only(false), false));
+    assert!(text_only(Verdict::Review(Doubt::Script), false));
+    assert!(!text_only(Verdict::Review(Doubt::ReadOnly), true));
+}
+
+#[test]
+fn a_copy_for_an_older_text_format_goes_where_players_will_use_it() {
+    let encode = Verdict::Fix(Change::Encode);
+    let mut taken = film(2, "Dog (2018)", encode);
+    taken.editions[0].results[0].name_taken = true;
+    let shelf = shelf(vec![film(1, "Moon (2009)", encode), taken]);
+    let saves = shelf.decisions.iter().map(|d| {
+        assert!(shelf.sentence(d).contains("text format"));
+        assert_eq!(shelf.topic(d.cases[0]), Topic::Copy);
+        shelf.fix(d.cases[0], None, 0).map(|fix| fix.save)
+    });
+    assert!(saves.eq([Some(Save::Alternate), Some(Save::BesideVideo)]));
+}

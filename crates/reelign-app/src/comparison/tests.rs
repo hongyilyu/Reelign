@@ -347,6 +347,7 @@ fn section_review_requires_explicit_export_and_preserves_every_line() -> Result<
         script: None,
         timing: Err(ReviewReason::SpeechMismatch),
         cues,
+        needs_utf8: false,
         review: Some(r),
     };
     let path = dir.path().join("checked.srt");
@@ -396,6 +397,7 @@ fn only_speech_verified_text_can_guide_another_track() -> Result<(), Box<dyn Err
         cues,
         timing: Err(ReviewReason::SpeechMismatch),
         script: None,
+        needs_utf8: false,
         review: None,
     };
     assert!(super::text_guide(&a).is_none());
@@ -471,7 +473,7 @@ fn bom_marked_styled_files_preserve_unicode_and_reject_broken_encodings()
     fs::write(&unpaired, [be.as_slice(), &[0xd8, 0]].concat())?;
     fs::write(
         &srt,
-        "\u{feff}1\n00:00:00,000 --> 00:00:01,000\nText\n"
+        "\u{feff}1\n00:00:00,000 --> 00:00:01,000\n夜\n"
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
@@ -484,12 +486,56 @@ fn bom_marked_styled_files_preserve_unicode_and_reject_broken_encodings()
             assert_eq!(a.script.as_deref(), Some(script));
             assert_eq!(a.cues[0].text, r"{\i1}夜, 🌙\NLine 2");
             assert_eq!(a.cues[0].timing, 1230..4560);
+            assert!(!a.needs_utf8);
+        } else if file.path == srt {
+            let a = file.result.as_ref().map_err(String::as_str)?;
+            assert_eq!(a.cues[0].text, "夜");
+            assert!(a.needs_utf8);
         } else {
             assert!(file.result.is_err());
         }
     }
     assert_eq!(fs::read(&ass)?, le);
     assert_eq!(fs::read(&ssa)?, be);
+    Ok(())
+}
+
+#[test]
+fn older_chinese_files_open_with_the_right_characters_and_unclear_ones_say_so()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let reference = dir.path().join("ref.srt");
+    fs::write(&reference, subtitles(1000, 0, "Reference"))?;
+    let line = "你說什麼？我們還沒準備好，他們都在外面等你。";
+    let srt = format!("1\r\n00:00:01,000 --> 00:00:02,000\r\n{line}\r\n");
+    let script = format!(
+        "[Events]\r\nFormat: Start, End, Text\r\nDialogue: 0:00:01.00,0:00:02.00,{line}\r\n"
+    );
+    for (encoding, name) in [(encoding_rs::GBK, "gbk"), (encoding_rs::BIG5, "big5")] {
+        for (extension, text) in [("srt", &srt), ("ass", &script), ("ssa", &script)] {
+            let path = dir.path().join(format!("{name}.{extension}"));
+            let bytes = encoding.encode(text).0;
+            fs::write(&path, &bytes)?;
+            let batch = compare(&reference, &[&path])?;
+            let file = batch.candidates[0].result.as_ref();
+            let file = file.map_err(String::as_str)?;
+            assert_eq!(file.cues[0].text, line);
+            assert!(file.needs_utf8);
+            let styled = extension != "srt";
+            assert_eq!(file.script.as_ref(), styled.then_some(text));
+        }
+    }
+    let path = dir.path().join("utf8.srt");
+    fs::write(&path, &srt)?;
+    let batch = compare(&reference, &[&path])?;
+    let file = batch.candidates[0].result.as_ref();
+    assert!(!file.map_err(String::as_str)?.needs_utf8);
+    let path = dir.path().join("french.srt");
+    let french = srt.replace(line, "Où étais-tu ?");
+    fs::write(&path, encoding_rs::WINDOWS_1252.encode(&french).0)?;
+    let batch = compare(&reference, &[&path])?;
+    let error = batch.candidates[0].result.as_ref().err();
+    assert!(error.is_some_and(|e| e.contains("text encoding")));
     Ok(())
 }
 
@@ -540,6 +586,7 @@ fn one_disputed_line_requires_review_before_export() -> Result<(), Box<dyn Error
             timing: analysis.track.assess(&timings(&cues)).map(Evidence::Speech),
             cues,
             script: None,
+            needs_utf8: false,
             review: None,
         };
         analysis.prepare_review(&mut a);

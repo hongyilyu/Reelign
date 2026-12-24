@@ -1,5 +1,6 @@
 mod combined;
 mod downloads;
+mod encoding;
 mod evaluation;
 mod plex_refresh;
 use crate::export::time;
@@ -47,8 +48,18 @@ impl Fixture {
         })
     }
 
+    fn rename(&mut self, language: &str, bytes: &[u8]) -> io::Result<()> {
+        let name = format!("Film (2025).{language}.srt");
+        let path = self.source.with_file_name(name);
+        fs::rename(&self.source, &path)?;
+        fs::write(&path, bytes)?;
+        self.source = path;
+        Ok(())
+    }
+
     fn preview(&self, proposal: Proposal) -> Preview {
         Preview {
+            online: false,
             source: self.source.display().to_string(),
             detail: "fixture".into(),
             proposal,
@@ -56,11 +67,13 @@ impl Fixture {
             approval: None,
             cues: vec![Line {
                 original: 2000..3000,
-                proposed: Some(if proposal == Proposal::Unchanged {
-                    2000..3000
-                } else {
-                    1000..2000
-                }),
+                proposed: Some(
+                    if matches!(proposal, Proposal::Unchanged | Proposal::Encoded) {
+                        2000..3000
+                    } else {
+                        1000..2000
+                    },
+                ),
                 text: "<i>Keep me</i>\n你好".into(),
             }],
         }
@@ -571,15 +584,21 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let mut f = Fixture::new().await?;
-        let chinese = f.source.with_file_name("Film (2025).zh.srt");
-        fs::rename(&f.source, &chinese)?;
-        f.source = chinese;
+        // Two characters could be Simplified or Traditional.
+        let short = |text: &str| {
+            text.replace("<i>Keep me</i>\r\n", "")
+                .replace("<i>Keep me</i>\n", "")
+        };
+        f.rename("zh", short(ORIGINAL).as_bytes())?;
         execute(Command::Targets(vec![
             Target::Simplified,
-            Target::Bilingual,
+            Target::Traditional,
         ]))
         .await?;
-        let approval = f.approve(Proposal::Offset).await?;
+        let mut preview = f.preview(Proposal::Offset);
+        preview.cues[0].text = "你好".into();
+        let approval = f.check(&[preview]).await?[0].approval;
+        let approval = approval.ok_or(Error::Invalid("Expected an actionable preview"))?;
         let choose = |target, save| {
             Command::Publish(vec![Fix {
                 approval,
@@ -591,14 +610,14 @@ async fn two_targets_that_map_to_zh_require_a_separate_export() -> Result<(), Er
         execute(choose(Target::Simplified, Save::BesideVideo)).await?;
         let dest = f.video.with_extension("zh.srt");
         // Both use the name `.zh.srt`, so the second copy goes to the exports folder.
-        let exports = execute(choose(Target::Bilingual, Save::BesideVideo)).await?;
+        let exports = execute(choose(Target::Traditional, Save::BesideVideo)).await?;
         let local = &exports.items[0].editions[0].publications[0];
         assert_eq!(local.state, SaveState::Exported);
         assert_ne!(local.path, dest);
         let name = local.path.file_name().and_then(OsStr::to_str);
         assert!(name.is_some_and(|n| n.starts_with("Film (2025) ") && n.ends_with(".zh.srt")));
-        assert_eq!(fs::read_to_string(&local.path)?, RETIMED);
-        assert_eq!(fs::read_to_string(dest)?, RETIMED);
+        assert_eq!(fs::read_to_string(&local.path)?, short(RETIMED));
+        assert_eq!(fs::read_to_string(dest)?, short(RETIMED));
         Ok(())
     })
     .await
@@ -965,8 +984,8 @@ async fn the_inspector_can_warn_about_source_names_and_unconfirmed_languages() -
     app.scope(async || {
         let f = Fixture::new().await?;
         let mut file = f.preview(Proposal::Offset);
-        assert!(file.tagged_for(&f.video, Target::English));
-        assert!(!file.tagged_for(&f.video, Target::French));
+        let languages = file.languages(&f.video, &[Target::English, Target::French]);
+        assert_eq!(languages, [(Target::English, true)]);
         assert!(!file.occupies_destination(&f.video, Target::English));
         file.origin = f.output.clone().into();
         assert!(file.occupies_destination(&f.video, Target::English));

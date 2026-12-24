@@ -118,7 +118,7 @@ impl Library {
         if !workflow.prepare
             || !matches!(
                 file.proposal,
-                Proposal::Unchanged | Proposal::Offset | Proposal::Drift
+                Proposal::Unchanged | Proposal::Encoded | Proposal::Offset | Proposal::Drift
             )
         {
             return None;
@@ -129,8 +129,7 @@ impl Library {
         if !edition.outcome(*target)?.gaps.is_empty() {
             return None;
         }
-        if !file.tagged_for(&edition.path, *target) || !file.supports_target(&edition.path, *target)
-        {
+        if file.languages(&edition.path, &[*target]) != [(*target, true)] {
             return None;
         }
         let preferred = workflow.destination;
@@ -239,16 +238,11 @@ impl Library {
         let approval = file.approval.or_else(|| inspection.timing_review(*current));
         let mut header = panel().child(title).child(path_title(file.source.clone()));
         if let Some((_, edition)) = self.shelf.find(id) {
-            let selected = match self.shelf.catalog.targets.as_slice() {
-                [only]
-                    if file.tagged_for(&edition.path, *only)
-                        && file.supports_target(&edition.path, *only) =>
-                {
-                    Some(*only)
-                }
-                targets => target.filter(|target| {
-                    targets.contains(target) && file.supports_target(&edition.path, *target)
-                }),
+            let targets = &self.shelf.catalog.targets;
+            let languages = file.languages(&edition.path, targets);
+            let selected = match languages.as_slice() {
+                [(only, true)] if targets.len() == 1 => Some(*only),
+                _ => target.filter(|target| languages.iter().any(|(t, _)| t == target)),
             };
             if let Some(recent) = edition
                 .publications
@@ -280,6 +274,9 @@ impl Library {
                 Proposal::Unchanged => {
                     "This subtitle is stored separately. Copy its text and timing unchanged."
                 }
+                Proposal::Encoded => {
+                    "Some players can’t read the text format of this file. Save a copy that they can read. The words and timing stay the same."
+                }
                 Proposal::Sections => {
                     "Check the lines around each cut before saving these estimated shifts."
                 }
@@ -287,15 +284,7 @@ impl Library {
                 Proposal::Drift => "Saving corrects the speed of every line.",
             };
             header = header.child(note(description));
-            if approval.is_some()
-                && selected.is_none()
-                && !self
-                    .shelf
-                    .catalog
-                    .targets
-                    .iter()
-                    .any(|&t| file.supports_target(&edition.path, t))
-            {
+            if approval.is_some() && selected.is_none() && languages.is_empty() {
                 header = header.child(note(
                     "No compatible target. Check the language and recheck the edition.",
                 ));
@@ -310,10 +299,7 @@ impl Library {
                     .gap_2()
                     .items_center()
                     .child("Choose the subtitle language");
-                for &choice in &self.shelf.catalog.targets {
-                    if !file.supports_target(&edition.path, choice) {
-                        continue;
-                    }
+                for (choice, _) in languages {
                     choices = choices.child(
                         self.action(
                             secondary(("save-target", choice as usize), choice.label())

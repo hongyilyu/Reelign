@@ -2,7 +2,9 @@ use std::{ffi::OsStr, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-/// Independent subtitle requests. Tags are hints, never proof of language or script.
+use crate::text::{Timed, chinese};
+
+/// Independent subtitle requests. A tag in a file name is a hint, never proof of its language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Target {
     /// English.
@@ -83,6 +85,14 @@ impl Target {
         }
     }
 
+    /// Whether this asks for a form of Chinese, which the text of a file can show.
+    pub fn chinese(self) -> bool {
+        matches!(
+            self,
+            Self::Simplified | Self::Traditional | Self::Bilingual | Self::PreferSimplified
+        )
+    }
+
     /// The language a single file stands for when it answers this request.
     pub(super) fn preferred(self) -> Self {
         if self == Self::PreferSimplified {
@@ -98,11 +108,7 @@ impl Target {
             Hint::Tagged(tag) if *tag == self.preferred() => Some(0),
             Hint::Tagged(Self::Bilingual) if self == Self::PreferSimplified => Some(1),
             Hint::Unknown => Some(2),
-            Hint::Chinese => matches!(
-                self,
-                Self::Simplified | Self::PreferSimplified | Self::Traditional | Self::Bilingual
-            )
-            .then_some(2),
+            Hint::Chinese => self.chinese().then_some(2),
             _ => None,
         }
     }
@@ -118,13 +124,61 @@ pub(crate) enum Hint {
 }
 
 impl Hint {
+    pub(super) fn chinese(&self) -> bool {
+        matches!(self, Self::Chinese) || matches!(self, Self::Tagged(t) if t.chinese())
+    }
+
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Tagged(target) => target.label(),
-            Self::Chinese => "Chinese, script unknown",
+            Self::Chinese => "Chinese, unclear which kind",
             Self::Other => "Other language",
             Self::Unknown => "Language unknown",
             Self::Forced => "Forced track excluded",
+        }
+    }
+}
+
+/// What a file's name and its text say about the language. Characters tell the forms of
+/// Chinese apart, so a request for Chinese goes by the text. Any other goes by the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reading {
+    pub name: Hint,
+    /// `Hint::Other` if the text is not Chinese.
+    pub text: Hint,
+}
+
+impl Reading {
+    pub fn new<'a>(name: Hint, cues: impl Iterator<Item = Timed<'a>>) -> Self {
+        // A file named in another language only answers for Chinese if it has both.
+        let text = match chinese(cues) {
+            _ if name == Hint::Forced => Hint::Other,
+            text @ Hint::Tagged(Target::Bilingual) => text,
+            text if name.chinese() || name == Hint::Unknown => text,
+            _ => Hint::Other,
+        };
+        Self { name, text }
+    }
+
+    /// The part that decides about this request.
+    pub fn hint(&self, target: Target) -> Hint {
+        match self.text {
+            _ if !target.chinese() => self.name,
+            // Only its form is unclear. It has no translation.
+            Hint::Chinese if target == Target::Bilingual => Hint::Other,
+            text => text,
+        }
+    }
+
+    pub fn rank(&self, target: Target) -> Option<u8> {
+        target.rank(&self.hint(target))
+    }
+
+    pub fn label(&self) -> &'static str {
+        if self.text.chinese() || self.name.chinese() {
+            self.text.label()
+        } else {
+            self.name.label()
         }
     }
 }
@@ -133,12 +187,15 @@ pub(crate) fn language_tag(part: &str) -> Hint {
     use Target::*;
     Hint::Tagged(match part {
         "forced" | "signs" => return Hint::Forced,
-        "zh" | "zho" | "chi" | "chinese" => return Hint::Chinese,
-        "hans" | "simplified" | "chs" | "简体" | "简体中文" | "简中" | "sc" => Simplified,
+        "zh" | "zho" | "chi" | "chinese" | "中文" => return Hint::Chinese,
+        "hans" | "simplified" | "chs" | "简体" | "简体中文" | "简中" | "簡體" | "簡體中文"
+        | "sc" => Simplified,
         "hant" | "traditional" | "cht" | "繁體" | "繁體中文" | "繁体" | "繁体中文" | "繁中"
         | "tc" => Traditional,
-        "zheng" | "chseng" | "chteng" | "中英" => Bilingual,
-        "en" | "eng" | "english" => English,
+        "zheng" | "chseng" | "chteng" | "中英" | "简英" | "簡英" | "繁英" | "双语" | "雙語"
+        | "中英双语" | "中英雙語" | "简英双语" | "簡英雙語" | "繁英双语" | "繁英雙語"
+        | "双语字幕" | "中英字幕" => Bilingual,
+        "en" | "eng" | "english" | "英文" | "英语" | "英語" => English,
         "es" | "spa" | "spanish" => Spanish,
         "fr" | "fre" | "fra" | "french" => French,
         "de" | "deu" | "ger" | "german" => German,
@@ -154,7 +211,8 @@ pub(crate) fn language_tag(part: &str) -> Hint {
     })
 }
 
-/// Region and role tags that can follow a subtitle language.
+/// Region and role tags that can follow a subtitle language, and tags for Japanese and Chinese
+/// in one file, which answers for both.
 pub(crate) fn subtitle_qualifier(part: &str) -> bool {
     matches!(
         part,
@@ -179,6 +237,12 @@ pub(crate) fn subtitle_qualifier(part: &str) -> bool {
             | "hk"
             | "sg"
             | "tw"
+            | "jpsc"
+            | "jptc"
+            | "简日"
+            | "繁日"
+            | "简日双语"
+            | "繁日双语"
     )
 }
 
@@ -226,11 +290,9 @@ pub(crate) fn download_language(path: &Path, language: &str) -> Option<Hint> {
     }
     match (&tagged, &declared) {
         (Hint::Other | Hint::Forced | Hint::Unknown, _) => None,
-        (
-            Hint::Tagged(Bilingual),
-            Hint::Chinese | Hint::Tagged(English | Simplified | Traditional),
-        ) => Some(tagged),
-        (Hint::Chinese, Hint::Tagged(Simplified | Traditional)) => Some(declared),
+        (Hint::Tagged(Bilingual), Hint::Tagged(English)) => Some(tagged),
+        // The text tells which form it is.
+        _ if tagged.chinese() && declared.chinese() => Some(tagged),
         _ if tagged == declared => Some(declared),
         _ => None,
     }
@@ -355,8 +417,10 @@ pub(crate) fn language_hint(suffix: &str) -> Hint {
     if forced {
         return Hint::Forced;
     }
-    if tags.contains(&English)
-        && (chinese || tags.contains(&Simplified) || tags.contains(&Traditional))
+    let half = |tag: &Target| matches!(tag, English | Simplified | Traditional | Bilingual);
+    if tags.contains(&Bilingual) && tags.iter().all(half)
+        || tags.contains(&English)
+            && (chinese || tags.contains(&Simplified) || tags.contains(&Traditional))
     {
         return Hint::Tagged(Bilingual);
     }
@@ -411,10 +475,13 @@ mod tests {
         assert_eq!(tag("Film.en.HI.srt", "en"), Some(Hint::Tagged(English)));
         assert_eq!(tag("It.en.srt", "en"), Some(Hint::Tagged(English)));
         assert_eq!(tag("It.srt", "en"), Some(Hint::Tagged(English)));
-        assert_eq!(tag("zh-TW.srt", "zh-cn"), None);
         assert_eq!(tag("zh-TW.srt", "zh-tw"), Some(Hint::Tagged(Traditional)));
         assert_eq!(tag("fr-CA.srt", "fr"), Some(Hint::Tagged(French)));
-        assert_eq!(tag("Film.zh-cn.srt", "zh-tw"), None);
+        assert_eq!(
+            tag("Film.zh-cn.srt", "zh-tw"),
+            Some(Hint::Tagged(Simplified))
+        );
+        assert_eq!(tag("Film.zh-cn.srt", "fr"), None);
         assert_eq!(
             tag("Film.zh.en.srt", "zh-cn"),
             Some(Hint::Tagged(Bilingual))
@@ -444,6 +511,13 @@ mod tests {
             ("It.S01E01.zh.en.srt", Hint::Tagged(Bilingual)),
             ("It.S01E01.chs-en.srt", Hint::Tagged(Bilingual)),
             ("It.S01E01.en_zh.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.双语.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.简英.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.JPSC.srt", Hint::Unknown),
+            ("It.S01E01.简体&英文.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.chs.双语.srt", Hint::Tagged(Bilingual)),
+            ("It.S01E01.ja.双语.srt", Hint::Unknown),
+            ("It.S01E01.中文.srt", Hint::Chinese),
             ("It.S01E01.1080p.eng.track-3.srt", Hint::Tagged(English)),
             ("It.S01E01.en.forced.srt", Hint::Forced),
             ("It.S01E01.srt", Hint::Unknown),
