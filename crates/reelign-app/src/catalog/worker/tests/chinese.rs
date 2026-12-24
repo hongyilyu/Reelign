@@ -380,7 +380,7 @@ fn what_was_found_stays_visible_next_to_what_failed() -> Result<(), String> {
 #[test]
 fn simplified_or_bilingual_takes_whichever_is_usable() -> Result<(), String> {
     let both = |alignment| written("chs&eng.srt", alignment, BOTH);
-    let another = || written("双语.srt", Alignment::Offset(-900), BOTH);
+    let another = || written("双语.srt", Alignment::Offset(-1_900), BOTH);
     let simplified = |alignment| written("chs.srt", alignment, SIMPLIFIED);
     let unusable = || {
         let mut file = simplified(FITS);
@@ -444,7 +444,7 @@ fn an_unclear_text_can_be_fixed_once_the_reader_has_seen_it() -> Result<(), Stri
 
 #[test]
 fn a_name_that_agrees_with_the_text_decides_between_two_fixes() -> Result<(), String> {
-    let earlier = Alignment::Offset(-900);
+    let earlier = Alignment::Offset(-1_900);
     for (other, expected, files) in [
         ("srt", FIX, vec![1]),
         ("zh.srt", FIX, vec![1]),

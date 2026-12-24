@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 /// Matches within this distance of each other agree about the timing.
-const AGREEMENT_MS: f64 = 700.;
+pub(super) const AGREEMENT_MS: f64 = 700.;
 /// Below this difference, the shifts on both sides of a line belong together.
 const SAME_SHIFT_MS: f64 = 350.;
 const WINDOW: usize = 11;
@@ -12,7 +12,7 @@ const MIN_WINDOW: usize = 5;
 /// At most this many agreeing matches decide the shift on each side of a line.
 const SIDE: usize = 6;
 /// Playback speeds films are commonly converted between.
-const SPEEDS: [f64; 7] = [
+pub(super) const SPEEDS: [f64; 7] = [
     1.,
     25. / 24.,
     24. / 25.,
@@ -71,7 +71,7 @@ pub fn place(lines: &[Range<u32>], phrases: &[u32], matches: &[Option<usize>]) -
     if speed == 1. && shifts.iter().all(|shift| shift.abs() <= AGREEMENT_MS) {
         return Placement::InPlace;
     }
-    Placement::Moved(fit.moved(&shifts))
+    Placement::Moved(retimed(&fit.lines, &shifts))
 }
 
 /// A matched line and how far it is from its words.
@@ -149,32 +149,32 @@ impl Fit {
         };
         if follows_left { left } else { right }
     }
+}
 
-    fn moved(&self, shifts: &[f64]) -> Vec<Range<u32>> {
-        let mut moved: Vec<_> = self
-            .lines
-            .iter()
-            .zip(shifts)
-            .map(|(line, shift)| {
-                let end = ((line.end + shift).round() as u32).max(1);
-                (line.start + shift).round() as u32..end
-            })
-            .collect();
-        for i in 1..moved.len() {
-            let previous = moved[i - 1].start;
-            if moved[i].start <= previous {
-                moved[i].start = previous + 1;
-                moved[i].end = moved[i].end.max(previous + 301);
-            }
+/// Move every line and keep the lines in order.
+pub(super) fn retimed(lines: &[Range<f64>], shifts: &[f64]) -> Vec<Range<u32>> {
+    let mut moved: Vec<_> = lines
+        .iter()
+        .zip(shifts)
+        .map(|(line, shift)| {
+            let end = ((line.end + shift).round() as u32).max(1);
+            (line.start + shift).round() as u32..end
+        })
+        .collect();
+    for i in 1..moved.len() {
+        let previous = moved[i - 1].start;
+        if moved[i].start <= previous {
+            moved[i].start = previous + 1;
+            moved[i].end = moved[i].end.max(previous + 301);
         }
-        for i in 1..moved.len() {
-            // Lines that did not overlap before must not start to.
-            if self.lines[i - 1].end <= self.lines[i].start && moved[i - 1].end > moved[i].start {
-                moved[i - 1].end = moved[i].start;
-            }
-        }
-        moved
     }
+    for i in 1..moved.len() {
+        // Lines that did not overlap before must not start to.
+        if lines[i - 1].end <= lines[i].start && moved[i - 1].end > moved[i].start {
+            moved[i - 1].end = moved[i].start;
+        }
+    }
+    moved
 }
 
 /// The next few matches that agree with the first of them. The others lie beyond a cut.

@@ -69,40 +69,12 @@ pub struct Candidate {
 }
 
 /// The measurement supporting a proposal depends on the timing source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Evidence {
-    /// Local agreement with speech in the chosen audio track.
+    /// Every part agrees with speech in the chosen audio track.
     Speech(SpeechFit),
     /// Exact boundary comparison with another subtitle track.
     Subtitles(Fit),
-}
-
-impl Evidence {
-    /// One-based cue and its error in ms, or no measurement if speech edges are indistinct.
-    pub(crate) fn disputed_boundary(self) -> Option<(usize, Option<u32>)> {
-        const MAX_ERROR_MS: u32 = 100;
-        let Self::Speech(fit) = self else { return None };
-        if let Some((line, error)) = fit.worst_boundary
-            && error > MAX_ERROR_MS
-        {
-            return Some((line, Some(error)));
-        }
-        fit.unmatched.map(|line| (line, None))
-    }
-
-    fn alignment(self) -> Alignment {
-        match self {
-            Self::Speech(fit) => fit.alignment,
-            Self::Subtitles(fit) => fit.alignment,
-        }
-    }
-
-    fn error_ms(self) -> u32 {
-        match self {
-            Self::Speech(fit) => fit.max_lag_ms,
-            Self::Subtitles(fit) => fit.worst_error_ms,
-        }
-    }
 }
 
 /// The proposed timing map or reason for review, alongside the original subtitles.
@@ -121,15 +93,25 @@ pub struct Assessment {
 }
 
 impl Assessment {
-    /// Global preview map. A disputed line still requires a reviewed export.
+    /// What the proposed times have in common, or the reason for review.
     pub fn alignment(&self) -> Alignment {
-        self.timing
-            .map_or_else(Alignment::Review, Evidence::alignment)
+        match &self.timing {
+            Ok(Evidence::Speech(fit)) => fit.alignment,
+            Ok(Evidence::Subtitles(fit)) => fit.alignment,
+            Err(reason) => Alignment::Review(*reason),
+        }
     }
 
-    /// One-based line to review and its difference from speech in ms, if measurable.
-    pub fn disputed_boundary(&self) -> Option<(usize, Option<u32>)> {
-        self.timing.ok()?.disputed_boundary()
+    /// The proposed time of one line, unless the timing needs review.
+    pub fn proposed(&self, index: usize) -> Option<Range<u32>> {
+        match &self.timing {
+            Ok(Evidence::Speech(fit)) => fit.times.get(index).cloned(),
+            Ok(Evidence::Subtitles(fit)) => {
+                let Range { start, end } = self.cues.get(index)?.timing;
+                Some(fit.alignment.map_ms(start)?..fit.alignment.map_ms(end)?)
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -232,39 +214,21 @@ struct Analysis {
 
 impl Analysis {
     fn prepare_review(&self, a: &mut Assessment) {
-        if a.script.is_some() {
-            return;
-        }
-        if let Some((line, _)) = a.disputed_boundary() {
-            a.review = crate::Review::disputed(a.alignment(), line, a.cues.len(), self.duration);
-        } else if let Err(reason) = a.timing
+        if a.script.is_none()
+            && let Err(reason) = a.timing
             && reason != ReviewReason::EpisodeMismatch
         {
-            if self.guides.is_empty() && reason == ReviewReason::SpeechMismatch {
-                a.review = crate::Review::speech(&a.cues, &self.track, self.duration);
-            }
-            a.review
-                .get_or_insert_with(|| crate::Review::new(&a.cues, &self.guides, self.duration));
+            a.review = Some(crate::Review::new(&a.cues, &self.guides, self.duration));
         }
     }
 }
 
 fn text_guide(a: &Assessment) -> Option<Guide> {
-    let evidence = a.timing.ok()?;
-    if evidence.disputed_boundary().is_some() {
-        return None;
-    }
-    let alignment = evidence.alignment();
-    let starts = a
-        .cues
-        .iter()
-        .map(|c| alignment.map_ms(c.timing.start))
+    let times: Vec<_> = (0..a.cues.len())
+        .map(|index| a.proposed(index))
         .collect::<Option<_>>()?;
-    let ends = a
-        .cues
-        .iter()
-        .map(|c| alignment.map_ms(c.timing.end))
-        .collect();
+    let starts = times.iter().map(|time| time.start).collect();
+    let ends = Some(times.iter().map(|time| time.end).collect());
     Some(Guide {
         label: "Embedded text".to_owned(),
         starts,
@@ -314,15 +278,20 @@ fn compare_files(
 fn sort(candidates: &mut [Candidate]) {
     candidates.sort_by_key(|candidate| {
         let Ok(assessment) = &candidate.result else {
-            return (4, 0);
+            return (5, 0);
         };
         let tier = match assessment.alignment() {
             Alignment::Unchanged => 0,
             Alignment::Offset(_) => 1,
             Alignment::Drift { .. } => 2,
-            Alignment::Review(_) => 3,
+            Alignment::Parts => 3,
+            Alignment::Review(_) => 4,
         };
-        (tier, assessment.timing.map_or(0, Evidence::error_ms))
+        let error = match &assessment.timing {
+            Ok(Evidence::Subtitles(fit)) => fit.worst_error_ms,
+            _ => 0,
+        };
+        (tier, error)
     });
 }
 
@@ -515,7 +484,6 @@ impl Comparison {
                     }
                     Origin::Embedded(_) => {
                         a.alignment() == Alignment::Unchanged
-                            && a.disputed_boundary().is_none()
                             && hint(&self.reference, &c.path) == incoming
                     }
                 }

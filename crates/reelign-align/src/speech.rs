@@ -1,657 +1,367 @@
-//! Fit subtitle occupancy to audio, then check the fit against individual speech starts.
+//! Find when subtitle lines are spoken. A line speaks for a delay if a voice starts where the
+//! line would start and stops where it would end. One pass over all lines finds the delay, the
+//! playback speed and every cut.
 
-mod local;
-
-use std::ops::{Range, RangeInclusive};
+use std::ops::Range;
 
 use super::{
-    Alignment, ReviewReason, dialogue, loses_boundary, ordered, repeated_pattern, scale_ms,
+    Alignment, ReviewReason,
+    matches::{AGREEMENT_MS, SPEEDS, retimed},
+    ordered,
 };
 
-const FRAME_MS: i64 = 10;
-const MAX_SHIFT: i64 = 120_000 / FRAME_MS;
-const SPEEDS: RangeInclusive<u32> = 950_000..=1_050_000;
-const MIN_AGREEMENT: f64 = 0.33;
-const MIN_LOCAL_AGREEMENT: f64 = 0.16;
-const SIMPLE_MARGIN: f64 = 0.012;
-const AMBIGUITY_MARGIN: f64 = 0.025;
-const LOCAL_IMPROVEMENT: f64 = 0.075;
-const MAX_ONSET_MS: i64 = 400;
-const MIN_ONSET_MS: i64 = 180;
-const CONTINUATION_FRAMES: i64 = 100 / FRAME_MS;
-const MIN_STEP_MS: f64 = 300.0;
-const STEP_ERROR_RATIO: f64 = 0.75;
-const ONSET_WINDOW: usize = 6;
-const MIN_ONSETS: usize = 4;
-const DISTINCT_MS: u64 = 600;
-const SEARCH_STEP: i64 = 10;
-const NORMAL: u32 = 1_000_000;
-const STANDARD_RATES: [u32; 7] = [
-    NORMAL, 999_001, 1_001_000, 960_000, 1_041_667, 959_041, 1_042_708,
-];
-type Span = Range<i64>;
+/// Length of the sound behind each value of a [`SpeechTrack`].
+pub const STEP_MS: u32 = 32;
 
-/// Counts of voiced 10 ms frames on the media timeline, shared by all subtitle files.
+/// Delays up to five minutes in both directions, in steps. A delay of `REACH` changes nothing.
+const REACH: usize = 300_000 / STEP_MS as usize;
+const DELAYS: usize = 2 * REACH + 1;
+
+// Evidence is a logarithm. At one given delay, chance reaches 5 once in 150 times. There are
+// thousands of delays, so a wrong file can manage it in one part, but not in all of them.
+// These values were chosen on 27 films and then tried on 14 others.
+/// What every part of a file has to show.
+const CLEAR: f32 = 5.;
+/// With fewer lines, a tenth is too small to show that much.
+const FEWEST: usize = 30;
+/// What is left of the odds for a line that touches no voice. One such line proves little.
+const MISS: f32 = 0.7;
+/// Reasons against another delay (times the logarithm of its distance in steps) and against
+/// another speed.
+const CUT_PRICE: f32 = 2.5;
+const SPEED_PRICE: f32 = 5.;
+
+// Where to listen for the start and the stop of a line, in steps from its time. Subtitles
+// usually come up about a quarter of a second before the voice.
+const START: [Range<i64>; 2] = [2..8, 8..24];
+const STOP: [Range<i64>; 2] = [0..6, -16..0];
+
+/// How likely it is that someone speaks, from the start of the video.
 pub struct SpeechTrack {
-    prefix: Vec<u32>,
-    starts: Vec<u32>,
+    voice: Vec<f32>,
+    starts: Vec<f32>,
+    stops: Vec<f32>,
 }
 
-/// Agreement between the transformed subtitle track and observed speech.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Times that the speech confirms from the first line to the last.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpeechFit {
-    /// A safe map for every original subtitle entry.
+    /// What the times have in common.
     pub alignment: Alignment,
-    /// Number of independently checked sections throughout the file.
-    pub sections: usize,
-    /// Largest remaining local shift suggested by the speech signal.
-    pub max_lag_ms: u32,
-    /// One-based cue and largest measurable difference from its speech edges in ms.
-    pub worst_boundary: Option<(usize, u32)>,
-    /// First one-based cue without distinct speech boundaries.
-    pub unmatched: Option<usize>,
+    /// One for each line.
+    pub times: Vec<Range<u32>>,
+}
+
+/// The best delay for each line at one speed.
+struct Path {
+    speed: f64,
+    delays: Vec<usize>,
+    /// The evidence of each line alone.
+    own: Vec<f32>,
+    /// Evidence before each line and after the last, less the price of every cut.
+    evidence: Vec<f32>,
 }
 
 impl SpeechTrack {
-    /// Build a timeline starting at video time zero, one decision per 10 ms.
-    pub fn new(frames: &[bool]) -> Self {
-        let mut prefix = Vec::with_capacity(frames.len() + 1);
-        prefix.push(0);
-        let mut total = 0;
-        for &frame in frames {
-            total += u32::from(frame);
-            prefix.push(total);
+    /// Each value is the probability of a voice in the next [`STEP_MS`].
+    pub fn new(voice: Vec<f32>) -> Self {
+        let starts = evidence(&voice, START);
+        let stops = evidence(&voice, STOP);
+        // Room for every delay on both sides. The film itself starts at `REACH`.
+        let padded = |curve: Vec<f32>| {
+            let mut padded = vec![MISS.ln(); REACH];
+            padded.extend(curve);
+            padded.resize(voice.len() + REACH + DELAYS, MISS.ln());
+            padded
+        };
+        Self {
+            starts: padded(starts),
+            stops: padded(stops),
+            voice,
         }
-        let starts = frames
-            .iter()
-            .enumerate()
-            .filter(|&(i, &voiced)| voiced && (i == 0 || !frames[i - 1]))
-            .filter_map(|(i, _)| u32::try_from(i as i64 * FRAME_MS).ok())
-            .collect();
-        Self { prefix, starts }
     }
 
-    /// Voiced frames in each tenth of a second, from 0 to 10, for display.
+    /// Voice in each tenth of a second, from 0 to 10, for display.
     pub fn levels(&self) -> Vec<u8> {
-        self.prefix
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]) as u8)
-            .collect::<Vec<_>>()
-            .chunks(10)
-            .map(|frames| frames.iter().sum())
+        let step = STEP_MS as usize;
+        (0..self.voice.len() * step / 100)
+            .map(|tenth| (self.voice[(tenth * 100 + 50) / step] * 10.).round() as u8)
             .collect()
     }
 
-    fn len(&self) -> i64 {
-        self.prefix.len() as i64 - 1
-    }
-
-    fn voiced(&self, start: i64, end: i64) -> i64 {
-        let count = |t: i64| self.prefix[t.clamp(0, self.len()) as usize] as i64;
-        count(end) - count(start)
-    }
-
-    /// Find one delay and speed for the whole video. Require the same timing to
-    /// explain speech away from the regions used to choose the transformation.
-    pub fn assess(&self, entries: &[Range<u32>]) -> Result<SpeechFit, ReviewReason> {
-        use ReviewReason::*;
-        if !ordered(entries) {
-            return Err(InvalidTimeline);
+    /// Give the lines the times at which they are spoken, but only if the first tenth of them,
+    /// the last tenth and every fifth in between clearly follow the speech.
+    pub fn assess(&self, lines: &[Range<u32>]) -> Result<SpeechFit, ReviewReason> {
+        if !ordered(lines) {
+            return Err(ReviewReason::InvalidTimeline);
         }
-        let lines = merged(entries);
-        if lines.len() < 9
-            || lines[lines.len() - 1].end - lines[0].start < 20_000
-            || self.voiced(0, self.len()) < 200
-        {
-            return Err(WeakSpeech);
+        if lines.len() < FEWEST || !self.voice.iter().any(|&voice| voice > 0.5) {
+            return Err(ReviewReason::WeakSpeech);
         }
-        if repeated_pattern(&lines) {
-            return Err(Repeated);
-        }
-        let last = lines[lines.len() - 1].end;
-        if scale_ms(last, *SPEEDS.start()) > (self.len() + MAX_SHIFT) * FRAME_MS {
-            return Err(SpeechMismatch);
-        }
-        // Reserve alternating groups for checking the fit. Bound the search cost
-        // for long films without ignoring the end or checking just the intro.
-        let count = (lines.len() / 6).clamp(3, 15) | 1;
-        let groups: Vec<_> = (0..count)
-            .map(|i| &lines[i * lines.len() / count..(i + 1) * lines.len() / count])
-            .collect();
-        let sample: Vec<_> = groups
-            .iter()
-            .step_by(2)
-            .map(|g| {
-                let start = g.len().saturating_sub(14) / 2;
-                &g[start..(start + 14).min(g.len())]
-            })
-            .collect();
-        let winner = self.find_map(&sample, lines[0].start, last)?;
-        let offset = winner.shift * FRAME_MS;
-        let alignment = match (winner.speed, offset) {
-            (NORMAL, 0) => Alignment::Unchanged,
-            (NORMAL, ms) => Alignment::Offset(ms),
-            (scale_ppm, offset_ms) => Alignment::Drift {
-                scale_ppm,
-                offset_ms,
-            },
-        };
-        if loses_boundary(entries, alignment) {
-            return Err(UnsafeTiming);
-        }
-        let mut worst_boundary = None;
-        let mut unmatched = None;
-        let mut previous_end = 0;
-        for (index, entry) in entries.iter().enumerate() {
-            let start = alignment.map_ms(entry.start).ok_or(UnsafeTiming)?;
-            let end = alignment.map_ms(entry.end).ok_or(UnsafeTiming)?;
-            if start >= end || i64::from(end) > self.len() * FRAME_MS {
-                return Err(UnsafeTiming);
-            }
-            let next = entries
-                .get(index + 1)
-                .and_then(|entry| alignment.map_ms(entry.start));
-            let spoken = self.speech_span(start..end);
-            let supported = spoken.filter(|span| {
-                span.start >= previous_end && next.is_none_or(|next| span.end <= next)
-            });
-            previous_end = previous_end.max(end);
-            if let Some(span) = supported {
-                let error = start.abs_diff(span.start).max(end.abs_diff(span.end));
-                if worst_boundary.is_none_or(|(_, previous)| error > previous) {
-                    worst_boundary = Some((index + 1, error));
-                }
-            } else {
-                unmatched.get_or_insert(index + 1);
-            }
-        }
-
-        self.check_onsets(entries, winner)?;
-        let (sections, max_lag_ms) = self.check_groups(&groups, winner)?;
-        Ok(SpeechFit {
-            alignment,
-            sections,
-            max_lag_ms,
-            worst_boundary,
-            unmatched,
-        })
-    }
-
-    // Use the outer edges of speech overlapping this cue. An internal pause
-    // must not change the evidence for another cue elsewhere in the file.
-    fn speech_span(&self, cue: Range<u32>) -> Option<Range<u32>> {
-        let stop = |i: usize| {
-            let from = i64::from(self.starts[i]) / FRAME_MS;
-            let until = self
-                .starts
-                .get(i + 1)
-                .map_or_else(|| self.len(), |&t| i64::from(t) / FRAME_MS);
-            ((from + self.voiced(from, until)) * FRAME_MS) as u32
-        };
-        let last = self
-            .starts
-            .partition_point(|&t| t < cue.end)
-            .checked_sub(1)?;
-        let mut first = self.starts.partition_point(|&t| t < cue.start);
-        if first > 0 && stop(first - 1) > cue.start {
-            first -= 1;
-        }
-        (first <= last).then(|| self.starts[first]..stop(last))
-    }
-
-    fn onset(&self, frame: i64) -> bool {
-        self.voiced(frame - 1, frame) == 0 && self.voiced(frame, frame + 1) == 1
-    }
-
-    // A caption break can be inside an utterance. Speech at the break alone
-    // is insufficient: after a cut it may belong to a different speaker.
-    fn continues(&self, anchor: Option<i64>, start: i64) -> bool {
-        let end = start + CONTINUATION_FRAMES;
-        anchor.is_some_and(|t| t <= start && self.voiced(t, end) == end - t)
-    }
-
-    fn check_onsets(&self, entries: &[Range<u32>], fit: Peak) -> Result<(), ReviewReason> {
-        let mut next = 0;
-        let mut observations = Vec::new();
-        let mut previous_end = None;
-        let mut anchor = None;
-        for simultaneous in entries.chunk_by(|a, b| a.start == b.start) {
-            let time = simultaneous[0].start;
-            let start = scale_ms(time, fit.speed) / FRAME_MS + fit.shift;
-            let from = next.max(start - MAX_ONSET_MS / FRAME_MS);
-            let to = (start + MAX_ONSET_MS / FRAME_MS).min(self.len() - 1);
-            let onset = (from..=to)
-                .filter(|&t| self.onset(t))
-                .min_by_key(|t| t.abs_diff(start));
-            let split = previous_end
-                .is_some_and(|end: u32| time <= end.saturating_add(super::LINE_BREAK_MS));
-            previous_end = simultaneous.iter().map(|c| c.end).max();
-            if let Some(t) = onset {
-                next = t + 1;
-            } else if split && self.continues(anchor, start) {
-                continue;
-            }
-            anchor = onset;
-            observations.push(Observation {
-                time_ms: i64::from(time),
-                predicted: start,
-                onset,
-            });
-        }
-        let mut residuals: Vec<_> = observations
-            .iter()
-            .filter_map(Observation::error_ms)
-            .collect();
-        let middle = residuals.len() / 2;
-        if residuals.len() < MIN_ONSETS {
-            return Err(ReviewReason::SpeechMismatch);
-        }
-        let median = *residuals.select_nth_unstable(middle).1;
-        let tolerance = (median * 3).clamp(MIN_ONSET_MS, MAX_ONSET_MS);
-        let supported = |o: &Observation| o.error_ms().is_some_and(|error| error <= tolerance);
-        if observations
-            .windows(2)
-            .any(|pair| !pair.iter().any(supported))
-            || observations
-                .windows(ONSET_WINDOW)
-                .any(|run| run.iter().filter(|o| supported(o)).count() < MIN_ONSETS)
-            || self.step_fits_better(&observations)
-        {
-            return Err(ReviewReason::SpeechMismatch);
-        }
-        Ok(())
-    }
-
-    // A long silence can make an edit look like a speed change. Score two
-    // constant delays using prefix sums, with the same evidence for both fits.
-    fn step_fits_better(&self, observations: &[Observation]) -> bool {
-        let mut count = 0;
-        let (mut sum, mut squares, mut error) = (0., 0., 0.);
-        for o in observations {
-            if let Some(t) = o.onset {
-                let lag = (t * FRAME_MS - o.time_ms) as f64;
-                count += 1;
-                sum += lag;
-                squares += lag * lag;
-                error += (((t - o.predicted) * FRAME_MS) as f64).powi(2);
-            }
-        }
-        let mut left = 0.;
-        let mut n = 0;
-        for (i, o) in observations.iter().enumerate() {
-            let Some(t) = o.onset else { continue };
-            n += 1;
-            left += (t * FRAME_MS - o.time_ms) as f64;
-            if n < 2 || count - n < 2 {
-                continue;
-            }
-            let a = left / f64::from(n);
-            let b = (sum - left) / f64::from(count - n);
-            if (a - b).abs() < MIN_STEP_MS {
-                continue;
-            }
-            let step_error = squares - left * a - (sum - left) * b;
-            if step_error < error * STEP_ERROR_RATIO {
-                return true;
-            }
-            // Consecutive misses have already failed. At a possible cut,
-            // the fit's narrow search may have omitted the decisive line.
-            let missing = &observations[i + 1];
-            if missing.onset.is_some() {
-                continue;
-            }
-            let Some(next) = observations[i + 2].onset else {
-                continue;
-            };
-            if let Some(frame) = self.isolated_onset(missing.time_ms, [a, b], t, next) {
-                let lag = (frame * FRAME_MS - missing.time_ms) as f64;
-                let added = (lag - a).abs().min((lag - b).abs()).powi(2);
-                let residual = ((frame - missing.predicted) * FRAME_MS) as f64;
-                if step_error + added < (error + residual * residual) * STEP_ERROR_RATIO {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn isolated_onset(
-        &self,
-        time_ms: i64,
-        delays: [f64; 2],
-        before: i64,
-        after: i64,
-    ) -> Option<i64> {
-        let mut matches = delays
+        let path = SPEEDS
             .into_iter()
-            .flat_map(|delay| {
-                let at = ((time_ms as f64 + delay) / FRAME_MS as f64).round() as i64;
-                let radius = MAX_ONSET_MS / FRAME_MS;
-                (at - radius).max(before + 1)..=(at + radius).min(after - 1)
-            })
-            .filter(|&frame| self.onset(frame));
-        let first = matches.next()?;
-        matches.all(|t| t == first).then_some(first)
+            .map(|speed| self.path(lines, speed))
+            .max_by(|a, b| a.total().total_cmp(&b.total()))
+            .filter(Path::confirmed)
+            .ok_or(ReviewReason::SpeechMismatch)?;
+        if self.echo(lines, &path) > path.total() / 2. {
+            return Err(ReviewReason::AmbiguousSpeech);
+        }
+        Ok(path.fit(lines))
     }
 
-    fn check_groups(
-        &self,
-        groups: &[&[Range<u32>]],
-        winner: Peak,
-    ) -> Result<(usize, u32), ReviewReason> {
-        let mut max_lag = 0;
-        let mut sections = 0;
-        for group in groups {
-            let parts = group.len().div_ceil(24);
-            for i in 0..parts {
-                let part = &group[i * group.len() / parts..(i + 1) * group.len() / parts];
-                let block = Block::new(part, winner.speed);
-                let at_fit = self.score(&block, winner.shift);
-                if at_fit < MIN_LOCAL_AGREEMENT {
-                    return Err(ReviewReason::SpeechMismatch);
-                }
-                let mut best = at_fit;
-                let mut lag = 0;
-                for delta in (-400..=400).step_by(5) {
-                    let value = self.score(&block, winner.shift + delta);
-                    if value > best {
-                        best = value;
-                        lag = delta.unsigned_abs() as u32;
+    /// The evidence of one line for every delay.
+    fn heard(&self, line: &Range<u32>, speed: f64) -> (&[f32], &[f32]) {
+        let (start, end) = (self.step(line.start, speed), self.step(line.end, speed));
+        (
+            &self.starts[start..start + DELAYS],
+            &self.stops[end..end + DELAYS],
+        )
+    }
+
+    /// Lines long after the end of the film are all equally wrong.
+    fn step(&self, time: u32, speed: f64) -> usize {
+        let step = (f64::from(time) * speed / f64::from(STEP_MS)).round() as usize;
+        step.min(self.voice.len() + REACH)
+    }
+
+    fn path(&self, lines: &[Range<u32>], speed: f64) -> Path {
+        // A cut costs more the further it goes, since there are more places to go by chance.
+        let price: Vec<f32> = (0..2 * DELAYS)
+            .map(|i| CUT_PRICE * (1. + i.abs_diff(DELAYS) as f32).ln())
+            .collect();
+        let cut = |from: usize| &price[DELAYS - from..][..DELAYS];
+        let mut score = vec![0f32; DELAYS];
+        let mut since = vec![0; DELAYS];
+        // For each line, the best delay so far, its score and the first line that has it.
+        let mut best: Vec<(usize, f32, usize)> = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(&(from, top, _)) = best.last() {
+                let price = cut(from);
+                for delay in 0..DELAYS {
+                    let moved = top - price[delay];
+                    if moved > score[delay] {
+                        score[delay] = moved;
+                        since[delay] = i;
                     }
                 }
-                if lag > 60 || (lag > 30 && best - at_fit > LOCAL_IMPROVEMENT) {
-                    return Err(ReviewReason::SpeechMismatch);
-                }
-                max_lag = max_lag.max(lag);
-                sections += 1;
             }
+            let (starts, stops) = self.heard(line, speed);
+            let mut top = (0, f32::MIN);
+            for delay in 0..DELAYS {
+                score[delay] += starts[delay] + stops[delay];
+                if score[delay] > top.1 {
+                    top = (delay, score[delay]);
+                }
+            }
+            best.push((top.0, top.1, since[top.0]));
         }
-        Ok((sections, max_lag * FRAME_MS as u32))
+        let mut delays = vec![0; lines.len()];
+        let mut end = lines.len();
+        while end > 0 {
+            let (delay, _, from) = best[end - 1];
+            delays[from..end].fill(delay);
+            end = from;
+        }
+        let mut total = if speed == 1. { 0. } else { -SPEED_PRICE };
+        let mut own = vec![];
+        let mut evidence = vec![total];
+        for (i, line) in lines.iter().enumerate() {
+            let delay = delays[i];
+            if i > 0 {
+                total -= cut(delays[i - 1])[delay];
+            }
+            let (starts, stops) = self.heard(line, speed);
+            own.push(starts[delay] + stops[delay]);
+            total += own[i];
+            evidence.push(total);
+        }
+        Path {
+            speed,
+            delays,
+            own,
+            evidence,
+        }
     }
 
-    fn find_map(
-        &self,
-        sample: &[&[Range<u32>]],
-        first: u32,
-        last: u32,
-    ) -> Result<Peak, ReviewReason> {
-        use ReviewReason::*;
-        let mut peaks = Vec::new();
-        // Include 23.976, 24 and 25 fps transfers. The coarse grid also
-        // seeds refinement for rates unrelated to a particular film format.
-        let speeds = STANDARD_RATES
-            .into_iter()
-            .chain(SPEEDS.step_by(5000).filter(|s| *s != NORMAL));
-        for speed in speeds {
-            let blocks = scaled(sample, speed);
-            if last - first > 300_000
-                && let Some(estimate) = self.estimate_rate(sample, &blocks, speed)
-            {
-                peaks.push(estimate);
+    /// The most evidence for the same times moved by more than half a second. Dialogue that
+    /// comes twice fits twice.
+    fn echo(&self, lines: &[Range<u32>], path: &Path) -> f32 {
+        let near = 500 / STEP_MS as usize;
+        let mut score = vec![0f32; DELAYS];
+        for (line, &delay) in lines.iter().zip(&path.delays) {
+            let (starts, stops) = self.heard(line, path.speed);
+            // Compare up to the edge of what can be heard at this delay.
+            for (moved, score) in score.iter_mut().enumerate() {
+                let at = (moved + delay).checked_sub(REACH).filter(|&at| at < DELAYS);
+                *score += at.map_or(2. * MISS.ln(), |at| starts[at] + stops[at]);
             }
-            peaks.extend(self.offset_peaks(&blocks, speed, first, last));
         }
-        let coarse = peaks
-            .iter()
-            .copied()
-            .max_by(|a, b| a.score.total_cmp(&b.score))
-            .ok_or(SpeechMismatch)?;
-        let mid = u32::midpoint(first, last);
-        let mut winner = self.refine_rate(sample, coarse, mid);
-        if winner.score < MIN_AGREEMENT {
-            return Err(SpeechMismatch);
+        let far = |&(moved, _): &(usize, &f32)| moved.abs_diff(REACH) > near;
+        let others = score.iter().enumerate().filter(far);
+        others.map(|(_, &score)| score).fold(f32::MIN, f32::max)
+    }
+}
+
+impl Path {
+    fn total(&self) -> f32 {
+        self.evidence[self.evidence.len() - 1]
+    }
+
+    /// At an end, only one side vouches for a stretch without evidence. A cut could hide there.
+    fn confirmed(&self) -> bool {
+        let lines = self.evidence.len() - 1;
+        let tenth = lines / 10;
+        let clear = |from: usize, to: usize| self.evidence[to] - self.evidence[from] >= CLEAR;
+        clear(0, tenth)
+            && clear(lines - tenth, lines)
+            && (0..=lines - 2 * tenth).all(|from| clear(from, from + 2 * tenth))
+    }
+
+    /// Lines that nobody speaks can end up anywhere, even out of order. Then those with the most
+    /// evidence keep their times. The others follow the lines around them. If those moved apart,
+    /// the film lacks a scene, and its lines have to give way.
+    fn make_way(&self, lines: &mut [Range<f64>], shifts: &mut [f64]) {
+        let time = |(line, shift): (&Range<f64>, &f64)| line.start + shift;
+        let mut starts: Vec<_> = lines.iter().zip(&*shifts).map(time).collect();
+        // For each line, the most evidence that lines in order can have up to it, and the line
+        // before it.
+        let mut best: Vec<(f32, Option<usize>)> = Vec::with_capacity(lines.len());
+        for i in 0..lines.len() {
+            let earlier = (0..i).filter(|&j| starts[j] <= starts[i]);
+            let before = earlier.max_by(|&a, &b| best[a].0.total_cmp(&best[b].0));
+            let before_it = before.map_or(0., |line| best[line].0);
+            best.push((before_it + self.own[i].max(0.01), before));
         }
-        // Prefer a single delay (and then a known transfer rate) when the
-        // improvement from a more precise rate is below the noise floor.
-        if let Some(simple) = peaks.iter().find(|p| {
-            STANDARD_RATES.contains(&p.speed)
-                && p.score >= winner.score - SIMPLE_MARGIN
-                && p.close_to(winner, first, last)
-        }) {
-            winner = *simple;
-        }
-        if winner.shift.abs() > MAX_SHIFT {
-            return Err(SpeechMismatch);
-        }
-        // A second copy of the dialogue can peak between grid speeds too.
-        // Search again at the fitted rate and refine distinct competing fits.
-        let blocks = scaled(sample, winner.speed);
-        peaks.extend(self.offset_peaks(&blocks, winner.speed, first, last));
-        // Compare equally refined peaks even if the displayed rate was simplified.
-        let reference = self.refine_rate(sample, winner, mid);
-        for peak in peaks {
-            if peak.close_to(winner, first, last) && peak.close_to(reference, first, last) {
+        let most = |a: &usize, b: &usize| best[*a].0.total_cmp(&best[*b].0);
+        let mut kept = (0..lines.len()).max_by(most);
+        let mut after = None;
+        for i in (0..lines.len()).rev() {
+            if kept == Some(i) {
+                kept = best[i].1;
+                after = Some(shifts[i]);
                 continue;
             }
-            let other = self.refine_rate(sample, peak, mid);
-            if other.score >= winner.score - AMBIGUITY_MARGIN
-                && !other.close_to(reference, first, last)
-            {
-                return Err(AmbiguousSpeech);
+            let before = kept.map(|line| shifts[line]);
+            match (before, after) {
+                (Some(a), Some(b)) if f64::abs(a - b) > AGREEMENT_MS => {
+                    // Right before the next line and very short, so that nobody will notice.
+                    shifts[i] = starts[i + 1] - 1. - lines[i].start;
+                    lines[i].end = lines[i].start + 1.;
+                }
+                _ => shifts[i] = after.or(before).unwrap_or_default(),
             }
+            starts[i] = lines[i].start + shifts[i];
         }
-        if winner.speed == NORMAL && winner.shift.abs() <= 10 {
-            winner.shift = 0;
-        }
-        Ok(winner)
     }
 
-    fn offset_peaks(&self, blocks: &[Block], speed: u32, first: u32, last: u32) -> Vec<Peak> {
-        let low = (-MAX_SHIFT).max(-scale_ms(first, speed) / FRAME_MS);
-        let high = MAX_SHIFT.min(self.len() - (scale_ms(last, speed) + FRAME_MS - 1) / FRAME_MS);
-        let scores: Vec<_> = (low..=high)
-            .step_by(SEARCH_STEP as usize)
-            .map(|shift| Peak {
-                speed,
-                shift,
-                score: self.agreement(blocks, shift),
-            })
-            .filter(|p| p.score > 0.0)
-            .collect();
-        let mut peaks = Vec::new();
-        for _ in 0..2 {
-            let Some(best) = scores
-                .iter()
-                .filter(|p| {
-                    peaks.iter().all(|other: &Peak| {
-                        p.shift.abs_diff(other.shift)
-                            >= DISTINCT_MS / FRAME_MS as u64 - SEARCH_STEP as u64 / 2
-                    })
-                })
-                .max_by(|a, b| a.score.total_cmp(&b.score))
-            else {
-                break;
-            };
-            peaks.push(self.refine(blocks, *best));
-        }
-        peaks
-    }
-
-    fn refine_rate(&self, sample: &[&[Range<u32>]], mut winner: Peak, mid: u32) -> Peak {
-        // Refine speed about the midpoint without changing the delay there.
-        for step in [1000, 200, 40, 8] {
-            let base = winner;
-            for delta in -4..=4 {
-                let speed = (base.speed as i32 + step * delta) as u32;
-                if delta == 0 || !SPEEDS.contains(&speed) {
-                    continue;
-                }
-                let shift =
-                    base.shift + (scale_ms(mid, base.speed) - scale_ms(mid, speed)) / FRAME_MS;
-                let trial = self.refine(
-                    &scaled(sample, speed),
-                    Peak {
-                        speed,
-                        shift,
-                        score: 0.0,
-                    },
-                );
-                if trial.score > winner.score {
-                    winner = trial;
-                }
-            }
-        }
-        winner
-    }
-
-    // On long movies a small rate difference can move the ending by many
-    // seconds. Estimate the slope from two independent local delay peaks,
-    // then rescore that candidate across the entire training sample.
-    fn estimate_rate(
-        &self,
-        sample: &[&[Range<u32>]],
-        blocks: &[Block],
-        speed: u32,
-    ) -> Option<Peak> {
-        let anchor = |index: usize| {
-            let group = sample[index];
-            let t = i64::from(u32::midpoint(group[0].start, group[group.len() - 1].end));
-            // The nearest coarse rate is at most 2,500 ppm away.
-            let radius = MAX_SHIFT + t / 400 / FRAME_MS;
-            let block = &blocks[index];
-            let mut best = Peak::default();
-            for shift in (-radius..=radius).step_by(10) {
-                let score = self.score(block, shift);
-                if score > best.score {
-                    best = Peak {
-                        speed,
-                        shift,
-                        score,
-                    };
-                }
-            }
-            let refined = self.refine(std::slice::from_ref(block), best);
-            (refined.score > MIN_AGREEMENT).then_some((t, refined.shift))
+    fn fit(&self, lines: &[Range<u32>]) -> SpeechFit {
+        let shift = |&delay: &usize| (delay as f64 - REACH as f64) * f64::from(STEP_MS);
+        let mut shifts: Vec<_> = self.delays.iter().map(shift).collect();
+        let scaled = |line: &Range<u32>| {
+            f64::from(line.start) * self.speed..f64::from(line.end) * self.speed
         };
-        let (a, left) = anchor(0)?;
-        let (b, right) = anchor(blocks.len() - 1)?;
-        let delta = (right - left) * FRAME_MS * i64::from(NORMAL) / (b - a);
-        let speed = u32::try_from(i64::from(speed) + delta).ok()?;
-        let shift = left - delta * a / i64::from(NORMAL) / FRAME_MS;
-        if !SPEEDS.contains(&speed) || shift.abs() > MAX_SHIFT {
-            return None;
+        let mut scaled: Vec<_> = lines.iter().map(scaled).collect();
+        self.make_way(&mut scaled, &mut shifts);
+        let fits = |shifts: &[f64]| {
+            let moves = lines.iter().zip(&scaled).zip(shifts);
+            let mut moves =
+                moves.map(|((old, new), shift)| new.start + shift - f64::from(old.start));
+            moves.all(|ms| ms.abs() <= AGREEMENT_MS)
+        };
+        if fits(&shifts) {
+            return SpeechFit {
+                alignment: Alignment::Unchanged,
+                times: lines.to_vec(),
+            };
         }
-        Some(self.refine(
-            &scaled(sample, speed),
-            Peak {
-                speed,
-                shift,
-                score: 0.0,
+        // One shift for all lines is enough if it is close to each of them. It may not hide that
+        // some need a fix.
+        let mut sorted = shifts.clone();
+        sorted.sort_by(f64::total_cmp);
+        let middle = sorted[sorted.len() / 2];
+        let one = vec![middle; lines.len()];
+        let together = sorted[sorted.len() - 1] - sorted[0] <= AGREEMENT_MS && !fits(&one);
+        if together {
+            shifts = one;
+        }
+        SpeechFit {
+            alignment: if !together {
+                Alignment::Parts
+            } else if self.speed == 1. {
+                Alignment::Offset(middle as i64)
+            } else {
+                Alignment::Drift {
+                    scale_ppm: (self.speed * 1e6).round() as u32,
+                    offset_ms: middle as i64,
+                }
             },
-        ))
-    }
-
-    fn refine(&self, blocks: &[Block], mut best: Peak) -> Peak {
-        for shift in best.shift - SEARCH_STEP..=best.shift + SEARCH_STEP {
-            let score = self.agreement(blocks, shift);
-            if score > best.score {
-                best = Peak {
-                    shift,
-                    score,
-                    ..best
-                };
-            }
-        }
-        best
-    }
-
-    fn agreement(&self, blocks: &[Block], shift: i64) -> f64 {
-        blocks
-            .iter()
-            .map(|block| self.score(block, shift))
-            .sum::<f64>()
-            / blocks.len() as f64
-    }
-
-    // Pearson correlation of two binary timelines. Prefix counts let each
-    // interval contribute in constant time. Continuous noise scores zero.
-    fn score(&self, block: &Block, shift: i64) -> f64 {
-        let voice = self.voiced(block.start + shift, block.end + shift) as f64;
-        let n = (block.end - block.start) as f64;
-        let text = block.duration as f64;
-        let variance = text * (n - text) * voice * (n - voice);
-        if variance <= 0.0 {
-            return 0.0;
-        }
-        let mut both = 0;
-        let mut onsets = 0;
-        for line in &block.lines {
-            let start = line.start + shift;
-            let end = line.end + shift;
-            both += self.voiced(start, end);
-            // Captions often stay up after the speaker stops. A transition
-            // into speech near the start still identifies the right delay.
-            onsets += self.voiced(start, start + 30) - self.voiced(start - 30, start);
-        }
-        let occupancy = (n * both as f64 - text * voice) / variance.sqrt();
-        let onset = onsets as f64 / (30 * block.lines.len()) as f64;
-        0.6 * occupancy + 0.4 * onset
-    }
-}
-
-struct Observation {
-    time_ms: i64,
-    predicted: i64,
-    onset: Option<i64>,
-}
-
-impl Observation {
-    fn error_ms(&self) -> Option<i64> {
-        self.onset.map(|t| (t - self.predicted).abs() * FRAME_MS)
-    }
-}
-
-fn merged(entries: &[Range<u32>]) -> Vec<Range<u32>> {
-    let mut lines = Vec::<Range<u32>>::new();
-    for line in dialogue(entries) {
-        if let Some(last) = lines.last_mut()
-            && line.start <= last.end
-        {
-            last.end = last.end.max(line.end);
-        } else {
-            lines.push(line);
+            times: retimed(&scaled, &shifts),
         }
     }
-    lines
 }
 
-#[derive(Default, Clone, Copy)]
-struct Peak {
-    speed: u32,
-    shift: i64,
-    score: f64,
-}
-
-impl Peak {
-    fn close_to(self, other: Self, first: u32, last: u32) -> bool {
-        [first, last].into_iter().all(|t| {
-            let mapped = |p: Self| scale_ms(t, p.speed) + p.shift * FRAME_MS;
-            mapped(self).abs_diff(mapped(other)) < DISTINCT_MS
+/// For each moment, how much more the voice rises from `pause` to `speech` there than elsewhere
+/// in the film.
+fn evidence(voice: &[f32], [pause, speech]: [Range<i64>; 2]) -> Vec<f32> {
+    let total = running_total(voice.iter().copied());
+    let steps = voice.len() as i64;
+    let mean = |total: &[f64], range: Range<i64>| {
+        let at = |step: i64| total[step.clamp(0, steps) as usize];
+        (at(range.end) - at(range.start)) / (range.end - range.start) as f64
+    };
+    let rises: Vec<_> = (0..steps)
+        .map(|t| {
+            let near = |range: &Range<i64>| mean(&total, t + range.start..t + range.end);
+            near(&speech) - near(&pause)
         })
-    }
+        .collect();
+    // The rank says how unusual a rise is, in a quiet film as much as in a talkative one.
+    let mut sorted = rises.clone();
+    sorted.sort_by(f64::total_cmp);
+    let unusual: Vec<_> = rises
+        .iter()
+        .map(|rise| {
+            let below = sorted.partition_point(|other| other < rise);
+            let up_to = sorted.partition_point(|other| other <= rise);
+            let rank = (below + up_to) as f64 / (2 * rises.len()) as f64;
+            // Only the clearest rises count. Times 9, the average is 1.
+            9. * rank.powi(8)
+        })
+        .collect();
+    // Subtitles are rarely exact to the frame. Two steps either way still count.
+    let weights = [-6i32, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6]
+        .map(|step| (step, (-f64::from(step * step) / 8.).exp()));
+    let whole: f64 = weights.iter().map(|(_, weight)| weight).sum();
+    let blurred: Vec<_> = (0..unusual.len())
+        .map(|t| {
+            let near = |&(step, weight): &(i32, f64)| {
+                let value = t.checked_add_signed(step as isize);
+                value
+                    .and_then(|t| unusual.get(t))
+                    .map_or(0., |v| v * weight)
+            };
+            (weights.iter().map(near).sum::<f64>() / whole) as f32
+        })
+        .collect();
+    // Where people talk a lot, any line would hit something. Only more than usual counts.
+    let total = running_total(blurred.iter().copied());
+    let around = 15_000 / i64::from(STEP_MS);
+    (0..steps)
+        .zip(&blurred)
+        .map(|(t, &value)| {
+            let range = (t - around).max(0)..(t + around).min(steps);
+            let usual = mean(&total, range).max(1.);
+            (MISS + (1. - MISS) * (f64::from(value) / usual) as f32).ln()
+        })
+        .collect()
 }
 
-struct Block {
-    lines: Vec<Span>,
-    start: i64,
-    end: i64,
-    duration: i64,
-}
-
-impl Block {
-    fn new(lines: &[Range<u32>], speed: u32) -> Self {
-        let tick = |t| (scale_ms(t, speed) + FRAME_MS / 2) / FRAME_MS;
-        let lines: Vec<_> = lines.iter().map(|r| tick(r.start)..tick(r.end)).collect();
-        let duration = lines.iter().map(|r| r.end - r.start).sum();
-        Self {
-            start: lines[0].start - 75,
-            end: lines[lines.len() - 1].end + 75,
-            lines,
-            duration,
-        }
-    }
-}
-
-fn scaled(groups: &[&[Range<u32>]], speed: u32) -> Vec<Block> {
-    groups.iter().map(|g| Block::new(g, speed)).collect()
+fn running_total(values: impl Iterator<Item = f32>) -> Vec<f64> {
+    let mut total = 0.;
+    let add = |value| {
+        total += f64::from(value);
+        total
+    };
+    std::iter::once(0.).chain(values.map(add)).collect()
 }

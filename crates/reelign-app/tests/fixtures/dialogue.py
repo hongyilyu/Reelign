@@ -1,4 +1,4 @@
-"""Build local spoken-video fixtures and record the inserted sample boundaries."""
+"""Build local spoken-video fixtures and record when a subtitle shows each sentence."""
 
 from array import array
 import json
@@ -47,7 +47,8 @@ def make_audio():
         tail = next(j for j, x in enumerate(reversed(audio)) if abs(x) > 300)
         start = len(pcm)
         pcm.extend(audio[first:len(audio) - tail])
-        intervals.append([round(n * 1000 / rate) for n in (start, len(pcm))])
+        # Subtitles usually come up a quarter of a second before the voice.
+        intervals.append([round(n * 1000 / rate) for n in (start - rate // 4, len(pcm))])
         pcm.extend(array("h", [0]) * rng.randrange(7800, 74600))
     pcm.extend(array("h", [0]) * (4 * rate))
     with wave.open("speech.wav", "wb") as wav:
@@ -87,15 +88,8 @@ if __name__ == "__main__":
     Path("labeled.srt").write_text(labeled)
     ffmpeg("-i", "Show.S01E02.mp4", "-i", "labeled.srt", "-map", "0", "-map", "1",
            "-c", "copy", "-metadata:s:s:0", "language=zho", "embedded.mkv")
-    # A second track has a scene edit. Keep enough shared starts for a review estimate.
+    # A second track has a scene edit.
     times = json.loads(Path("times.json").read_text())
-    # Tight caption breaks hide a local edit in an occupancy-only match.
-    with open("rapid.srt", "w", encoding="utf-8") as out:
-        for i, (a, b) in enumerate(times[:36]):
-            delay = 2300 if 24 <= i < 35 else 1500
-            if 24 <= i < 34:
-                b = times[i + 1][0] - 50
-            out.write(f"{i + 1}\n{timestamp(a + delay)} --> {timestamp(b + delay)}\nLine {i + 1}\n对白\n\n")
     with open("edit.srt", "w", encoding="utf-8") as out:
         for i, (a, b) in enumerate(times):
             delay = 1500 if i < len(times) // 2 else 2500

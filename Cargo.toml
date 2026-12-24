@@ -19,5 +19,9 @@ unsafe_code = "forbid"
 unwrap_used = "warn"
 expect_used = "warn"
 
+# A check goes through millions of possible delays. Without this, tests and development builds crawl.
+[profile.dev.package.reelign-align]
+opt-level = 3
+
 [profile.dev.package."*"]
 debug = false

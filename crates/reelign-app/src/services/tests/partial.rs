@@ -1,6 +1,9 @@
 //! What a partial or unclear check can save, run by the real worker.
 
-use super::{library::spoken_episode, *};
+use super::{
+    library::{about, close, spoken_episode},
+    *,
+};
 use crate::{
     Catalog, Change, Command, Edition, Fix, Gap, Problem, Proposal, Save, Verdict, boot,
     catalog::{execute, inspect, run_pending},
@@ -31,7 +34,7 @@ fn episode(catalog: &Catalog) -> &Edition {
 }
 
 fn verdicts(edition: &Edition) -> Vec<Verdict> {
-    edition.results.iter().map(|r| r.verdict).collect()
+    edition.results.iter().map(|r| about(r.verdict)).collect()
 }
 
 fn sources(
@@ -80,21 +83,19 @@ async fn a_fix_is_saved_while_the_file_for_another_language_is_unreadable() -> T
             Problem::Result(Target::English, Verdict::Blocked),
         ];
         let mut problems = edition.problems();
-        assert_eq!(
-            problems.next(),
-            Some(Problem::Result(Target::Simplified, LATE))
-        );
+        let Some(Problem::Result(Target::Simplified, verdict)) = problems.next() else {
+            return Err("Simplified should come first".into());
+        };
+        assert_eq!(about(verdict), LATE);
         assert!(problems.eq(open));
         assert!(matches!(&edition.results[0].gaps[..], [Gap::File(r)] if r.contains("en.srt")));
         assert!(save(edition, Target::English).is_err());
         let saved = execute(save(edition, Target::Simplified)?).await?;
         let truth: Vec<(u32, u32)> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
         let copy = reelign_core::parse_srt(&fs::read_to_string(&output)?)?;
-        assert!(
-            copy.iter()
-                .map(|c| (c.timing.start, c.timing.end))
-                .eq(truth)
-        );
+        let on_time =
+            |(line, (start, end)): (&reelign_core::Cue, _)| close(&line.timing, start, end);
+        assert!(copy.len() == truth.len() && copy.iter().zip(truth).all(on_time));
         assert_eq!(fs::read(&english)?, broken);
         assert!(episode(&saved).problems().eq(open));
         let copy = episode(&saved).publications[0].id;

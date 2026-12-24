@@ -367,7 +367,7 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
 
 #[tokio::test]
 #[ignore = "requires Python 3, espeak-ng, ffmpeg and ffprobe"]
-async fn generated_dialogue_in_library_keeps_review_only_section_times()
+async fn a_cut_in_generated_dialogue_becomes_a_fix_in_the_library()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -381,7 +381,7 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     );
     let video = root.join("Show.S01E02.mp4");
     let srt = root.join("Show.S01E02.en.srt");
-    fs::copy(root.join("rapid.srt"), &srt)?;
+    fs::copy(root.join("cut.srt"), &srt)?;
     let inputs = super::inputs::current(&video)?;
     assert_eq!(inputs.candidates, std::slice::from_ref(&srt));
     let source = super::Source {
@@ -407,19 +407,16 @@ async fn generated_dialogue_in_library_keeps_review_only_section_times()
     .ok_or("unexpected deferral")?;
     let evidence = report.evidence?;
     let results = &evidence.results;
-    assert_eq!(results[0].verdict, Verdict::Review(Doubt::Cut));
+    assert_eq!(results[0].verdict, Verdict::Fix(crate::Change::Matched));
     let previews = evidence.previews;
     assert_eq!(previews.len(), 1);
-    assert!(previews[0].detail.contains("Detected speech"));
-    assert_eq!(previews[0].cues.len(), 36);
-    for (i, line) in previews[0].cues.iter().enumerate() {
-        let delay = if (24..35).contains(&i) { 2300 } else { 1500 };
-        assert_eq!(
-            line.proposed,
-            Some(line.original.start - delay..line.original.end - delay)
-        );
+    let times: Vec<[u32; 2]> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
+    assert_eq!(previews[0].cues.len(), times.len());
+    for (line, [start, end]) in previews[0].cues.iter().zip(times) {
+        let time = line.proposed.as_ref().ok_or("no time")?;
+        assert!(time.start.abs_diff(start) <= 100 && time.end.abs_diff(end) <= 100);
     }
-    assert_eq!(fs::read(srt)?, fs::read(root.join("rapid.srt"))?);
+    assert_eq!(fs::read(srt)?, fs::read(root.join("cut.srt"))?);
     Ok(())
 }
 
@@ -562,6 +559,34 @@ async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Res
         assert_eq!(list.items[0].editions[0].state, EditionState::Idle);
         assert_eq!(list.items[1].editions[0].state, EditionState::Queued);
         assert_eq!(crate::catalog::inspect(id).await?.files, [preview]);
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_preview_with_a_proposal_from_an_older_version_goes() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let id = queue_pair(media.path()).await?;
+        let old = |proposal: &str| {
+            format!(r#"[{{"source":"A.srt","detail":"","proposal":{proposal},"cues":[]}}]"#)
+        };
+        for (proposal, stays) in [(r#""Offset""#, true), (r#"{"Conflict":28}"#, false)] {
+            let previews = old(proposal).into_bytes();
+            db::query!("UPDATE editions SET previews = {previews} WHERE id = {id}")
+                .update()
+                .await?;
+            db::query!("UPDATE preferences SET check_version = 11")
+                .update()
+                .await?;
+            crate::catalog::refresh_version().await?;
+            assert_eq!(crate::catalog::inspect(id).await.is_ok(), stays);
+            let list = execute(Command::List).await?;
+            assert_eq!(list.items[0].editions[0].has_preview, stays);
+        }
         Ok::<_, Error>(())
     })
     .await

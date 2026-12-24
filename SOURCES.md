@@ -65,7 +65,7 @@ Inspect a result to check its original timestamps and text. An equivalent local 
 [AI timing](README.md#let-ai-time-what-a-check-cant) uses two services. Both stay unused until you turn it on.
 
 - **OpenAI** receives the words recognized in the film, the lines of a subtitle that a check could not time, and their numbers and times. Requests go to `https://api.openai.com/v1/responses` for the model `gpt-6-luna`. OpenAI never receives the audio, the video, the title, a file name or a path. To find out whether OpenAI answers your key, Reelign first sends a fixed example with one phrase and one line. It does so once per launch if titles are waiting, after you change the key and after you select **Try again**. While AI timing is stopped, for whatever reason, a new launch does not ask on its own.
-- **Hugging Face** serves the speech model as two files from fixed revisions. Reelign verifies the published SHA-256 checksum before it installs a file. An interrupted download continues later. Hugging Face redirects it to its own storage, so this download follows redirects and has no 4 MiB limit. The model stays in the `models` folder beside the database.
+- **Hugging Face** serves the speech model from a fixed revision. Reelign verifies the published SHA-256 checksum before it installs the file. An interrupted download continues later. Hugging Face redirects it to its own storage, so this download follows redirects and has no 4 MiB limit. The model stays in the `models` folder beside the database.
 
 Speech recognition runs on your computer. The recognized words stay in the local catalog until you remove the folder from the library.
 
@@ -90,3 +90,17 @@ The [server API reference](https://developer.plex.tv/pms/) gives no reliable rea
 Enable **Refresh the exact Plex item after saving** separately from library search. The check must have resolved an exact Plex match. After verifying the installed library copy, Reelign checks the mapping, server, section, title or episode, media and part again. If the metadata omits the section, Reelign also checks the section listing. It requests `PUT /library/metadata/{ratingKey}/refresh` for that one item. Local exports do not request refreshes. The token must allow item refresh and the server must be able to read the file.
 
 If the request is pending after a failure or restart, check the mapping, credentials and file, then choose **Retry Plex refresh** in **Files and details**. A lost response can mean the server already received the request. Retry may repeat the request. It never saves the subtitle again. These checks use local server doubles. Live refresh and player pickup remain unverified.
+
+## What comes with the app
+
+Checks find voices with [Silero VAD](https://github.com/snakers4/silero-vad) 6.2, in the [format of whisper.cpp](https://huggingface.co/ggml-org/whisper-vad). The [model file](crates/reelign-app/models/ggml-silero-v6.2.0.bin) (885 KB, SHA-256 `2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987`) is part of the executable. It runs on your computer, and a check never sends or stores the sound.
+
+> MIT License
+>
+> Copyright (c) 2020-present Silero Team
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

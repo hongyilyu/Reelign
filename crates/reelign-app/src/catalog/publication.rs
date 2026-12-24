@@ -36,8 +36,6 @@ pub enum Proposal {
     /// Unavailable, incompatible, or lacks a safe proposal.
     #[default]
     Inspect,
-    /// One-based line that disagrees with speech or lacks distinct speech edges after alignment.
-    Conflict(usize),
     /// Already playable without a new file.
     InSync,
     /// Copy the text and times of the external candidate as UTF-8.
@@ -50,13 +48,13 @@ pub enum Proposal {
     Drift,
     /// A human-only section estimate.
     Sections,
-    /// Give every line the time of the words it was matched with.
+    /// Give every line a time of its own, from the check or from AI timing.
     Matched,
 }
 
 impl Proposal {
     pub(super) fn can_save(self) -> bool {
-        !matches!(self, Self::Inspect | Self::InSync | Self::Conflict(_))
+        !matches!(self, Self::Inspect | Self::InSync)
     }
 }
 
@@ -66,7 +64,6 @@ pub struct Approval {
     pub(super) id: i64,
     pub(super) generation: i64,
     pub(super) index: usize,
-    pub(super) reviewed_line: Option<usize>,
 }
 
 /// Reviewer choice for the selected candidate.
@@ -332,7 +329,6 @@ impl Plan {
             id,
             generation,
             index,
-            reviewed_line,
         } = approval;
         let row = db::query!(
             "SELECT e.path, e.revision, e.previews, e.plex_edition, r.path AS root, d.title, d.season, d.episode
@@ -351,12 +347,7 @@ impl Plan {
         let mut file = previews
             .into_iter()
             .nth(index)
-            .filter(|file| match reviewed_line {
-                Some(line) => {
-                    fix.save == Save::Export && shift_ms == 0 && file.disputed_line() == Some(line)
-                }
-                None => file.proposal.can_save(),
-            })
+            .filter(|file| file.proposal.can_save())
             .ok_or(Error::Invalid("This candidate cannot be saved."))?;
         file.shift(shift_ms)?;
         if !serde_json::from_str::<Vec<Target>>(&targets)?.contains(&target) {

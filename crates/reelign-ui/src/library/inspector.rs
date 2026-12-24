@@ -8,7 +8,7 @@ use reelign_app::{
 
 use super::{
     Library,
-    comparison::{cue_row, highlight_dispute, interval},
+    comparison::{cue_row, interval},
     details::{Page, note, panel, path_title, row},
 };
 use crate::theme::{primary, secondary};
@@ -31,16 +31,6 @@ struct Selection<'a> {
     file: &'a Preview,
     target: Target,
     approval: Approval,
-}
-
-fn show_lines(rows: &ListState, file: &Preview) {
-    rows.reset(file.cues.len() + 1);
-    if let Some(line) = file.disputed_line() {
-        rows.scroll_to(gpui::ListOffset {
-            item_ix: line,
-            ..Default::default()
-        });
-    }
 }
 
 /// The ways to save a file. `alternate` is the path of a copy beside it.
@@ -87,9 +77,6 @@ fn choices(
     alternate: Option<i64>,
     preferred: SavePreference,
 ) -> Vec<(&'static str, Save)> {
-    if matches!(proposal, Proposal::Conflict(_)) {
-        return vec![("Review local export", Save::Export)];
-    }
     let mut actions = vec![];
     if proposal != Proposal::Sections {
         if !occupied {
@@ -133,7 +120,11 @@ impl Library {
         if !workflow.prepare
             || !matches!(
                 file.proposal,
-                Proposal::Unchanged | Proposal::Encoded | Proposal::Offset | Proposal::Drift
+                Proposal::Unchanged
+                    | Proposal::Encoded
+                    | Proposal::Offset
+                    | Proposal::Drift
+                    | Proposal::Matched
             )
         {
             return None;
@@ -178,7 +169,7 @@ impl Library {
                 *inspector = match result {
                     Ok(inspection) => {
                         let current = current.min(inspection.files.len() - 1);
-                        show_lines(rows, &inspection.files[current]);
+                        rows.reset(inspection.files[current].cues.len() + 1);
                         Inspector::Ready {
                             name,
                             inspection,
@@ -245,14 +236,14 @@ impl Library {
                             *confirm = None;
                             *target = None;
                             *current = (*current + 1) % inspection.files.len();
-                            show_lines(rows, &inspection.files[*current]);
+                            rows.reset(inspection.files[*current].cues.len() + 1);
                             cx.notify();
                         }
                     })),
             );
         }
         let file = &files[*current];
-        let approval = file.approval.or_else(|| inspection.timing_review(*current));
+        let approval = file.approval;
         let mut header = panel().child(title).child(path_title(file.source.clone()));
         if let Some((_, edition)) = self.shelf.find(id) {
             let targets = &self.shelf.catalog.targets;
@@ -270,18 +261,9 @@ impl Library {
             }
             let description = match file.proposal {
                 _ if file.approval.is_none()
-                    && !matches!(
-                        file.proposal,
-                        Proposal::Inspect | Proposal::InSync | Proposal::Conflict(_)
-                    ) =>
+                    && !matches!(file.proposal, Proposal::Inspect | Proposal::InSync) =>
                 {
                     "To save from here, check this file again."
-                }
-                Proposal::Conflict(_) if approval.is_some() => {
-                    "Check the highlighted line against the video. The proposed times may still be wrong."
-                }
-                Proposal::Conflict(_) => {
-                    "This timing needs review. Recheck the edition and source before exporting."
                 }
                 Proposal::Inspect => "Open the video to work with this file.",
                 Proposal::InSync => "Available for playback. Check the timing before watching.",
@@ -387,7 +369,6 @@ impl Library {
                         .as_ref()
                         .map(|time| interval(time.start, time.end));
                     row()
-                        .when(file.disputed_line() == Some(index), highlight_dispute)
                         .child(cue_row(index - 1, &cue, proposed))
                         .into_any_element()
                 }),
@@ -422,14 +403,7 @@ impl Library {
             .role(Role::Group);
         if let Some(save) = confirm {
             let (label, destination) = match save {
-                Save::Export => {
-                    let label = if file.disputed_line().is_some() {
-                        "Export reviewed timing"
-                    } else {
-                        "Save the copy"
-                    };
-                    (label, "Reelign’s exports folder".to_string())
-                }
+                Save::Export => ("Save the copy", "Reelign’s exports folder".to_string()),
                 Save::Replace(id) => {
                     let Some(prior) = edition.publications.iter().find(|p| p.id == id) else {
                         return group
@@ -506,11 +480,7 @@ impl Library {
                 },
             ));
         }
-        if let Some(line) = file.disputed_line() {
-            controls = controls.child(note(format!(
-                "Line {line} needs review. Local export only."
-            )));
-        } else if file.proposal == Proposal::Sections {
+        if file.proposal == Proposal::Sections {
             controls = controls.child(note("Estimated cuts can only go to the exports folder."));
         }
         let alternate = file.alternate_path(&edition.path, target);
@@ -522,7 +492,7 @@ impl Library {
             workflow.destination,
         );
         if workflow.destination == SavePreference::Replace
-            && !matches!(file.proposal, Proposal::Sections | Proposal::Conflict(_))
+            && file.proposal != Proposal::Sections
             && !actions
                 .iter()
                 .any(|(_, save)| matches!(save, Save::Replace(_)))

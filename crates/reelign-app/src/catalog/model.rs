@@ -367,7 +367,6 @@ impl Edition {
             id: self.id,
             generation: self.generation,
             index: candidate,
-            reviewed_line: None,
         })
     }
 
@@ -493,7 +492,8 @@ pub enum Change {
         /// Milliseconds added after scaling.
         offset_ms: i64,
     },
-    /// Give every line the time AI timing found for its words.
+    /// Give every line a time of its own. Parts of the file, or single lines, need different
+    /// shifts.
     Matched,
 }
 
@@ -521,40 +521,13 @@ pub enum Doubt {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CheckedEdition {
-    pub id: i64,
-    pub generation: i64,
-}
-
 /// Stored evidence of an edition's last check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inspection {
-    /// Only current results can authorize review of a disputed line.
-    pub(super) checked: Option<CheckedEdition>,
-    /// Voiced 10 ms frames, from 0 to 10, in each tenth of a second. Empty without decoded audio.
+    /// Voice in each tenth of a second, from 0 to 10. Empty without decoded audio.
     pub speech: Vec<u8>,
     /// At least one candidate, in evidence order.
     pub files: Vec<Preview>,
-}
-
-impl Inspection {
-    /// A disputed line can only be accepted individually for a local export.
-    /// This decision is tied to the inspected generation, never the latest snapshot.
-    pub fn timing_review(&self, index: usize) -> Option<Approval> {
-        let CheckedEdition { id, generation } = self.checked?;
-        let file = self.files.get(index)?;
-        let line = file.disputed_line()?;
-        if matches!(file.origin, Provenance::Unknown) {
-            return None;
-        }
-        Some(Approval {
-            id,
-            generation,
-            index,
-            reviewed_line: Some(line),
-        })
-    }
 }
 
 /// Persisted evidence for one candidate, available even when offline.
@@ -607,7 +580,9 @@ impl Preview {
 
     /// The single change this candidate needs, if the check found one it can save.
     pub fn change(&self) -> Option<Change> {
-        let (first, last) = (self.cues.first()?, self.cues.last()?);
+        // The first lines can come from before the start of the film. They cannot move all the way.
+        let middle = self.cues.get(self.cues.len().checked_sub(1)? / 2)?;
+        let last = self.cues.last()?;
         let shift = |line: &Line| {
             Some(i64::from(line.proposed.as_ref()?.start) - i64::from(line.original.start))
         };
@@ -615,21 +590,19 @@ impl Preview {
             Proposal::Unchanged => Some(Change::Copy),
             Proposal::Encoded => Some(Change::Encode),
             Proposal::Matched => Some(Change::Matched),
-            Proposal::Offset => shift(first).map(Change::Shift),
+            Proposal::Offset => shift(last).map(Change::Shift),
             Proposal::Drift => {
-                let original = i64::from(last.original.start) - i64::from(first.original.start);
+                let original = i64::from(last.original.start) - i64::from(middle.original.start);
                 let proposed = i64::from(last.proposed.as_ref()?.start)
-                    - i64::from(first.proposed.as_ref()?.start);
+                    - i64::from(middle.proposed.as_ref()?.start);
                 let scale = proposed.checked_mul(1_000_000)?.checked_div(original)?;
-                let start = i64::from(first.original.start) * scale / 1_000_000;
+                let start = i64::from(middle.original.start) * scale / 1_000_000;
                 Some(Change::Speed {
                     scale_ppm: scale.try_into().ok()?,
-                    offset_ms: i64::from(first.proposed.as_ref()?.start) - start,
+                    offset_ms: i64::from(middle.proposed.as_ref()?.start) - start,
                 })
             }
-            Proposal::Conflict(_) | Proposal::Inspect | Proposal::InSync | Proposal::Sections => {
-                None
-            }
+            Proposal::Inspect | Proposal::InSync | Proposal::Sections => None,
         }
     }
 }

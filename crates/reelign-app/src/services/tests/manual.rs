@@ -1,4 +1,7 @@
-use super::{library::spoken_episode, *};
+use super::{
+    library::{close, spoken_episode},
+    *,
+};
 use crate::{
     Command, EditionState, Fix, Proposal, Save, Verdict, boot,
     catalog::{execute, inspect, run_pending},
@@ -120,7 +123,7 @@ async fn one_online_request_uses_folder_identity_and_only_the_chosen_language() 
         let truth: Vec<(u32, u32)> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
         assert_eq!(actual.len(), truth.len());
         for (i, (cue, (start, end))) in actual.iter().zip(truth).enumerate() {
-            assert_eq!(cue.timing, start..end);
+            assert!(close(&cue.timing, start, end), "{cue:?}");
             assert_eq!(cue.text, format!("Line {}\n对白", i + 1));
         }
         execute(Command::Undo(vec![

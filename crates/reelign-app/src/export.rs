@@ -12,7 +12,7 @@ use tempfile::Builder;
 /// Which timing the user chose to export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyKind {
-    /// Use an accepted shift or speed correction.
+    /// Use the times that the speech confirms.
     Synced,
     /// Use the section adjustments shown in the review inspector.
     Reviewed,
@@ -27,11 +27,10 @@ impl Assessment {
         if self.review.is_some() {
             return Some(CopyKind::Reviewed);
         }
-        (self.disputed_boundary().is_none()
-            && matches!(
-                self.alignment(),
-                Alignment::Offset(_) | Alignment::Drift { .. }
-            ))
+        matches!(
+            self.alignment(),
+            Alignment::Offset(_) | Alignment::Drift { .. } | Alignment::Parts
+        )
         .then_some(CopyKind::Synced)
     }
 }
@@ -46,7 +45,9 @@ impl Backend {
     ) -> impl Future<Output = Result<PathBuf, String>> + use<> {
         let styled = assessment.script.is_some();
         let available = assessment.copy_kind();
-        let alignment = assessment.alignment();
+        let times: Vec<_> = (0..assessment.cues.len())
+            .map(|index| assessment.proposed(index))
+            .collect();
         let cues = assessment.cues.clone();
         let review = assessment.review.clone();
         let runtime = self.runtime.handle().clone();
@@ -71,9 +72,9 @@ impl Backend {
                     let result = if kind == CopyKind::Reviewed {
                         let draft = review.ok_or("There is no timing adjustment to review.")?;
                         draft.validate(&cues)?;
-                        write_srt(&path, &cues, |i, _| draft.preview(&cues, i))
+                        write_srt(&path, &cues, |i| draft.preview(&cues, i))
                     } else {
-                        save(&path, &cues, alignment)
+                        write_srt(&path, &cues, |i| times[i].clone())
                     };
                     result.map_err(|err| match err.kind() {
                         io::ErrorKind::AlreadyExists => {
@@ -99,19 +100,10 @@ pub(crate) fn time(ms: u32) -> String {
     )
 }
 
-fn save(path: &Path, cues: &[Cue], alignment: Alignment) -> io::Result<()> {
-    if !matches!(alignment, Alignment::Offset(_) | Alignment::Drift { .. }) {
-        return Err(io::Error::other("there is no correction to save"));
-    }
-    write_srt(path, cues, |_, cue| {
-        Some(alignment.map_ms(cue.timing.start)?..alignment.map_ms(cue.timing.end)?)
-    })
-}
-
 fn write_srt(
     path: &Path,
     cues: &[Cue],
-    timing: impl Fn(usize, &Cue) -> Option<std::ops::Range<u32>>,
+    timing: impl Fn(usize) -> Option<std::ops::Range<u32>>,
 ) -> io::Result<()> {
     if cues.is_empty() {
         return Err(io::Error::other("no subtitle lines to save"));
@@ -127,7 +119,7 @@ fn write_srt(
         let mut writer = io::BufWriter::new(&mut output);
         for (index, cue) in cues.iter().enumerate() {
             let std::ops::Range { start, end } =
-                timing(index, cue).ok_or_else(|| io::Error::other("time out of range"))?;
+                timing(index).ok_or_else(|| io::Error::other("time out of range"))?;
             if end <= start {
                 return Err(io::Error::other("empty subtitle interval"));
             }
@@ -159,22 +151,16 @@ mod tests {
         let text = "1\n00:00:02,300 --> 00:00:04,200\n<i>Hello</i>\n你好\n";
         std::fs::write(&original, text)?;
         let cues = reelign_core::parse_srt(text).map_err(io::Error::other)?;
-        let shift = Alignment::Offset(-1200);
+        let save =
+            |path, time: Option<std::ops::Range<u32>>| write_srt(path, &cues, |_| time.clone());
         assert!(
-            matches!(save(&original, &cues, shift), Err(err) if err.kind()==io::ErrorKind::AlreadyExists)
+            matches!(save(&original, Some(1100..3000)), Err(err) if err.kind() == io::ErrorKind::AlreadyExists)
         );
         assert_eq!(std::fs::read_to_string(&original)?, text);
-        assert!(
-            save(
-                &copy,
-                &cues,
-                Alignment::Review(crate::ReviewReason::SpeechMismatch)
-            )
-            .is_err()
-        );
-        assert!(save(&copy, &cues, Alignment::Offset(-5000)).is_err());
+        assert!(save(&copy, None).is_err());
+        assert!(save(&copy, Some(3000..3000)).is_err());
         assert!(!copy.exists());
-        save(&copy, &cues, shift)?;
+        save(&copy, Some(1100..3000))?;
         assert_eq!(
             std::fs::metadata(&copy)?.permissions().mode() & 0o777,
             std::fs::metadata(&original)?.permissions().mode() & 0o777
