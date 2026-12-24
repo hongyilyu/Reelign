@@ -1,7 +1,7 @@
 //! Requests for Chinese go by what a file says, not by what it is called.
 
 use super::partial::{
-    FITS, FIX, LATE, VIDEO, assessment, check, failed, file, script, unreadable, verdicts,
+    FITS, FIX, LATE, VIDEO, assessment, check, failed, file, script, summary, unreadable, verdicts,
 };
 use super::*;
 use crate::{
@@ -10,13 +10,14 @@ use crate::{
 };
 use Target::*;
 use Verdict::{Blocked, InSync, Missing};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 const SIMPLIFIED: &str = "你说什么？我们还没准备好。";
 const TRADITIONAL: &str = "你說什麼？我們還沒準備好。";
 const BOTH: &str = "你说什么？我们还没准备好。\nWhat did you say? We are not ready yet.";
 const UNCLEAR: &str = "你好。";
 const JAPANESE: &str = "東京都知事選挙に立候補する。";
+const STATIONS: &str = "東京駅南口\n東京で降ります。\n到着予定時刻\n到着が遅れます。";
 
 fn written(suffix: &str, alignment: Alignment, text: &str) -> Candidate {
     file(suffix, Ok(assessment(alignment, text)))
@@ -53,6 +54,8 @@ fn the_text_of_a_file_decides_which_chinese_request_it_answers() -> Result<(), S
         ("chs.srt", BOTH, Bilingual, InSync),
         ("en.srt", BOTH, Bilingual, InSync),
         ("fr.srt", BOTH, Bilingual, InSync),
+        ("ja.srt", BOTH, Bilingual, InSync),
+        ("ru.srt", BOTH, Bilingual, InSync),
         ("srt", BOTH, Bilingual, InSync),
         ("chs.srt", BOTH, PreferSimplified, InSync),
         ("chs.srt", BOTH, Simplified, only(Bilingual)),
@@ -74,6 +77,9 @@ fn the_text_of_a_file_decides_which_chinese_request_it_answers() -> Result<(), S
         )?;
         let name = format!("{suffix} {target:?} {text}");
         assert_eq!(verdicts(&checked), [expected], "{name}");
+        if text == "Close the door." {
+            assert!(checked.previews[0].detail.starts_with("Other language"));
+        }
         let shown = expected != Missing;
         assert_eq!(checked.results[0].files.len(), usize::from(shown), "{name}");
     }
@@ -93,6 +99,10 @@ fn other_languages_still_go_by_the_name() -> Result<(), String> {
         ("ja.srt", TRADITIONAL, Traditional, Missing),
         ("srt", JAPANESE, Japanese, InSync),
         ("srt", JAPANESE, Traditional, Missing),
+        // Signs without kana look like Traditional Chinese.
+        ("srt", STATIONS, Traditional, Missing),
+        ("srt", STATIONS, Japanese, InSync),
+        ("fr.srt", SIMPLIFIED, Simplified, Missing),
         ("fr.srt", "Fermez la porte.", French, InSync),
         ("fr.srt", BOTH, French, InSync),
         ("forced.srt", BOTH, Bilingual, Missing),
@@ -271,6 +281,13 @@ fn a_name_that_agrees_with_the_text_decides_between_two_fixes() -> Result<(), St
     ];
     let checked = check(candidates, &[Simplified], Report::default())?;
     assert_eq!(checked.results[0].files, [1, 2]);
+    // Neither name knows more than an unclear text.
+    let candidates = vec![
+        written("zh.srt", earlier, UNCLEAR),
+        written("chs.srt", LATE, UNCLEAR),
+    ];
+    let checked = check(candidates, &[Simplified], Report::default())?;
+    assert_eq!(checked.results[0].files, [0, 1]);
     // The name has to agree with the text, not with the request.
     let candidates = vec![
         written("chs.srt", LATE, BOTH),
@@ -396,13 +413,27 @@ fn a_download_answers_for_its_text() -> Result<(), String> {
 }
 
 #[test]
+fn a_search_for_another_language_keeps_what_was_found() -> Result<(), String> {
+    let nothing = BTreeMap::new();
+    for (text, kept) in [(TRADITIONAL, true), ("Close the door.", false)] {
+        let (file, report) = download("srt", "zh-cn", FITS, text);
+        let found = summary(vec![file], &[English, Simplified], report, &nothing)?;
+        assert_eq!(found.source_retry.is_some(), kept, "{text}");
+        assert!(found.evidence?.previews[0].online);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_wrong_provider_label_does_not_rename_a_chinese_file() -> Result<(), String> {
-    let (copy, report) = download("srt", "en", FITS, SIMPLIFIED);
-    let files = vec![written("srt", FITS, SIMPLIFIED), copy];
-    let checked = check(files, &[English, Simplified], report)?;
-    // The provider calls its own copy English, which still needs a look before saving.
-    assert_eq!(checked.results[0].files, [1]);
-    assert_eq!(checked.results[1].verdict, InSync);
-    assert_eq!(checked.results[1].files, [0]);
+    for (text, target) in [(SIMPLIFIED, Simplified), (BOTH, Bilingual)] {
+        let (copy, report) = download("srt", "en", FITS, text);
+        let files = vec![written("srt", FITS, text), copy];
+        let checked = check(files, &[English, target], report)?;
+        // The provider calls its own copy English, which still needs a look before saving.
+        assert_eq!(checked.results[0].files, [1]);
+        assert_eq!(checked.results[1].verdict, InSync);
+        assert_eq!(checked.results[1].files, [0]);
+    }
     Ok(())
 }

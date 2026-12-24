@@ -59,6 +59,7 @@ impl Fixture {
 
     fn preview(&self, proposal: Proposal) -> Preview {
         Preview {
+            online: false,
             source: self.source.display().to_string(),
             detail: "fixture".into(),
             proposal,

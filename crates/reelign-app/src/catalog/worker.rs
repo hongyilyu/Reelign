@@ -689,6 +689,7 @@ pub(super) fn summarize(
                 unreadable.push((hint, format!("Cannot check {name} ({err}).")));
                 previews.push(Preview {
                     source,
+                    online: matches!(file.origin, Origin::Download(_)),
                     detail: err,
                     origin,
                     approval: None,
@@ -699,8 +700,8 @@ pub(super) fn summarize(
                 continue;
             }
         };
-        let texts = assessment.cues.iter().map(|cue| cue.text.as_str());
-        let reading = Reading::new(name_hint, texts);
+        let cues = assessment.cues.iter();
+        let reading = Reading::new(name_hint, cues.map(|cue| (&cue.timing, cue.text.as_str())));
         let language = reading.label();
         readings.push(reading);
         let alignment = assessment.alignment();
@@ -790,7 +791,7 @@ pub(super) fn summarize(
             _ if assessment.script.is_some() => Proposal::Inspect,
             _ if let Some(line) = conflict => Proposal::Conflict(line),
             _ if matches!(origin, Provenance::Unknown) => Proposal::Inspect,
-            Alignment::Unchanged if within_reach => Proposal::Encoded,
+            Alignment::Unchanged if within_reach && assessment.needs_utf8 => Proposal::Encoded,
             Alignment::Unchanged => Proposal::Unchanged,
             Alignment::Offset(_) => Proposal::Offset,
             Alignment::Drift { .. } => Proposal::Drift,
@@ -799,6 +800,7 @@ pub(super) fn summarize(
             Alignment::Review(_) => Proposal::Inspect,
         };
         previews.push(Preview {
+            online: matches!(file.origin, Origin::Download(_)),
             proposal,
             origin,
             approval: None,
@@ -900,9 +902,14 @@ pub(super) fn summarize(
         source_summary.is_some()
     } else {
         batch.report.carry_tracks(|reading| {
-            results
-                .iter()
-                .any(|r| r.verdict != Verdict::Missing && reading.rank(r.target).is_some())
+            results.iter().any(|r| match r.verdict {
+                Verdict::Missing => false,
+                // The text in another form is all there is to show.
+                Verdict::Review(Doubt::Only { found, .. }) => {
+                    reading.text == targets::Hint::Tagged(found)
+                }
+                _ => reading.rank(r.target).is_some(),
+            })
         });
         batch.report.downloaded()
     };

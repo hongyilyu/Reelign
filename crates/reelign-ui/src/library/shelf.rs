@@ -824,10 +824,10 @@ pub(super) fn label(result: &Outcome) -> String {
     }
 }
 
-/// Which language this is about. Another form of Chinese already says so.
+/// Which language this is about. Some problems with Chinese already say so.
 fn about(result: &Outcome, what: String) -> String {
     match result.verdict {
-        Verdict::Review(Doubt::Only { .. }) => what,
+        Verdict::Review(Doubt::Only { .. } | Doubt::Script) => what,
         _ => format!("{} {what}", label(result)),
     }
 }

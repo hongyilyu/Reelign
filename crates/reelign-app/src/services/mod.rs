@@ -144,7 +144,8 @@ impl Track {
 
     pub fn reading(&self) -> Reading {
         let cues = self.cues().unwrap_or_default();
-        Reading::new(self.hint(), cues.iter().map(|cue| cue.text.as_str()))
+        let cues = cues.iter().map(|cue| (&cue.timing, cue.text.as_str()));
+        Reading::new(self.hint(), cues)
     }
 
     pub fn label(&self, source: Source) -> String {

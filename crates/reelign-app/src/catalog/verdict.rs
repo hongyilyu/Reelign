@@ -95,7 +95,10 @@ fn weigh(
     fixable
         .retain(|&i| previews[i].change().is_some() && previews[i].supports_target(video, target));
     // Among files with the right text, a name that says the same settles which one is meant.
-    let named = |i: &usize| readings[*i].name == readings[*i].hint(target);
+    let named = |i: &usize| {
+        matches!(readings[*i].name, Hint::Tagged(_))
+            && readings[*i].name == readings[*i].hint(target)
+    };
     if fixable.iter().any(named) {
         fixable.retain(named);
     }
@@ -254,6 +257,7 @@ mod tests {
             text: "Line".into(),
         };
         Preview {
+            online: false,
             source: name.into(),
             detail: String::new(),
             proposal,

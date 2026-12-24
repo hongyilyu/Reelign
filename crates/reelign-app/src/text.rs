@@ -1,8 +1,10 @@
 //! What the bytes and characters of a subtitle say, whatever the file is called.
 
-use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
+use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
-use encoding_rs::{BIG5, Encoding, GB18030, UTF_16BE, UTF_16LE};
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::{BIG5, Encoding, GB18030, GBK, UTF_16BE, UTF_16LE};
+use whichlang::{Lang, detect_language};
 
 use crate::catalog::targets::{Hint, Target};
 
@@ -14,8 +16,8 @@ pub(crate) enum Format {
     OldChinese,
 }
 
-/// Unicode, or an older Chinese encoding if the result reads like Chinese. Nearly any bytes
-/// are valid GBK, so validity alone would turn other languages into random characters.
+/// Unicode, or an older Chinese encoding. Nearly any bytes are valid GBK, so a browser's
+/// detector decides whether they are Chinese at all.
 pub(crate) fn decode(bytes: &[u8]) -> Option<(Cow<'_, str>, Format)> {
     let strict = |encoding: &'static Encoding| {
         encoding.decode_without_bom_handling_and_without_replacement(bytes)
@@ -28,34 +30,21 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(Cow<'_, str>, Format)> {
     if let Ok(text) = str::from_utf8(bytes) {
         return Some((text.into(), Format::Utf8));
     }
-    let mut readings = [GB18030, BIG5].into_iter().filter_map(strict);
-    let text = readings.find(|text| reads_as_chinese(text))?;
-    Some((text, Format::OldChinese))
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    let text = match detector.guess(None, Utf8Detection::Deny) {
+        // GB18030 contains all of GBK.
+        found if found == GBK => strict(GB18030)?,
+        found if found == BIG5 => strict(BIG5)?,
+        _ => return None,
+    };
+    // A Western file with a single symbol can pass for one Chinese character.
+    let enough = text.chars().filter(|&c| han(c)).nth(ENOUGH - 1).is_some();
+    enough.then_some((text, Format::OldChinese))
 }
 
 /// Fewer Chinese characters than this prove nothing.
 const ENOUGH: usize = 10;
-
-/// About half of all characters in dialogue are among these. In text decoded with the wrong
-/// encoding hardly any are, although one of them can repeat in every line.
-fn reads_as_chinese(text: &str) -> bool {
-    const EVERYDAY: &str = "的我你是不了一他在有好人要們们那這这么麼什就到去想上看能道可個个來来她很吧\
-        知得事子以會会生都下嗎吗也沒没大說说裡里真天和怎出做啊起為为小但把只多家如些回意過过走對对還还快自所心";
-    let (mut everyday, mut different, mut all) = (0, HashSet::new(), 0);
-    for c in text
-        .lines()
-        .flat_map(dialogue)
-        .flat_map(str::chars)
-        .filter(|&c| han(c))
-    {
-        all += 1;
-        if EVERYDAY.contains(c) {
-            everyday += 1;
-            different.insert(c);
-        }
-    }
-    different.len() >= ENOUGH && everyday * 5 >= all
-}
 
 /// The words of a cue, without its tags, overrides and comments. A styled script can also
 /// draw shapes with letters, as in `{\p1}m 0 0 l 9 9{\p0}`.
@@ -87,6 +76,9 @@ fn hangul(c: char) -> bool {
     matches!(c, '\u{ac00}'..='\u{d7af}')
 }
 
+/// The time and the text of a cue.
+pub(crate) type Timed<'a> = (&'a Range<u32>, &'a str);
+
 /// The writing that most of a text uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Script {
@@ -96,7 +88,7 @@ pub(crate) enum Script {
     Other,
 }
 
-pub(crate) fn script<'a>(cues: impl Iterator<Item = &'a str>) -> Script {
+pub(crate) fn script<'a>(cues: impl Iterator<Item = Timed<'a>>) -> Script {
     let count = Count::of(cues);
     // Names and signs in a second script are common. A tenth of the text is not.
     let much = |letters: usize| letters * 10 > count.letters;
@@ -111,23 +103,34 @@ pub(crate) fn script<'a>(cues: impl Iterator<Item = &'a str>) -> Script {
 /// The form of Chinese in a text, `Hint::Chinese` if it is unclear whether that is Simplified
 /// or Traditional, or `Hint::Other` if it is not Chinese. Releases often add songs in Japanese
 /// or Korean, so only the Chinese lines count.
-pub(crate) fn chinese<'a>(cues: impl Iterator<Item = &'a str>) -> Hint {
+pub(crate) fn chinese<'a>(cues: impl Iterator<Item = Timed<'a>>) -> Hint {
     let count = Count::of(cues);
     // Some Japanese lines have no kana either.
-    if count.han_lines * 10 <= count.lines || count.kana + count.hangul > count.han * 2 {
+    if count.chinese * 10 <= count.moments || count.kana + count.hangul > count.han * 2 {
         return Hint::Other;
     }
-    // Nearly every line has a translation, or nearly none. Other languages share the letters.
-    if count.latin_lines * 2 >= count.han_lines && count.english * 20 >= count.words {
+    if count.han < ENOUGH {
+        return Hint::Chinese;
+    }
+    // Most of the text comes with a translation. Other languages share the letters.
+    if count.translated * 2 >= count.moments && english(&count.other) {
         return Hint::Tagged(Target::Bilingual);
     }
     let (simplified, traditional) = (count.simplified, count.traditional);
     match () {
-        () if count.han < ENOUGH || simplified + traditional < 2 => Hint::Chinese,
+        () if simplified + traditional < 2 => Hint::Chinese,
         () if simplified >= traditional * 4 => Hint::Tagged(Target::Simplified),
         () if traditional >= simplified * 4 => Hint::Tagged(Target::Traditional),
         () => Hint::Chinese,
     }
+}
+
+fn english(text: &str) -> bool {
+    // Pinyin can resemble English, but every word in it ends in a vowel, n, g or r.
+    let pinyin = |word: &str| word.ends_with(|c: char| "aeioungr".contains(c.to_ascii_lowercase()));
+    let words = text.split_whitespace();
+    let other = words.clone().filter(|word| !pinyin(word)).count();
+    other * 10 >= words.count() && detect_language(text) == Lang::Eng
 }
 
 #[derive(Default)]
@@ -135,108 +138,73 @@ struct Count {
     letters: usize,
     kana: usize,
     hangul: usize,
-    lines: usize,
-    /// Characters and lines without kana or hangul nearby. Japanese also uses Han characters.
+    /// Characters outside lines with kana or hangul. Japanese also uses Han characters.
     han: usize,
-    han_lines: usize,
     simplified: usize,
     traditional: usize,
-    /// Lines that could be a translation, and the words in them.
-    latin_lines: usize,
-    words: usize,
-    english: usize,
+    /// Times with text on screen, those with Chinese, and those with a translation of it.
+    moments: usize,
+    chinese: usize,
+    translated: usize,
+    /// What could be a translation.
+    other: String,
 }
 
 impl Count {
-    fn of<'a>(cues: impl Iterator<Item = &'a str>) -> Self {
+    fn of<'a>(cues: impl Iterator<Item = Timed<'a>>) -> Self {
+        let mut cues: Vec<_> = cues.collect();
+        cues.sort_by_key(|(time, _)| time.start);
         let mut all = Self::default();
-        for cue in cues {
-            let text: String = dialogue(cue).collect();
-            for line in text.split('\n').flat_map(|line| line.split(r"\N")) {
-                all.add(line);
-            }
+        // Scripts often keep the translation in an entry of its own at the same time.
+        for moment in cues.chunk_by(|(a, _), (b, _)| b.start < a.start.midpoint(a.end)) {
+            all.add(moment.iter().map(|(_, text)| dialogue(text).collect()));
         }
         all
     }
 
-    fn add(&mut self, line: &str) {
-        let (mut letters, mut latin, mut foreign, mut chinese) = (0, 0, 0, 0);
-        let (mut simplified, mut traditional) = (0, 0);
-        for c in line.chars().filter(|c| c.is_alphabetic()) {
-            letters += 1;
-            if c.is_ascii() {
-                latin += 1;
-            } else if kana(c) {
-                self.kana += 1;
-                foreign += 1;
-            } else if hangul(c) {
-                self.hangul += 1;
-                foreign += 1;
-            } else if han(c) {
-                chinese += 1;
-                match SETS[c as usize - FIRST_HAN] {
-                    IN_GB2312 => simplified += 1,
-                    IN_BIG5 => traditional += 1,
-                    _ => {}
+    fn add(&mut self, cues: impl Iterator<Item = String>) {
+        let (mut chinese, mut latin, mut translated) = (false, false, false);
+        for cue in cues {
+            for line in cue.split('\n').flat_map(|line| line.split(r"\N")) {
+                self.letters += line.chars().filter(|c| c.is_alphabetic()).count();
+                let kana = line.chars().filter(|&c| kana(c)).count();
+                let hangul = line.chars().filter(|&c| hangul(c)).count();
+                self.kana += kana;
+                self.hangul += hangul;
+                if kana + hangul > 0 {
+                    continue;
+                }
+                let mut characters = 0;
+                for c in line.chars().filter(|&c| han(c)) {
+                    characters += 1;
+                    match SETS[c as usize - FIRST_HAN] {
+                        IN_GB2312 => self.simplified += 1,
+                        IN_BIG5 => self.traditional += 1,
+                        _ => {}
+                    }
+                }
+                self.han += characters;
+                chinese |= characters > 0;
+                let letter = |c: char| c.is_alphabetic() && !han(c) || c == '\'';
+                let words: Vec<_> = line
+                    .split(|c| !letter(c))
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                latin |= !words.is_empty();
+                // A Chinese line often has a name in it. A translation has more words.
+                if !words.is_empty() && words.len() * 4 >= characters {
+                    translated = true;
+                    for word in words {
+                        self.other += word;
+                        self.other.push(' ');
+                    }
                 }
             }
         }
-        self.letters += letters;
-        self.lines += usize::from(letters > 0);
-        if foreign > 0 {
-            return;
-        }
-        self.han += chinese;
-        self.han_lines += usize::from(chinese > 0);
-        self.simplified += simplified;
-        self.traditional += traditional;
-        if latin == 0 {
-            return;
-        }
-        let (mut words, mut english) = (0, 0);
-        for word in line.split(|c: char| !c.is_ascii_alphabetic()) {
-            words += usize::from(!word.is_empty());
-            english += usize::from(common_in_english(word));
-        }
-        // A Chinese line often has a name in it.
-        if words > if chinese > 0 { 2 } else { 0 } {
-            self.latin_lines += 1;
-            self.words += words;
-            self.english += english;
-        }
+        self.moments += usize::from(chinese || latin);
+        self.chinese += usize::from(chinese);
+        self.translated += usize::from(chinese && translated);
     }
-}
-
-/// Words that English dialogue uses all the time and other languages rarely.
-fn common_in_english(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "the"
-            | "you"
-            | "to"
-            | "it"
-            | "and"
-            | "that"
-            | "what"
-            | "this"
-            | "he"
-            | "my"
-            | "your"
-            | "have"
-            | "don"
-            | "are"
-            | "be"
-            | "not"
-            | "know"
-            | "can"
-            | "with"
-            | "but"
-            | "there"
-            | "ll"
-            | "get"
-            | "just"
-            | "go"
-    )
 }
 
 const FIRST_HAN: usize = 0x3400;
@@ -276,25 +244,37 @@ mod tests {
         bytes.into_owned()
     }
 
+    /// One cue a second, with an empty line between cues.
+    fn timed(text: &str) -> Vec<(Range<u32>, &str)> {
+        let cues = (0..).step_by(1000).zip(text.split("\n\n"));
+        cues.map(|(start, cue)| (start..start + 900, cue)).collect()
+    }
+
     fn read(text: &str) -> Hint {
-        chinese(std::iter::once(text))
+        chinese(timed(text).iter().map(|(time, text)| (time, *text)))
+    }
+
+    fn writing(text: &str) -> Script {
+        script(timed(text).iter().map(|(time, text)| (time, *text)))
     }
 
     #[test]
     fn older_chinese_encodings_decode_to_the_same_text() {
-        // Read as GBK, a scene that repeats one name is full of one common character.
+        // Read as GBK, these are full of common characters too.
         let repeated = "陛下還沒有打電話來。\n「陛下。」\n是的，陛下。\n".repeat(9);
+        let court = "陛下。\n我懷疑他會參加。\n子爵也不參加嗎？\n他一心向善。\n我懂了。\n\
+            你打算怎麼辦？\n我頗有疑問。\n我們沒有子嗣。\n徹查此案。\n連夜審辦。\n你徹底辦妥了嗎？\n";
         for (text, encoding) in [
             (SIMPLIFIED, GB18030),
             (TRADITIONAL, GB18030),
             (TRADITIONAL, BIG5),
-            (&format!("{TRADITIONAL}\n{repeated}"), BIG5),
+            (&repeated, BIG5),
+            (court, BIG5),
         ] {
             let bytes = encode(encoding, text);
             let expected = Some((text.into(), Format::OldChinese));
             assert_eq!(decode(&bytes), expected, "{}", encoding.name());
         }
-        assert_eq!(decode(&encode(BIG5, &repeated)), None);
     }
 
     #[test]
@@ -315,11 +295,9 @@ mod tests {
     #[test]
     fn an_encoding_that_cannot_be_established_is_refused() {
         use encoding_rs::{EUC_JP, EUC_KR, SHIFT_JIS, WINDOWS_1251, WINDOWS_1252};
-        // Read as GBK, fourteen of these syllables are different everyday characters.
-        let korean = "그가 우리를 봤어요. 그는 혼자였고 몸이 아팠어요. 걸어서 소방서에 갔어요. \
-            그건 법이 아니에요. 청소를 돕고 싶어요. 겉으로는 괜찮아 보여요. 죄송합니다. 흔한 일이에요. \
-            내일 아침 여덟 시에 학교 앞에서 만나기로 했는데 아무도 나오지 않았습니다. \
-            선생님은 그 이야기를 듣고 깊이 생각하셨습니다. 여기서 기다려 주세요.";
+        // Read as GBK, many of these syllables are everyday characters.
+        let korean = "누가 봤어?\n우리 둘이 봤어.\n혼자였어?\n응, 혼자였어.\n몸은 어때?\n걸을 수 있어.\n\
+            청소는 끝났어?\n내가 할게.\n죄가 없잖아.\n법이 그래.\n왜 소리를 질러?\n이거 놔.\n";
         let japanese = "君の名前は何ですか。明日の朝、駅の前で会いましょう。誰も本当のことを知らない。\
             先生は昨日から学校に来ていません。この手紙を彼女に渡してください。";
         for (name, bytes) in [
@@ -331,6 +309,10 @@ mod tests {
             (
                 "quotes",
                 encode(WINDOWS_1252, "I don’t know what you’re talking about."),
+            ),
+            (
+                "one symbol",
+                encode(WINDOWS_1252, "It was -23 ºC last night."),
             ),
             ("Russian", encode(WINDOWS_1251, "Где ты был вчера вечером?")),
             ("Korean", encode(EUC_KR, korean)),
@@ -366,6 +348,7 @@ mod tests {
             (format!("{SIMPLIFIED}囧"), simplified),
             ("把门关上。".into(), Hint::Chinese),
             ("好的，我知道了，你先走，我自己去。".into(), Hint::Chinese),
+            ("好的，我知道了，你先走，我自己回来。".into(), Hint::Chinese),
             (format!("{SIMPLIFIED}{TRADITIONAL}"), Hint::Chinese),
             (
                 format!("{SIMPLIFIED}你說什麼？我們還沒準備。"),
@@ -378,7 +361,7 @@ mod tests {
             (
                 format!(
                     "{}你说什么？我们还没准备好。",
-                    "Close the door.\n".repeat(20)
+                    "Close the door.\n\n".repeat(20)
                 ),
                 Hint::Other,
             ),
@@ -389,72 +372,71 @@ mod tests {
     }
 
     #[test]
-    fn a_bilingual_text_has_an_english_line_for_most_chinese_ones() {
+    fn a_bilingual_text_shows_most_lines_with_an_english_translation() {
         let simplified = Hint::Tagged(Target::Simplified);
         let bilingual = Hint::Tagged(Target::Bilingual);
-        let chinese = [
-            "你听明白了吗？",
-            "不要再往前走了。",
-            "快点让开！",
-            "我马上回来。",
-        ];
-        let pairs = |lines: [&str; 4]| {
+        let chinese = ["你听明白了吗？", "不要再往前走了。", "快点让开！", "谁？"];
+        let pairs = |lines: [&str; 4], between: &str| {
             let pairs = chinese.iter().zip(lines);
-            pairs
-                .map(|(a, b)| format!("{a}\n{b}\n"))
-                .collect::<String>()
+            let cues: Vec<_> = pairs.map(|(a, b)| format!("{a}{between}{b}")).collect();
+            cues.join("\n\n")
         };
+        let english = [
+            "Do you understand?",
+            "Don't go any further.",
+            "Get back!",
+            "Who's there?",
+        ];
+        let spanish = ["¿Lo entiendes?", "No sigas.", "¡Quítate!", "¿Quién es?"];
+        let brief = ["Clear?", "Careful!", "Quiet!", "Thanks."];
+        let pinyin = ["Ni you shijian ma?", "Bie zou.", "Rang kai!", "Shei?"];
         for (text, expected) in [
+            (pairs(english, "\n"), bilingual),
+            (pairs(english, r"\N"), bilingual),
+            (pairs(english, " / "), bilingual),
+            (pairs(brief, "\n"), bilingual),
+            (pairs(english, "\n\n"), simplified),
+            (pairs(["Got it?", "", "", ""], "\n"), simplified),
+            (pairs(spanish, "\n"), simplified),
+            (pairs(pinyin, "\n"), simplified),
+            // Signs in an English text.
             (
-                pairs([
-                    "Do you understand?",
-                    "Don't go any further.",
-                    "Get back!",
-                    "I'll be back.",
-                ]),
-                bilingual,
+                format!("停\n\n{}", "Don't go any further.\n\n".repeat(8)),
+                Hint::Chinese,
             ),
-            (
-                pairs(["Got it?", "Stop.", "Move!", "Be right back."]),
-                bilingual,
-            ),
-            (pairs(["Got it?", "", "", ""]), simplified),
-            (
-                pairs([
-                    "¿Lo entiendes?",
-                    "No sigas adelante.",
-                    "¡Quítate!",
-                    "Ahora mismo vuelvo.",
-                ]),
-                simplified,
-            ),
-            (
-                pairs([
-                    "Ni ting mingbai le ma?",
-                    "Buyao zai wang qian zou le.",
-                    "Kuaidian rangkai!",
-                    "Wo mashang huilai.",
-                ]),
-                simplified,
-            ),
-            (
-                "快点！\nGet out of here before they find you!".into(),
-                bilingual,
-            ),
-            ("快点 Get out of here now".into(), bilingual),
             ("Tom，走。".into(), Hint::Chinese),
             // Mixing in a word or two is not a translation either.
             (
-                "你 get 到我的意思了吗？\n大家 go 吧，别等我了。\n我 just 想问问他们。".into(),
+                "你 get 到我的意思了吗？\n\n大家 go 吧，别等我了。\n\n我 just 想问问他们。".into(),
                 simplified,
             ),
             (
-                "我给你发 WhatsApp。\n他们都在用 FaceTime。\n你上网查 Google 吧。".into(),
+                "我给你发 WhatsApp。\n\n他们都在用 FaceTime。\n\n你上网查 Google 吧。".into(),
                 simplified,
             ),
         ] {
             assert_eq!(read(&text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn a_translation_can_have_an_entry_of_its_own() {
+        let bilingual = Hint::Tagged(Target::Bilingual);
+        let lines = [
+            "别过来，我们还没准备好。",
+            "Stay back. We are not ready yet.",
+        ];
+        let at = |second: Range<u32>| {
+            let times = [0..2000, second];
+            chinese(times.iter().zip(lines))
+        };
+        assert_eq!(at(0..2000), bilingual);
+        assert_eq!(at(400..2100), bilingual);
+        assert_eq!(at(1900..3900), Hint::Tagged(Target::Simplified));
+        // Scripts can list one language after the other.
+        let times = [4000..5000, 0..900, 4000..5000, 0..900];
+        let lines = ["谁在外面敲门？", "快点走开！", "Who's there?", "Get out!"];
+        assert_eq!(chinese(times.iter().zip(lines)), bilingual);
     }
 
     #[test]
@@ -469,10 +451,7 @@ mod tests {
             assert_eq!(read(&text), simplified, "{text}");
         }
         // The text after a shape counts, and the name of a font does not.
-        assert_eq!(
-            script([format!("{shape}大丈夫ですか").as_str()].into_iter()),
-            Script::Kana
-        );
+        assert_eq!(writing(&format!("{shape}大丈夫ですか")), Script::Kana);
         let font = format!(r"{{\fn{}}}", "方正綜藝簡體".repeat(10));
         let styled = format!("{font}{}", SIMPLIFIED.replace('\n', &format!("\n{font}")));
         let decoded = decode(&encode(GB18030, &styled)).map(|(text, _)| text == styled);
@@ -482,9 +461,11 @@ mod tests {
     #[test]
     fn japanese_lines_do_not_hide_the_chinese_ones() {
         let lyrics = "何を言っているの？\nまだ準備ができていない。";
-        let text = format!("{SIMPLIFIED}\n{lyrics}");
-        assert_eq!(script(std::iter::once(text.as_str())), Script::Kana);
-        assert_eq!(read(&text), Hint::Tagged(Target::Simplified));
+        for between in ["\n", r"\N"] {
+            let text = format!("{SIMPLIFIED}\n{lyrics}").replace('\n', between);
+            assert_eq!(writing(&text), Script::Kana);
+            assert_eq!(read(&text), Hint::Tagged(Target::Simplified));
+        }
         assert_eq!(
             read(&format!("{lyrics}\n{lyrics}\n大丈夫、了解")),
             Hint::Other

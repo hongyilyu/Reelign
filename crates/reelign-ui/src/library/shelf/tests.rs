@@ -652,25 +652,35 @@ fn another_form_of_chinese_reads_well_beside_other_languages_and_failures() {
         found: Target::Traditional,
         ready: true,
     });
-    let simplified = |mut item: Item, gaps| {
+    let fine = film(1, "Moon (2009)", Verdict::InSync);
+    let simplified = |verdict, gaps| {
+        let mut item = fine.clone();
         let results = &mut item.editions[0].results;
         results.push(Outcome {
             target: Target::Simplified,
-            verdict: only,
+            verdict,
             gaps,
             ..results[0].clone()
         });
         two_languages(vec![item])
     };
-    let fine = film(1, "Moon (2009)", Verdict::InSync);
-    let shelf = simplified(fine.clone(), vec![]);
-    let text = "Traditional Chinese instead";
-    assert_eq!(shelf.brief(&shelf.decisions[0]), text);
-    assert_eq!(status(&shelf.catalog.items[0]), text);
+    for (verdict, text) in [
+        (only, "Traditional Chinese instead"),
+        (Verdict::Review(Doubt::Script), "unclear kind of Chinese"),
+    ] {
+        let shelf = simplified(verdict, vec![]);
+        assert_eq!(shelf.brief(&shelf.decisions[0]), text);
+        assert_eq!(status(&shelf.catalog.items[0]), text);
+    }
+    let shelf = simplified(only, vec![]);
+    assert!(!shelf.needs_own_look(shelf.decisions[0].cases[0]));
+    // A failed search hides no file.
+    let gap = Gap::Search("SubDL is offline.".into());
+    let shelf = simplified(only, vec![gap]);
     assert!(!shelf.needs_own_look(shelf.decisions[0].cases[0]));
     // The unreadable file could be the right one, so nobody accepts this unseen.
     let gap = Gap::File("Cannot check Moon.chs.srt.".into());
-    let shelf = simplified(fine, vec![gap]);
+    let shelf = simplified(only, vec![gap]);
     assert!(shelf.needs_own_look(shelf.decisions[0].cases[0]));
 }
 

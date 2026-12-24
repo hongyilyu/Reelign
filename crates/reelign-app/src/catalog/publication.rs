@@ -39,9 +39,9 @@ pub enum Proposal {
     Conflict(usize),
     /// Already playable without a new file.
     InSync,
-    /// Copy the external candidate byte for byte.
+    /// Copy the text and times of the external candidate as UTF-8.
     Unchanged,
-    /// Copy the text of the external candidate, times included, as UTF-8.
+    /// The same, for a file in reach whose encoding is the only problem.
     Encoded,
     /// Change every cue by the same delay.
     Offset,

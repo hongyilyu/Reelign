@@ -314,7 +314,7 @@ impl Library {
                 if candidates.len() > 1 && fixes.is_some() {
                     content = content.child(file_choice(&inspection.files, candidates, shown, cx));
                 }
-                if let Some(file) = shown.and_then(|i| inspection.files.get(i)) {
+                if let Some(file) = self.shown(case) {
                     // The picture shows a shift, but not why a file without one needs a look.
                     let looks_fine = matches!(
                         case.problem,
@@ -326,7 +326,7 @@ impl Library {
                         .cues
                         .iter()
                         .all(|line| line.proposed.as_ref() == Some(&line.original));
-                    if file.downloaded() {
+                    if file.online {
                         content = content.child(soft(file.source.clone()).mt_2());
                     }
                     if looks_fine || matches!(file.proposal, Proposal::Conflict(_)) {
@@ -337,7 +337,7 @@ impl Library {
                             picture(file, &inspection.speech, shift)
                                 .when(fixes.is_some(), |lanes| lanes.child(self.handle(cx))),
                         )
-                        .when(!tight, |el| el.child(legend(file, shift)))
+                        .when(!tight, |el| el.child(legend(file, shift, fixes.is_some())))
                         .child(sample(file, shift));
                 }
             }
@@ -562,12 +562,19 @@ impl Library {
             }
             Problem::Result(_, verdict) => verdict,
         };
+        let other_form = matches!(verdict, Verdict::Review(Doubt::Only { .. }));
+        // The file plays already, or there is no file, so only its text is in question.
+        let text_only = matches!(
+            verdict,
+            Verdict::Review(Doubt::Script | Doubt::Only { ready: true, .. })
+        ) || other_form && self.shown(case).is_some_and(|file| file.online);
+        let recheck = text_only || other_form || unreadable || failed && !online;
         let retry = |row: Div| {
-            row.when(unreadable || failed && !online, |row| {
-                row.child(check(quiet("check-again", "Check again")))
-            })
-            .when(failed && online, |row| {
+            row.when(online && (failed || other_form), |row| {
                 row.child(search(quiet("search", label.clone())))
+            })
+            .when(recheck, |row| {
+                row.child(check(quiet("check-again", "Check again")))
             })
         };
         let savable = matches!(
@@ -575,12 +582,6 @@ impl Library {
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut)
         );
         if !savable {
-            let other_form = matches!(verdict, Verdict::Review(Doubt::Only { .. }));
-            // The file plays already, or there is no file, so only its text is in question.
-            let text_only = matches!(
-                verdict,
-                Verdict::Review(Doubt::Script | Doubt::Only { ready: true, .. })
-            ) || other_form && self.shelf.downloaded(case);
             let row = if text_only {
                 row.child(accept(primary(ANSWER, "Leave as is")))
             } else {
@@ -606,13 +607,6 @@ impl Library {
                 .child(open)
                 .child(leave("Leave as is"))
             };
-            if gaps.is_empty() && (text_only || other_form) {
-                return row
-                    .when(online && other_form, |row| {
-                        row.child(search(quiet("search", label)))
-                    })
-                    .child(check(quiet("check-again", "Check again")));
-            }
             return retry(row);
         }
         if self.workflow().is_none() {
@@ -667,6 +661,16 @@ impl Library {
         retry(row)
     }
 
+    /// The file whose lines are on screen.
+    fn shown(&self, case: Case) -> Option<&Preview> {
+        let evidence = self.evidence.as_ref()?;
+        let Loaded::Ready(inspection) = &evidence.state else {
+            return None;
+        };
+        let first = self.shelf.outcome(case)?.files.first().copied();
+        inspection.files.get(evidence.picked.or(first)?)
+    }
+
     fn disputed_candidate(&self, case: Case) -> Option<usize> {
         let Problem::Result(target, Verdict::Review(Doubt::Timing)) = case.problem else {
             return None;
@@ -706,7 +710,8 @@ impl Library {
                     format!("this saves {name}")
                 };
                 format!(
-                    "Your own {file} the name a player looks for, so {what} next to the video. Your files stay as they are."
+                    "Your own {file} the name a player looks for, so {what} next to the video. \
+                     If that name is taken too, it saves to Reelign’s exports folder. Your files stay as they are."
                 )
             }
             (Save::Alternate, _) => {
@@ -793,7 +798,7 @@ impl Library {
         {
             content = content
                 .child(picture(file, &inspection.speech, 0))
-                .child(legend(file, 0));
+                .child(legend(file, 0, true));
         }
         let wanted = item.editions.iter().filter(|e| e.wanted());
         let editions: Vec<_> = wanted.map(|e| e.id).collect();

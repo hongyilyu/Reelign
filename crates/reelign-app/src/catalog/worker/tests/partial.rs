@@ -86,12 +86,21 @@ fn keeping(
     report: Report,
     kept: &BTreeMap<Target, Vec<Gap>>,
 ) -> Result<Checked, String> {
+    summary(files, targets, report, kept)?.evidence
+}
+
+pub(super) fn summary(
+    files: Vec<Candidate>,
+    targets: &[Target],
+    report: Report,
+    kept: &BTreeMap<Target, Vec<Gap>>,
+) -> Result<super::super::Report, String> {
     let mut batch = Comparison::empty(VIDEO.into());
     batch.candidates = files;
     batch.report = report;
     let lookup = Lookup::from_title("Film (2025)", None);
     let audio = "audio".into();
-    summarize(batch, audio, targets, vec![], lookup.as_ref(), kept)?.evidence
+    summarize(batch, audio, targets, vec![], lookup.as_ref(), kept)
 }
 
 pub(super) fn failed(searches: &[(Source, &str)]) -> Report {

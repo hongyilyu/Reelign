@@ -13,7 +13,7 @@ use super::{
     series::Series,
     targets::{Reading, Target},
 };
-use crate::text::{Script, script};
+use crate::text::{Script, Timed, script};
 
 /// Catalog operations. Only explicit publication commands can modify sidecars.
 #[derive(Debug)]
@@ -467,6 +467,9 @@ impl Inspection {
 pub struct Preview {
     /// File or embedded stream identifier.
     pub source: String,
+    /// The text came from a provider, and no file holds it yet.
+    #[serde(default)]
+    pub online: bool,
     /// Language and timing evidence, or an error.
     pub detail: String,
     /// The only operation supported by this candidate.
@@ -494,12 +497,17 @@ pub struct Line {
 
 impl Preview {
     pub(super) fn script(&self) -> Script {
-        script(self.cues.iter().map(|line| line.text.as_str()))
+        script(self.timed())
     }
 
     pub(super) fn reading(&self, video: &Path) -> Reading {
-        let cues = self.cues.iter().map(|line| line.text.as_str());
-        Reading::new(self.origin.hint(video), cues)
+        Reading::new(self.origin.hint(video), self.timed())
+    }
+
+    fn timed(&self) -> impl Iterator<Item = Timed<'_>> + Clone {
+        self.cues
+            .iter()
+            .map(|line| (&line.original, line.text.as_str()))
     }
 
     /// The single change this candidate needs, if the check found one it can save.
