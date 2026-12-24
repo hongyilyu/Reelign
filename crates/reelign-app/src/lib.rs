@@ -32,8 +32,8 @@ use tokio::{
 
 pub use catalog::{
     AiTiming, Approval, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection,
-    Item, Line, Needs, Outcome, Preview, Problem, Proposal, Publication, Question, Save, SaveState,
-    Series, Shared, Target, Untimed, Verdict,
+    Item, Line, Needs, Outcome, Place, Preview, Problem, Proposal, Publication, Question, Save,
+    SaveState, Series, Shared, Target, Untimed, Verdict,
 };
 pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
 pub use reelign_core::{

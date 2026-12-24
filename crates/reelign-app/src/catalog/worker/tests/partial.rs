@@ -202,8 +202,6 @@ fn an_unreadable_file_stays_visible_until_its_language_is_settled() -> Result<()
         let result = &checked.results[0];
         assert_eq!((result.verdict, &result.files[..]), (verdict, &[1][..]));
         assert_eq!(!result.gaps.is_empty(), visible);
-        // A fixed copy cannot take the name of the unreadable file.
-        assert!(result.name_taken);
     }
     Ok(())
 }

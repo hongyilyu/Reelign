@@ -20,7 +20,7 @@ use tokio::{
 
 use super::{
     AiTiming, Doubt, Edition, Gap, Outcome, Preview, Proposal, Target, Untimed, Verdict, inputs,
-    publication::{Provenance, Revision, STALE, read_checked},
+    publication::{Provenance, Revision, STALE, note_names, read_checked},
     targets::Hint,
     verdict::{assign_languages, other_form},
     worker::{self, beside_video, read_inputs},
@@ -546,6 +546,10 @@ impl Lane {
         let json = serde_json::to_vec(&previews)?;
         revision.pin_downloads(&previews, &json, lookup.as_ref(), plex_edition.as_deref())?;
         let error = unanswered.then_some(UNUSABLE);
+        // The check can be hours old by now.
+        let results = note_names(id, root, video, results).await;
+        let results =
+            results.map_err(|error| format!("Cannot read or store the timing ({error})."))?;
         store(film, &results, &json, &revision, error).await
     }
 
@@ -692,7 +696,9 @@ fn settle(
         };
         result.files = vec![file];
         result.downloaded = preview.downloaded();
-        result.guess = guess || unclear && result.verdict != Verdict::Review(Doubt::Script);
+        result.guess = guess
+            || unclear && result.verdict != Verdict::Review(Doubt::Script)
+            || matches!(result.verdict, Verdict::Fix(_)) && preview.unproven(video, result.target);
         // Files that could not be read no longer matter. A failed search still can.
         result.gaps.retain(Gap::is_search);
         result.detail = format!("AI matched the lines to the speech · {}", preview.source);

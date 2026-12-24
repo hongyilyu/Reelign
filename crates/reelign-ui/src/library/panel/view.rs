@@ -6,7 +6,7 @@ use gpui::{
 };
 use reelign_app::{
     AiTiming, Change, Command, Doubt, Edition, Fix, Gap, Item, Outcome, Preview, Problem, Proposal,
-    Save, SavePreference, SaveState, Shared, Target, Verdict,
+    SaveState, Shared, Target, Verdict,
 };
 
 use super::{
@@ -97,28 +97,13 @@ impl Library {
         let mut exported = None;
         let text = match answer {
             Answer::Saved(saved) => {
-                let copies = || {
-                    let copy = |&(id, copy): &(i64, i64)| Some((id, self.copy(id, copy)?));
-                    saved.iter().filter_map(copy)
-                };
-                let mut exports = copies().filter(|(_, c)| c.state == SaveState::Exported);
+                let copy = |&(id, copy): &(i64, i64)| Some((id, self.copy(id, copy)?));
+                let copies: Vec<_> = saved.iter().filter_map(copy).collect();
+                let mut exports = copies
+                    .iter()
+                    .filter(|(_, c)| c.state == SaveState::Exported);
                 exported = exports.next().map(|(_, copy)| copy.path.clone());
-                let away = usize::from(exported.is_some()) + exports.count();
-                let files = copies().map(|(id, _)| id).collect();
-                let mut text = format!("Saved {}.", self.shelf.names(&files));
-                if copies().any(|(_, copy)| copy.needs_refresh) {
-                    text.push_str(" Plex refresh pending. Retry from the saved copy.");
-                }
-                match away {
-                    0 => {}
-                    n if n == copies().count() => {
-                        text.push_str(" Saved in Reelign’s exports folder.");
-                    }
-                    n => {
-                        text.push_str(&format!(" {} went to Reelign’s exports folder.", number(n)))
-                    }
-                }
-                text
+                self.shelf.saved(&copies)
             }
             Answer::Left(left) => {
                 let files = left.iter().map(|q| q.edition).collect();
@@ -292,7 +277,7 @@ impl Library {
             let doubt = if case.problem.target().is_some_and(Target::chinese) {
                 "The text doesn’t show which kind of Chinese it is. Read the lines first."
             } else {
-                "The file could be in another of your languages. Read the lines first."
+                "The file name doesn’t show the language. Read the lines first."
             };
             content = content.child(soft(doubt).mt_2());
         } else if matches!(case.problem, Problem::Result(_, Verdict::Missing)) {
@@ -358,7 +343,13 @@ impl Library {
             self.shelf.topic(case),
             Topic::Ask { .. } | Topic::Missing { .. }
         );
-        let destination = fixes.as_ref().and_then(|f| self.destination(case, f));
+        let destination = fixes
+            .as_ref()
+            .zip(self.workflow())
+            .map(|(fixes, workflow)| {
+                let (_, fix) = fixes[0];
+                (self.shelf).destination(case, fix.save, fixes.len() > 1, workflow.destination)
+            });
         let controls = div()
             .when(self.adjusting(), |el| el.child(self.adjustment(cx)))
             .child(self.buttons(decision, case, fixes, cx))
@@ -695,59 +686,6 @@ impl Library {
             .then_some(index)
     }
 
-    /// Where the fix will go. The original always stays as it is.
-    fn destination(&self, case: Case, fixes: &[(i64, Fix)]) -> Option<String> {
-        let (_, fix) = fixes.first()?;
-        let many = fixes.len() > 1;
-        let destination = self.workflow()?.destination;
-        let (file, copy) = if many {
-            ("files already have", "copies go")
-        } else {
-            ("file already has", "copy goes")
-        };
-        Some(match (fix.save, case.problem) {
-            (_, Problem::Result(_, Verdict::Review(Doubt::Cut))) => {
-                "Check the lines around each cut first. The copy goes to Reelign’s exports folder."
-                    .into()
-            }
-            (Save::Alternate, _) if destination != SavePreference::Alternate => {
-                let path = fix.target.alternate_path(&self.shelf.edition(case).path);
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                let what = if many {
-                    "each copy gets another name".into()
-                } else {
-                    format!("this saves {name}")
-                };
-                format!(
-                    "Your own {file} the name a player looks for, so {what} next to the video. \
-                     A copy whose name is taken too goes to Reelign’s exports folder. Your files stay as they are."
-                )
-            }
-            (Save::Alternate, _) => {
-                "Keeps an alternate beside the subtitle or, for downloads, the video. \
-                 An occupied name sends the copy to exports."
-                    .into()
-            }
-            (Save::Export, _) if destination == SavePreference::Export => {
-                "Saves to Reelign’s exports folder as selected in Settings.".into()
-            }
-            (Save::Export, _) => format!(
-                "Your own {file} the name a player looks for, so the fixed {copy} to Reelign’s exports folder."
-            ),
-            _ if destination == SavePreference::Replace =>
-                "Saves a new file. To replace a saved copy with a backup, review it in the inspector.".into(),
-            _ if many => "Saves a new file next to each video. Your files stay as they are.".into(),
-            _ => format!(
-                "Saves {} next to the video. Your files stay as they are.",
-                fix.target
-                    .sidecar_path(&self.shelf.edition(case).path)
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            ),
-        })
-    }
-
     /// A title with nothing left to decide.
     fn settled(&self, item: &Item, edition: &Edition, cx: &Context<Self>) -> (Div, Div) {
         let state = mark(item);
@@ -942,7 +880,7 @@ fn sentence_case(text: &str) -> String {
 
 fn guess_note(result: &Outcome) -> String {
     let language = result.target.label();
-    format!("The file for {language} could be in another of your languages.")
+    format!("The file for {language} may be in another language.")
 }
 
 fn file_name(edition: &Edition) -> String {

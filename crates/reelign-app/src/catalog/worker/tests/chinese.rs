@@ -18,6 +18,18 @@ const BOTH: &str = "你说什么？我们还没准备好。\nWhat did you say? W
 const UNCLEAR: &str = "你好。";
 const JAPANESE: &str = "東京都知事選挙に立候補する。";
 const DUAL: &str = "何を言っているの？\n你说什么？\nまだ準備ができていない。\n我们还没准备好。";
+const ENGLISH_TALK: &str = "Where were you last night? I waited for hours. You could have called me. I was at \
+    the hospital with my brother. What happened to him? He fell off his bike. Is he all \
+    right? Yes, they are keeping him until Friday. We should go and see him. I don't \
+    think he";
+const SPANISH_TALK: &str = "¿Dónde estabas anoche? Te esperé durante horas. Podías haberme llamado. Estaba en el \
+    hospital con mi hermano. ¿Qué le ha pasado? Se cayó de la bicicleta. ¿Está bien? Sí, \
+    lo tendrán allí hasta el viernes. Deberíamos ir a verlo. No creo que quiera visitas. \
+    Venga, vámonos de aquí. ¿Tienes las llaves? Están";
+const RUSSIAN_TALK: &str = "Где ты был вчера вечером? Я ждала тебя несколько часов. \
+    Ты мог мне позвонить. \
+    Я был в больнице с братом. \
+    Что с ним случилось? Он упал с велосипеда. С ним всё в порядке? Да, его оставят там до пятницы. Надо его навестить. Не думаю, что он хочет гостей. Пойдём отсюда. У тебя есть ключи?";
 const STATIONS: &str = "東京駅南口\n東京で降ります。\n東京電車乗場\n電車が遅れます。";
 
 fn written(suffix: &str, alignment: Alignment, text: &str) -> Candidate {
@@ -120,6 +132,174 @@ fn other_languages_still_go_by_the_name() -> Result<(), String> {
         )?;
         assert_eq!(verdicts(&checked), [expected], "{suffix} {target:?} {text}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_name_without_a_language_leaves_it_to_the_text_or_the_reader() -> Result<(), String> {
+    const SHORT: &str = "Cierra la puerta.";
+    for (suffix, text, alignment, targets, expected, guess) in [
+        ("YYeTs.srt", SIMPLIFIED, LATE, &[Simplified][..], FIX, false),
+        (
+            "YYeTs.srt",
+            SIMPLIFIED,
+            LATE,
+            &[PreferSimplified],
+            FIX,
+            false,
+        ),
+        ("YYeTs.srt", SIMPLIFIED, FITS, &[Simplified], InSync, false),
+        (
+            "YYeTs.srt",
+            TRADITIONAL,
+            LATE,
+            &[Simplified],
+            unready(Traditional),
+            false,
+        ),
+        ("YYeTs.srt", UNCLEAR, LATE, &[Simplified], FIX, true),
+        ("YYeTs.srt", JAPANESE, LATE, &[Japanese], FIX, false),
+        ("YYeTs.srt", ENGLISH_TALK, LATE, &[English], FIX, false),
+        (
+            "YYeTs.srt",
+            ENGLISH_TALK,
+            LATE,
+            &[English, Spanish],
+            FIX,
+            false,
+        ),
+        (
+            "YYeTs.srt",
+            SPANISH_TALK,
+            LATE,
+            &[Spanish, English],
+            FIX,
+            false,
+        ),
+        // It is clear that this is not English, but one that plays already stays as it was.
+        ("YYeTs.srt", SPANISH_TALK, LATE, &[English], Missing, false),
+        ("YYeTs.srt", SPANISH_TALK, FITS, &[English], InSync, false),
+        (
+            "YYeTs.srt",
+            SPANISH_TALK,
+            FITS,
+            &[Spanish, English],
+            InSync,
+            false,
+        ),
+        ("YYeTs.srt", RUSSIAN_TALK, LATE, &[English], Missing, false),
+        ("YYeTs.srt", RUSSIAN_TALK, FITS, &[English], InSync, false),
+        ("srt", RUSSIAN_TALK, LATE, &[English], Missing, false),
+        ("YYeTs.srt", SHORT, LATE, &[English], FIX, true),
+        ("YYeTs.srt", SHORT, FITS, &[English], InSync, false),
+        // The name of the video alone was always enough.
+        ("srt", SHORT, LATE, &[English], FIX, false),
+        (
+            "YYeTs.forced.srt",
+            ENGLISH_TALK,
+            LATE,
+            &[English],
+            Missing,
+            false,
+        ),
+        (
+            "en-ja.srt",
+            ENGLISH_TALK,
+            LATE,
+            &[English],
+            Verdict::Review(Doubt::ReadOnly),
+            false,
+        ),
+    ] {
+        let files = vec![written(suffix, alignment, text)];
+        let checked = check(files, targets, Report::default())?;
+        let result = &checked.results[0];
+        let name = format!("{suffix} {targets:?} {text}");
+        assert_eq!((result.verdict, result.guess), (expected, guess), "{name}");
+        assert!(checked.results[1..].iter().all(|r| r.verdict == Missing));
+    }
+    let files = vec![written("YYeTs.srt", FITS, SPANISH_TALK)];
+    let checked = check(files, &[English, Spanish], Report::default())?;
+    assert_eq!(verdicts(&checked), [Missing, InSync]);
+    let files = vec![written("YYeTs.srt", LATE, RUSSIAN_TALK)];
+    let checked = check(files, &[English], Report::default())?;
+    assert!(checked.previews[0].detail.starts_with("Other language"));
+    let files = vec![written("YYeTs.srt", LATE, SPANISH_TALK)];
+    let checked = check(files, &[English, Spanish], Report::default())?;
+    let languages = checked.previews[0].languages(Path::new(VIDEO), &[English, Spanish]);
+    assert_eq!(languages, [(Spanish, true)]);
+    Ok(())
+}
+
+#[test]
+fn a_clear_text_counts_beside_a_file_with_the_language_in_its_name() -> Result<(), String> {
+    let doubtful = || {
+        let mut file = written("en.srt", FITS, ENGLISH_TALK);
+        if let Ok(a) = &mut file.result {
+            a.timing = Err(crate::ReviewReason::SpeechMismatch);
+        }
+        file
+    };
+    let late = || written("en.srt", Alignment::Offset(-900), ENGLISH_TALK);
+    let group = |text| written("YYeTs.srt", LATE, text);
+    let fitting = || written("YYeTs.srt", FITS, ENGLISH_TALK);
+    let earlier = Verdict::Fix(Change::Shift(-900));
+    let doubt = Verdict::Review(Doubt::Timing);
+    for (labeled, other, expected, files) in [
+        (doubtful(), group(ENGLISH_TALK), FIX, [1]),
+        (doubtful(), group(SPANISH_TALK), doubt, [0]),
+        (doubtful(), group("Yes."), doubt, [0]),
+        // The name settles which of two fixes is meant.
+        (late(), group(ENGLISH_TALK), earlier, [0]),
+        // Its text says more than a name without a language and a text that shows none.
+        (written("srt", LATE, "Yes."), group(ENGLISH_TALK), FIX, [1]),
+        // One that plays already needs nothing.
+        (
+            group(ENGLISH_TALK),
+            written("srt", FITS, "Yes."),
+            InSync,
+            [1],
+        ),
+        (group(ENGLISH_TALK), fitting(), InSync, [1]),
+        // Unless it is clearly in another language.
+        (
+            group(ENGLISH_TALK),
+            written("srt", FITS, SPANISH_TALK),
+            FIX,
+            [0],
+        ),
+        (
+            group(ENGLISH_TALK),
+            written("srt", FITS, RUSSIAN_TALK),
+            FIX,
+            [0],
+        ),
+        (
+            group("Yes."),
+            written("srt", FITS, SPANISH_TALK),
+            InSync,
+            [1],
+        ),
+        // But a player shows the one with the language in its name.
+        (late(), fitting(), earlier, [0]),
+    ] {
+        let checked = check(vec![labeled, other], &[English], Report::default())?;
+        assert_eq!(verdicts(&checked), [expected]);
+        assert_eq!(checked.results[0].files, files);
+    }
+    // The unclear one could still be in the other language.
+    let files = vec![fitting(), written("srt", LATE, "Yes.")];
+    let checked = check(files, &[English, French], Report::default())?;
+    assert_eq!(verdicts(&checked), [InSync, FIX]);
+    assert!(checked.results[1].guess);
+    // To pick one of these, the reader has to see the lines.
+    let files = vec![
+        written("YYeTs.srt", LATE, "Yes."),
+        written("WiKi.srt", LATE, "No."),
+    ];
+    let result = &check(files, &[English], Report::default())?.results[0];
+    assert_eq!(result.verdict, Verdict::Review(Doubt::Choice));
+    assert!(result.guess);
     Ok(())
 }
 
@@ -357,7 +537,7 @@ async fn another_form_of_chinese_leaves_the_search_open() -> Result<(), Error> {
                 target: Simplified,
                 verdict,
                 files: vec![],
-                name_taken: false,
+                taken: [false; 2],
                 downloaded: false,
                 gaps: vec![],
                 guess: false,

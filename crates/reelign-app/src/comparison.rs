@@ -511,8 +511,7 @@ impl Comparison {
                     }
                     Origin::File => {
                         hint(&self.reference, &c.path) == incoming
-                            && (a.script.is_some()
-                                || local_name(&self.reference, &c.path, incoming))
+                            && (a.script.is_some() || local_name(&self.reference, &c.path))
                     }
                     Origin::Embedded(_) => {
                         a.alignment() == Alignment::Unchanged

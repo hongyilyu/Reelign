@@ -9,8 +9,8 @@ use std::{
 };
 
 use rustix::fs::{
-    AtFlags, Mode, OFlags, RenameFlags, XattrFlags, fgetxattr, fsetxattr, openat, renameat_with,
-    unlinkat,
+    Access, AtFlags, Mode, OFlags, RenameFlags, XattrFlags, fgetxattr, fsetxattr, openat,
+    renameat_with, unlinkat,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -263,6 +263,16 @@ pub(super) fn check_video_name(
         }
     }
     Ok(())
+}
+
+/// Whether anything has this name, such as a file, a link or a folder.
+pub(super) fn exists(path: &Path) -> bool {
+    !fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether nothing can be written to this folder.
+pub(super) fn closed(folder: &Path) -> bool {
+    rustix::fs::access(folder, Access::WRITE_OK).is_err()
 }
 
 pub(super) struct Directory(File);

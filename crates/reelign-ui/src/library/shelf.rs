@@ -1,9 +1,12 @@
 //! What the library looks like to the user: rows of titles and the decisions they need.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    mem::discriminant,
+};
 
 use reelign_app::{
-    AiTiming, Catalog, Change, Doubt, Edition, EditionState, Fix, Gap, Item, Needs, Outcome,
+    AiTiming, Catalog, Change, Doubt, Edition, EditionState, Fix, Gap, Item, Needs, Outcome, Place,
     Problem, Save, SaveState, Target, Verdict,
 };
 
@@ -341,7 +344,7 @@ impl Shelf {
                 Problem::Result(y, two),
             ) => (x, one) == (y, two) && !self.needs_own_look(a) && !self.needs_own_look(b),
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
-                let same = |case| self.outcome(case).map(|o| (o.name_taken, o.ai));
+                let same = |case| (discriminant(&self.place(case)), self.by_ai(case));
                 x == y
                     && !self.needs_own_look(a)
                     && !self.needs_own_look(b)
@@ -388,6 +391,12 @@ impl Shelf {
             .is_some_and(|o| o.guess || o.downloaded && !compared(o) || unasked(o))
     }
 
+    /// Where a copy for this case goes.
+    pub fn place(&self, case: Case) -> Place {
+        let target = case.problem.target();
+        target.map_or(Place::Exports, |target| self.edition(case).place(target))
+    }
+
     pub fn by_ai(&self, case: Case) -> bool {
         self.outcome(case).is_some_and(|o| o.ai)
     }
@@ -416,7 +425,7 @@ impl Shelf {
             Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Topic::Look,
             // A guess needs a look of its own. The other files need not wait for it.
             Problem::Result(_, Verdict::Fix(_))
-                if self.by_ai(case) && self.needs_own_look(case) =>
+                if self.outcome(case).is_some_and(|result| result.guess) =>
             {
                 Topic::Look
             }
@@ -595,7 +604,7 @@ impl Shelf {
                     "The download needs a file for playback. Check the text and timing before copying.".into()
                 }
                 Verdict::Fix(Change::Copy) => {
-                    "The subtitle is stored separately. Check it before copying without a shift.".into()
+                    "Players may not find this subtitle. Check it before copying without a shift.".into()
                 }
                 Verdict::Fix(Change::Encode) => {
                     "The timing fits, but some players can’t read this text format. A new copy fixes that."
@@ -675,11 +684,11 @@ impl Shelf {
         let edition = self.edition(case);
         let outcome = edition.outcome(target)?;
         let save = match verdict {
-            Verdict::Fix(_) | Verdict::Review(Doubt::Choice) if !outcome.name_taken => {
+            Verdict::Fix(_) | Verdict::Review(Doubt::Choice)
+                if self.place(case) != Place::Exports =>
+            {
                 Save::BesideVideo
             }
-            // Players would keep showing the file that holds the name.
-            Verdict::Fix(Change::Encode) => Save::Alternate,
             Verdict::Fix(_) | Verdict::Review(Doubt::Choice | Doubt::Cut) => Save::Export,
             _ => return None,
         };
@@ -872,4 +881,4 @@ pub(super) fn open_search(item: &Item) -> Option<(&Edition, &Outcome)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -72,7 +72,7 @@ pub struct Approval {
 /// Reviewer choice for the selected candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Save {
-    /// Only install a new file next to the video.
+    /// Only install a new file next to the video, under a second name if the usual one is taken.
     BesideVideo,
     /// Save under a distinct name beside the local source, or the video for a download.
     Alternate,
@@ -431,6 +431,27 @@ impl Plan {
         Ok(Some(old))
     }
 
+    /// The first free name beside the video, unless a copy for this language is there already.
+    async fn beside(&self, target: &str, paths: [PathBuf; 2]) -> Result<PathBuf, Error> {
+        let id = self.approval.id;
+        let saved = db::query!(
+            "SELECT destination FROM publications WHERE edition_id={id} AND target={target}
+            AND local=0 AND state IN ('saved','unverified') ORDER BY id DESC"
+        )
+        .select()
+        .await?;
+        for row in saved {
+            let copy = path(row.try_get("destination")?);
+            if paths.contains(&copy) {
+                return Ok(copy);
+            }
+        }
+        let [usual, second] = paths;
+        let taken = files::exists(&usual)
+            || files::check_video_name(&self.root, &self.video, &usual).is_err();
+        Ok(if taken { second } else { usual })
+    }
+
     async fn intent(&self, save: Save, detail: Option<String>) -> Result<Record, Error> {
         let Approval { id, generation, .. } = self.approval;
         let target = serde_json::to_string(&self.target)?;
@@ -443,20 +464,24 @@ impl Plan {
             self.target
                 .sidecar_path(&folder.join(export_name(&self.video, &token)))
         } else {
-            let primary = self.target.sidecar_path(&self.video);
+            let paths = self.target.copy_paths(&self.video);
             let alternate = self.source.alternate_path(&self.video, self.target);
             match save {
                 Save::Alternate => alternate,
                 Save::Replace(prior) => {
                     let old = Record::get(prior).await?;
-                    if old.path() != primary && old.path() != alternate {
+                    if !paths
+                        .iter()
+                        .chain([&alternate])
+                        .any(|path| path == old.path())
+                    {
                         return Err(Error::Invalid(
                             "Review the destination again before replacing this copy.",
                         ));
                     }
                     old.path().to_owned()
                 }
-                _ => primary,
+                _ => self.beside(&target, paths).await?,
             }
         };
         let destination = output.as_os_str().as_bytes();
@@ -575,6 +600,66 @@ async fn attempt(plan: &Plan, record: &mut Record) -> Result<(), Error> {
             record.blocked(&error.to_string()).await?;
         }
         return Err(error);
+    }
+    Ok(())
+}
+
+/// Note which names beside the video the copy for each result could not have.
+pub(super) async fn note_names(
+    id: i64,
+    root: PathBuf,
+    video: PathBuf,
+    mut results: Vec<super::Outcome>,
+) -> Result<Vec<super::Outcome>, Error> {
+    let mut own = vec![];
+    for row in db::query!(
+        "SELECT destination FROM publications WHERE edition_id={id} AND local=0
+        AND state IN ('writing','undoing','saved','unverified')"
+    )
+    .select()
+    .await?
+    {
+        own.push(path(row.try_get("destination")?));
+    }
+    let noted = tokio::task::spawn_blocking(move || {
+        let closed = video.parent().is_none_or(files::closed);
+        for result in &mut results {
+            let taken = |path: PathBuf| {
+                closed
+                    // Undo frees the name of an own copy. Until then the catalog knows about it.
+                    || files::exists(&path) && !own.contains(&path)
+                    || files::check_video_name(&root, &video, &path).is_err()
+            };
+            result.taken = result.target.copy_paths(&video).map(taken);
+        }
+        results
+    });
+    Ok(noted.await.map_err(io::Error::other)?)
+}
+
+/// A promised name can be gone by the time of a scan. A second video may claim it now.
+pub(super) async fn refresh_names(root_id: i64, root: &Path) -> Result<(), Error> {
+    for row in db::query!(
+        "SELECT id, path, generation, results FROM editions
+        WHERE root_id = {root_id} AND unavailable = 0 AND state = 'done'
+        AND EXISTS (SELECT 1 FROM json_each(results)
+            WHERE value ->> '$.verdict.Fix' IS NOT NULL OR value ->> '$.verdict.Review' = 'Choice')"
+    )
+    .select()
+    .await?
+    {
+        let (id, generation) = (row.try_get("id")?, row.try_get::<i64>("generation")?);
+        let video = path(row.try_get("path")?);
+        let results = serde_json::from_str(&row.try_get::<String>("results")?)?;
+        let results = note_names(id, root.to_owned(), video, results).await?;
+        let results = serde_json::to_string(&results)?;
+        // A check that began meanwhile has another generation.
+        db::query!(
+            "UPDATE editions SET results = {results}
+            WHERE id = {id} AND generation = {generation}"
+        )
+        .update()
+        .await?;
     }
     Ok(())
 }

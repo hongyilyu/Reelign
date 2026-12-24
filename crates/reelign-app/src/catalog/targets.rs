@@ -2,7 +2,7 @@ use std::{ffi::OsStr, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::text::{Timed, chinese};
+use crate::text::{Timed, chinese, language};
 
 /// Independent subtitle requests. A tag in a file name is a hint, never proof of its language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -140,22 +140,25 @@ impl Hint {
 }
 
 /// What a file's name and its text say about the language. Characters tell the forms of
-/// Chinese apart, so a request for Chinese goes by the text. Any other goes by the name.
+/// Chinese apart, so a request for Chinese goes by the text. Any other goes by the name, or
+/// by the text if the name has no language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reading {
     pub name: Hint,
-    /// `Hint::Other` if the text is not Chinese.
+    /// The form of Chinese, or `Hint::Other` if it is not Chinese. For a name without a
+    /// language it can also be another language, or unknown.
     pub text: Hint,
     /// The check read this file but could not settle its timing.
     pub untimed: bool,
 }
 
 impl Reading {
-    pub fn new<'a>(name: Hint, cues: impl Iterator<Item = Timed<'a>>) -> Self {
+    pub fn new<'a>(name: Hint, cues: impl Iterator<Item = Timed<'a>> + Clone) -> Self {
         // A file named in another language only answers for Chinese if it has both.
-        let text = match chinese(cues) {
+        let text = match chinese(cues.clone()) {
             _ if name == Hint::Forced => Hint::Other,
             text @ Hint::Tagged(Target::Bilingual) => text,
+            Hint::Other if name == Hint::Unknown => language(cues),
             text if name.chinese() || name == Hint::Unknown => text,
             _ => Hint::Other,
         };
@@ -169,7 +172,9 @@ impl Reading {
     /// The part that decides about this request.
     pub fn hint(&self, target: Target) -> Hint {
         match self.text {
+            text if self.name == Hint::Unknown && text != Hint::Unknown && !text.chinese() => text,
             _ if !target.chinese() => self.name,
+            Hint::Unknown => Hint::Other,
             // Only its form is unclear. It has no translation.
             Hint::Chinese if target == Target::Bilingual => Hint::Other,
             text => text,
@@ -181,7 +186,7 @@ impl Reading {
     }
 
     pub fn label(&self) -> &'static str {
-        if self.text.chinese() || self.name.chinese() {
+        if self.text.chinese() || self.name.chinese() || self.name == Hint::Unknown {
             self.text.label()
         } else {
             self.name.label()
@@ -304,40 +309,50 @@ pub(crate) fn download_language(path: &Path, language: &str) -> Option<Hint> {
     }
 }
 
-/// Reject conflicting local names. Only an exact stem may lack a language tag.
-pub(crate) fn local_name(video: &Path, source: &Path, hint: Hint) -> bool {
-    if !source
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("srt"))
-    {
-        return false;
-    }
-    let Some(name) = source.file_stem().and_then(OsStr::to_str) else {
-        return false;
-    };
-    let stem = video
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    let name = name.to_lowercase();
-    let suffix = name.strip_prefix(&stem.to_lowercase()).unwrap_or(&name);
-    // tr-DE describes a region. It does not establish a German track.
-    (hint != Hint::Unknown || suffix.is_empty())
-        && !tag_parts(suffix).any(|part| {
-            language_tag(part) == Hint::Other || matches!(part.parse::<u16>(), Ok(1888..=2099))
+/// Reject conflicting local names. If a name has no language, the text or the reader decides.
+pub(crate) fn local_name(video: &Path, source: &Path) -> bool {
+    let srt = |ext: &OsStr| ext.eq_ignore_ascii_case("srt");
+    let suffix = suffix(video, source);
+    let parts: Vec<_> = tag_parts(&suffix).collect();
+    // Words before the episode number are the title.
+    let start = parts.iter().rposition(|part| episode_tag(part));
+    let unclear = language_hint(&suffix) == Hint::Unknown;
+    source.extension().is_some_and(srt)
+        && !parts[start.map_or(0, |i| i + 1)..].iter().any(|part| {
+            let year = matches!(part.parse::<u16>(), Ok(1888..=2099));
+            match language_tag(part) {
+                // tr-DE describes a region. It does not establish a German track.
+                Hint::Other => true,
+                Hint::Tagged(_) | Hint::Chinese => unclear,
+                _ => year,
+            }
         })
 }
 
-pub(crate) fn hint(video: &Path, path: &Path) -> Hint {
+/// What a file adds to the name of its video, or its whole name if it starts differently.
+fn suffix(video: &Path, path: &Path) -> String {
     let stem = |p: &Path| {
-        p.file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
+        let stem = p.file_stem().unwrap_or_default();
+        stem.to_string_lossy().to_lowercase()
     };
     let name = stem(path);
-    let video = stem(video);
-    language_hint(name.strip_prefix(&video).unwrap_or(&name))
+    match name.strip_prefix(&stem(video)) {
+        Some(rest) => rest.to_owned(),
+        None => name,
+    }
+}
+
+pub(crate) fn same_name(video: &Path, path: &Path) -> bool {
+    suffix(video, path).is_empty()
+}
+
+pub(crate) fn hint(video: &Path, path: &Path) -> Hint {
+    language_hint(&suffix(video, path))
+}
+
+fn episode_tag(part: &str) -> bool {
+    let numbers = part.strip_prefix('s').and_then(|tag| tag.split_once('e'));
+    numbers.is_some_and(|(s, e)| s.parse::<u16>().is_ok() && e.parse::<u16>().is_ok())
 }
 
 // A region modifies the preceding language. For instance, en-IN is English
@@ -385,11 +400,7 @@ pub(crate) fn language_hint(suffix: &str) -> Hint {
     let mut other = false;
     for part in tag_parts(suffix) {
         // A matching episode may have a different release suffix. Ignore words in its title.
-        if part
-            .strip_prefix('s')
-            .and_then(|tag| tag.split_once('e'))
-            .is_some_and(|(s, e)| s.parse::<u16>().is_ok() && e.parse::<u16>().is_ok())
-        {
+        if episode_tag(part) {
             forced = false;
             other = false;
             tags.clear();
@@ -532,6 +543,28 @@ mod tests {
             ("It.S01E01.1080p.nor.track-5.srt", Hint::Other),
         ] {
             assert_eq!(hint(video, Path::new(filename)), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_conflict_after_the_episode_number_prevents_a_save() {
+        let video = Path::new("Show.2019.S01E01.1080p.mkv");
+        for (tail, expected) in [
+            ("srt", true),
+            ("YYeTs.srt", true),
+            ("en.SRT", true),
+            ("1080p.YYeTs.srt", true),
+            ("en.ass", false),
+            ("en-ja.srt", false),
+            ("ru.en.srt", false),
+            ("2020.en.srt", false),
+        ] {
+            let path = format!("Show.2019.S01E01.{tail}");
+            assert_eq!(
+                super::local_name(video, Path::new(&path)),
+                expected,
+                "{tail}"
+            );
         }
     }
 

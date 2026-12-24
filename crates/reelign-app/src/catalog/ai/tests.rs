@@ -2,7 +2,7 @@ use std::{fs, os::unix::fs::PermissionsExt};
 
 use super::*;
 use crate::{
-    Change, Command, Doubt, Line, Question, Save, SaveState,
+    Change, Command, Doubt, Line, Place, Question, Save, SaveState,
     ai::stand_in::{Service, honest, matches, refusal, reply},
     boot,
     catalog::{execute, inputs, inspect},
@@ -108,7 +108,7 @@ impl Library {
             target: Target::English,
             verdict: Verdict::Review(Doubt::Timing),
             files: vec![0],
-            name_taken: false,
+            taken: [false; 2],
             downloaded: false,
             gaps: vec![],
             guess: false,
@@ -231,6 +231,9 @@ async fn an_accepted_result_is_a_fix_that_saves_like_any_other() -> Test {
     assert_eq!(new.results[0].verdict, Verdict::Fix(Change::Matched));
     assert!(new.results[0].ai && new.ai.is_none() && !after.active);
     assert!(new.generation > old.generation);
+    // The user's file has the usual name, which the check in this test did not note.
+    let second = library.media.path().join("Night Ferry.reelign.en.srt");
+    assert_eq!(new.place(Target::English), Place::Second(second));
     let lines = &library.previews(id).await?[0].cues;
     assert!(
         (lines.iter())

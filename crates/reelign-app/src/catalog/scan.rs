@@ -86,7 +86,7 @@ pub(super) fn walk(
     Ok(found)
 }
 
-pub(super) fn is_video(path: &Path) -> bool {
+pub(crate) fn is_video(path: &Path) -> bool {
     const VIDEO: &[&str] = &[
         "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "mts", "m2ts", "mpg", "mpeg", "vob",
         "wmv", "flv", "ogv", "3gp",
@@ -616,14 +616,22 @@ fn is_year(word: &str) -> bool {
     word.len() == 4 && matches!(word.parse::<u16>(), Ok(1888..=2099))
 }
 
-fn title(parts: &[&str]) -> String {
+/// The part of a name before details of the release, such as 1080p or BluRay.
+pub(crate) fn before_release(name: &str) -> &str {
+    let parts = words(name);
+    let release = parts.get(release_start(&parts));
+    let start = release.and_then(|word| name.substr_range(word));
+    start.map_or(name, |range| &name[..range.start])
+}
+
+fn release_start(parts: &[&str]) -> usize {
     const RESOLUTIONS: &[&str] = &["480p", "720p", "1080p", "1080i", "2160p", "4k"];
     const RELEASES: &[&str] = &[
         "bluray", "bdrip", "webrip", "webdl", "hdtv", "x264", "x265", "hevc", "remux",
     ];
     // Keep release-like words in a title when there is a year after them.
     let start = parts.iter().rposition(|p| is_year(p)).map_or(0, |i| i + 1);
-    let end = (start..parts.len())
+    (start..parts.len())
         .find(|&i| {
             let next = parts.get(i + 1).copied().unwrap_or_default();
             match parts[i].to_ascii_lowercase().as_str() {
@@ -645,8 +653,11 @@ fn title(parts: &[&str]) -> String {
                 other => RESOLUTIONS.contains(&other) || RELEASES.contains(&other),
             }
         })
-        .unwrap_or(parts.len());
-    match &parts[..end] {
+        .unwrap_or(parts.len())
+}
+
+fn title(parts: &[&str]) -> String {
+    match &parts[..release_start(parts)] {
         [name @ .., year] if !name.is_empty() && is_year(year) => {
             format!("{} ({year})", name.join(" "))
         }

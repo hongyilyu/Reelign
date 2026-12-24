@@ -24,7 +24,7 @@ pub(crate) use ai::{Lane, supervise as supervise_ai};
 use model::CheckedEdition;
 pub use model::{
     AiTiming, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line,
-    Needs, Outcome, Preview, Problem, Question, Untimed, Verdict,
+    Needs, Outcome, Place, Preview, Problem, Question, Untimed, Verdict,
 };
 pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
@@ -37,7 +37,7 @@ pub(crate) use worker::{
 };
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 10;
+const CHECK_VERSION: i64 = 11;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
@@ -540,7 +540,8 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
         .await?;
     }
     tx.commit().await?;
-    publication::release_deleted(root_id).await
+    publication::release_deleted(root_id).await?;
+    publication::refresh_names(root_id, &root).await
 }
 
 async fn snapshot() -> Snapshot {

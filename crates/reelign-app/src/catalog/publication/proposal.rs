@@ -1,5 +1,5 @@
 use super::{Error, Preview, Proposal, Provenance, Target};
-use crate::catalog::targets::{Hint, local_name};
+use crate::catalog::targets::{Hint, local_name, same_name};
 use crate::{
     comparison::FILE_LIMIT,
     export::time,
@@ -27,7 +27,7 @@ fn language(target: Target) -> &'static str {
 }
 
 impl Target {
-    /// Plex-compatible library destination displayed for review and used at installation.
+    /// The name a player looks for, beside the video.
     pub fn sidecar_path(self, video: &Path) -> PathBuf {
         video.with_extension(format!("{}.srt", language(self)))
     }
@@ -35,6 +35,11 @@ impl Target {
     /// A distinct name beside the video, for when another file has the usual one.
     pub fn alternate_path(self, video: &Path) -> PathBuf {
         video.with_extension(format!("reelign.{}.srt", language(self)))
+    }
+
+    /// Both names for a copy beside the video, in this order.
+    pub(in crate::catalog) fn copy_paths(self, video: &Path) -> [PathBuf; 2] {
+        [self.sidecar_path(video), self.alternate_path(video)]
     }
 }
 
@@ -74,6 +79,13 @@ impl Preview {
         !self.languages(video, &[target]).is_empty()
     }
 
+    /// Neither the name nor the text shows that a file is in this language, so somebody has to
+    /// read it before it is saved. A file with just the name of its video needs no such look.
+    pub(in crate::catalog) fn unproven(&self, video: &Path, target: Target) -> bool {
+        let named = |path| !same_name(video, path);
+        self.origin.path().is_some_and(named) && self.reading(video).hint(target) == Hint::Unknown
+    }
+
     /// The targets this candidate can be saved for, after reading its text once. `true` marks
     /// a language that can be suggested to the reviewer. It cannot authorize a save.
     pub fn languages(&self, video: &Path, targets: &[Target]) -> Vec<(Target, bool)> {
@@ -81,7 +93,7 @@ impl Preview {
         let local = self
             .origin
             .path()
-            .is_some_and(|path| local_name(video, path, reading.name));
+            .is_some_and(|path| local_name(video, path));
         if !local && !self.downloaded() {
             return vec![];
         }
@@ -115,12 +127,6 @@ impl Preview {
             self.proposal = Proposal::Offset;
         }
         Ok(())
-    }
-
-    /// Whether the candidate already occupies the primary sidecar path.
-    pub fn occupies_destination(&self, video: &Path, target: Target) -> bool {
-        let output = target.sidecar_path(video);
-        self.origin.path() == Some(output.as_path())
     }
 }
 

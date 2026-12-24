@@ -943,7 +943,7 @@ async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() ->
             target: Target::English,
             verdict: Verdict::Missing,
             files: vec![],
-            name_taken: false,
+            taken: [false; 2],
             downloaded: false,
             gaps: vec![],
             guess: false,

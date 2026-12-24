@@ -342,6 +342,25 @@ impl Edition {
         self.results.iter().find(|r| r.target == target)
     }
 
+    /// Where a new copy for this language goes, unless the user chose another place.
+    pub fn place(&self, target: Target) -> Place {
+        let taken = self
+            .outcome(target)
+            .map_or([true; 2], |result| result.taken);
+        let ours = |path: &Path| {
+            let mut copies = self.publications.iter();
+            copies.any(|p| {
+                p.path == path && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
+            })
+        };
+        let [usual, second] = target.copy_paths(&self.path);
+        match taken {
+            [false, _] if !ours(&usual) => Place::Usual(usual),
+            [_, false] if !ours(&second) => Place::Second(second),
+            _ => Place::Exports,
+        }
+    }
+
     /// Permission to save this candidate, while its check is current.
     pub fn approval(&self, candidate: usize) -> Option<Approval> {
         self.current.then_some(Approval {
@@ -362,6 +381,17 @@ impl Edition {
     }
 }
 
+/// Where a copy goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// Beside the video, under the name a player looks for.
+    Usual(PathBuf),
+    /// Beside the video, under another name.
+    Second(PathBuf),
+    /// Nothing can be saved beside the video.
+    Exports,
+}
+
 /// Target-specific conclusion of a read-only check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
@@ -371,15 +401,16 @@ pub struct Outcome {
     pub verdict: Verdict,
     /// Positions of the previews behind the verdict, best first.
     pub files: Vec<usize>,
-    /// A file of the user's already has the name a player looks for.
-    pub name_taken: bool,
+    /// Which names a copy beside the video cannot have: the one a player looks for, and the
+    /// second one for when that is taken. The end of a check finds out. Until then, neither.
+    pub taken: [bool; 2],
     /// A proposed file comes from a provider and needs individual review.
     #[serde(default)]
     pub downloaded: bool,
     /// What the check could not cover for this language. It could change the result.
     #[serde(default)]
     pub gaps: Vec<Gap>,
-    /// The file has no label and could be in another requested language too.
+    /// Nothing shows that the file is in this language, so its lines have to be read first.
     #[serde(default)]
     pub guess: bool,
     /// Files whose timing the check could not settle but AI timing might, best first.
@@ -568,7 +599,7 @@ impl Preview {
         Reading::new(self.origin.hint(video), self.timed())
     }
 
-    fn timed(&self) -> impl Iterator<Item = Timed<'_>> {
+    fn timed(&self) -> impl Iterator<Item = Timed<'_>> + Clone {
         self.cues
             .iter()
             .map(|line| (&line.original, line.text.as_str()))
