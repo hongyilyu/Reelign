@@ -529,7 +529,7 @@ impl Shelf {
                     let mut text = reasons(self.gaps(case));
                     let results = self.edition(case).results.iter();
                     let fine = results.filter(|r| r.verdict == Verdict::InSync);
-                    let fine: Vec<_> = fine.map(|r| r.target.label().to_owned()).collect();
+                    let fine: Vec<_> = fine.map(label).collect();
                     if !fine.is_empty() && decision.cases.len() == 1 {
                         let verb = if fine.len() == 1 { "is" } else { "are" };
                         text.push_str(&format!(" {} {verb} available for playback.", list(&fine)));
@@ -761,6 +761,16 @@ pub(super) fn item_name(item: &Item) -> String {
             None => format!("{}, episode {}", item.title, e.number),
         },
         None => item.title.clone(),
+    }
+}
+
+/// The language of a result, and whether that is a guess.
+pub(super) fn label(result: &Outcome) -> String {
+    let label = result.target.label();
+    if result.guess {
+        format!("{label} (a guess)")
+    } else {
+        label.to_owned()
     }
 }
 

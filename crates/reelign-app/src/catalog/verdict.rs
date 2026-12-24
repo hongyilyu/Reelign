@@ -183,20 +183,16 @@ impl Script {
     }
 
     fn of(file: &Preview) -> Self {
-        // Braces hold the overrides and comments of a script. They only count as text
-        // if there is no other.
-        let letters = |braces: bool| {
-            file.cues.iter().flat_map(move |line| {
-                let mut inside = false;
-                line.text.chars().filter(move |&c| {
-                    inside = c == '{' || inside && c != '}';
-                    c.is_alphabetic() && (braces || !inside)
-                })
+        // Braces hold the overrides and comments of a script, not dialogue.
+        let letters = file.cues.iter().flat_map(|line| {
+            let mut inside = false;
+            line.text.chars().filter(move |&c| {
+                inside = c == '{' || inside && c != '}';
+                c.is_alphabetic() && !inside
             })
-        };
-        let only_braces = letters(false).next().is_none();
+        });
         let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
-        for c in letters(only_braces) {
+        for c in letters {
             match c {
                 '\u{3040}'..='\u{30ff}' => kana += 1,
                 '\u{3400}'..='\u{9fff}' => han += 1,

@@ -136,33 +136,30 @@ fn an_unlabeled_file_is_a_guess_if_it_fits_several_languages() -> Result<(), Str
     let unlabeled = || file("srt", Ok(assessment(LATE, "Cierra la puerta.")));
     // A language with an unreadable file of its own comes last.
     for (files, targets, expected, guess) in [
-        (vec![unlabeled()], &latin[..], [FIX, Missing], true),
+        (vec![unlabeled()], &latin[..], [FIX, Missing], [true, false]),
         (
             vec![unlabeled(), unreadable("en.srt")],
             &latin[..],
             [Blocked, FIX],
-            true,
+            [false, true],
         ),
         (
             vec![unlabeled(), timed("en.srt", FITS)],
             &latin[..],
             [InSync, FIX],
-            true,
+            [false, true],
         ),
         (
             vec![unlabeled()],
             &[Target::English, Target::Simplified],
             [FIX, Missing],
-            false,
+            [false, false],
         ),
     ] {
         let checked = check(files, targets, Report::default())?;
         assert_eq!(verdicts(&checked), expected);
-        assert_eq!(
-            checked.results.iter().any(|r| r.guess),
-            guess,
-            "{expected:?}"
-        );
+        let guesses = checked.results.iter().map(|r| r.guess);
+        assert!(guesses.eq(guess), "{expected:?}");
     }
     Ok(())
 }
@@ -362,7 +359,6 @@ fn a_styled_script_ranks_like_any_other_file_of_its_language() -> Result<(), Str
     for text in [
         r"{\fad(80,80)\fnNoto Sans}把门关上。\N",
         "{A note for the translator}把门关上。",
-        "{把门关上。}",
     ] {
         let files = vec![file("srt", Ok(assessment(FITS, text)))];
         let checked = check(files, &targets, Report::default())?;

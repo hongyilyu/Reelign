@@ -492,6 +492,15 @@ fn a_language_that_could_not_be_checked_is_the_only_problem() {
         topic.headline(1, shelf.language(decision.cases[0])),
         "1 couldn’t be checked for English subtitles"
     );
+    // The sentence never passes a guess off as the language.
+    let mut guessed = film(Verdict::InSync);
+    guessed.editions[0].results[1].guess = true;
+    let shelf = two_languages(vec![guessed]);
+    assert_eq!(
+        shelf.sentence(&shelf.decisions[0]),
+        "Cannot check Moon.en.srt (Expected a UTF-8 subtitle). \
+         Simplified Chinese (a guess) is available for playback."
+    );
     // A fix that is ready comes before the language that needs another file.
     let shelf = two_languages(vec![film(late(1_800))]);
     assert_eq!(shelf.decisions.len(), 2);
