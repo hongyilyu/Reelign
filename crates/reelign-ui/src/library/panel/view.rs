@@ -315,14 +315,13 @@ impl Library {
                     if file.online {
                         content = content.child(soft(file.source.clone()).mt_2());
                     }
-                    let doubted = matches!(file.proposal, Proposal::Conflict(_));
                     // Once AI timing has tried, nobody has to check lines of another form of
                     // Chinese in the video.
                     let other = matches!(
                         case.problem,
                         Problem::Result(_, Verdict::Review(Doubt::Only { .. }))
                     );
-                    if (looks_fine || doubted) && !(other && self.shelf.by_ai(case)) {
+                    if looks_fine && !(other && self.shelf.by_ai(case)) {
                         content = content.child(soft(file.detail.clone()).mt_2());
                     }
                     content = content
@@ -592,19 +591,7 @@ impl Library {
                         view.read_video(path.clone(), cx);
                         cx.notify();
                     }));
-                row.when_some(self.disputed_candidate(case), |row, index| {
-                    let name = file_name(edition);
-                    let id = edition.id;
-                    row.child(self.action(
-                        quiet("review-timing", "Review timing"),
-                        cx,
-                        move |view, window, cx| {
-                            view.inspect_candidate(id, name.clone(), index, window, cx);
-                        },
-                    ))
-                })
-                .child(open)
-                .child(leave("Leave as is"))
+                row.child(open).child(leave("Leave as is"))
             };
             return retry(row);
         }
@@ -669,21 +656,6 @@ impl Library {
         let first = self.shelf.outcome(case)?.files.first().copied();
         let index = evidence.picked.or(first)?;
         Some((index, inspection.files.get(index)?))
-    }
-
-    fn disputed_candidate(&self, case: Case) -> Option<usize> {
-        let Problem::Result(target, Verdict::Review(Doubt::Timing)) = case.problem else {
-            return None;
-        };
-        let edition = self.shelf.edition(case);
-        let index = *edition.outcome(target)?.files.first()?;
-        let Loaded::Ready(inspection) = &self.evidence.as_ref()?.state else {
-            return None;
-        };
-        inspection.timing_review(index)?;
-        inspection.files[index]
-            .supports_target(&edition.path, target)
-            .then_some(index)
     }
 
     /// A title with nothing left to decide.

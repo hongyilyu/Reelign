@@ -56,14 +56,6 @@ impl Provenance {
 }
 
 impl Preview {
-    /// The one-based line that needs review, if it exists in the stored preview.
-    pub fn disputed_line(&self) -> Option<usize> {
-        match self.proposal {
-            Proposal::Conflict(line) if (1..=self.cues.len()).contains(&line) => Some(line),
-            _ => None,
-        }
-    }
-
     /// Whether this preview is backed by a verified provider response.
     pub fn downloaded(&self) -> bool {
         matches!(self.origin, Provenance::Download(_))

@@ -88,45 +88,6 @@ pub struct Review {
 }
 
 impl Review {
-    /// Keep the global estimate, but let the user nudge the disputed line alone.
-    pub(super) fn disputed(
-        alignment: Alignment,
-        line: usize,
-        count: usize,
-        duration: Option<u32>,
-    ) -> Option<Self> {
-        let (offset, scale_ppm) = match alignment {
-            Alignment::Unchanged => (0, None),
-            Alignment::Offset(ms) => (ms, None),
-            Alignment::Drift {
-                scale_ppm,
-                offset_ms,
-            } => (offset_ms, Some(scale_ppm)),
-            Alignment::Review(_) => return None,
-        };
-        let shift_ms = i32::try_from(offset).ok()?;
-        let mut sections = vec![Section { first: 0, shift_ms }];
-        if line > 1 {
-            sections.push(Section {
-                first: line - 1,
-                shift_ms,
-            });
-        }
-        if line < count {
-            sections.push(Section {
-                first: line,
-                shift_ms,
-            });
-        }
-        Some(Self {
-            original: sections.clone(),
-            sections,
-            source: Some("Detected speech".into()),
-            scale_ppm,
-            duration,
-        })
-    }
-
     pub(super) fn new(cues: &[Cue], guides: &[Guide], duration: Option<u32>) -> Self {
         let intervals: Vec<_> = cues.iter().map(|c| c.timing.clone()).collect();
         let (source, sections, scale_ppm) = match agreed_estimate(&intervals, guides) {
@@ -147,26 +108,6 @@ impl Review {
             scale_ppm,
             duration,
         }
-    }
-
-    pub(super) fn speech(
-        cues: &[Cue],
-        track: &reelign_core::SpeechTrack,
-        duration: Option<u32>,
-    ) -> Option<Self> {
-        let intervals: Vec<_> = cues.iter().map(|c| c.timing.clone()).collect();
-        let sections = track.review_sections(&intervals);
-        if sections.is_empty() {
-            return None;
-        }
-        let review = Self {
-            original: sections.clone(),
-            sections,
-            source: Some("Detected speech".into()),
-            scale_ppm: None,
-            duration,
-        };
-        (!review.trims_end(cues) && review.validate(cues).is_ok()).then_some(review)
     }
 
     /// Proposed playback-time multiplier in parts per million, before any shift.
@@ -303,35 +244,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disputed_first_or_last_line_keeps_the_speed_and_only_moves_that_line()
-    -> Result<(), &'static str> {
-        let cues = [2000..3000, 4000..5000, 6000..7000].map(|timing| Cue {
-            timing,
-            text: "test".into(),
-        });
-        let drift = Alignment::Drift {
-            scale_ppm: 960_000,
-            offset_ms: -1000,
-        };
-        for line in [1, 3] {
-            let mut review =
-                Review::disputed(drift, line, cues.len(), None).ok_or("missing review")?;
-            let section = review.section_for_cue(line - 1);
-            review.adjust(section, 50);
-            assert!(review.validate(&cues).is_ok());
-            for (i, cue) in cues.iter().enumerate() {
-                let delta = if i + 1 == line { 50 } else { 0 };
-                let map = |ms| ms * 96 / 100 - 1000 + delta;
-                assert_eq!(
-                    review.preview(&cues, i),
-                    Some(map(cue.timing.start)..map(cue.timing.end))
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn checks_manual_changes_and_shortens_only_the_last_line() {
         let lines = [1000..2000, 3000..8000].map(|timing| Cue {
             timing,
@@ -381,30 +293,6 @@ mod guide_tests {
                 }
             })
             .collect()
-    }
-
-    #[test]
-    fn speech_sections_cannot_introduce_an_overlap_or_trim_a_line() {
-        let mut lines = dialogue();
-        let mut frames = vec![false; 60000];
-        for (i, line) in lines.iter_mut().enumerate() {
-            let t = &line.timing;
-            frames[t.start as usize / 10..t.end as usize / 10].fill(true);
-            let delay = if (36..46).contains(&i) { 2300 } else { 1500 };
-            line.timing = t.start + delay..t.end + delay;
-        }
-        let track = reelign_core::SpeechTrack::new(&frames);
-        assert!(Review::speech(&lines, &track, None).is_some());
-        assert!(
-            Review::speech(
-                &lines,
-                &track,
-                Some(lines[lines.len() - 1].timing.end - 1501)
-            )
-            .is_none()
-        );
-        lines[35].timing.end = lines[36].timing.start - 500;
-        assert!(Review::speech(&lines, &track, None).is_none());
     }
 
     #[test]

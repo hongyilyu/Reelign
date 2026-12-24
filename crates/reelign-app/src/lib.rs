@@ -14,6 +14,7 @@ pub use review::Review;
 mod export;
 pub use export::CopyKind;
 mod video;
+mod voice;
 
 use std::{
     fs::File, io, num::NonZeroU16, os::unix::fs::DirBuilderExt, path::PathBuf, process::ExitCode,

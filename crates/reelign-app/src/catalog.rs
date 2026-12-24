@@ -21,7 +21,6 @@ use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
 pub(crate) use ai::{Lane, supervise as supervise_ai};
-use model::CheckedEdition;
 pub use model::{
     AiTiming, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line,
     Needs, Outcome, Place, Preview, Problem, Question, Untimed, Verdict,
@@ -37,7 +36,7 @@ pub(crate) use worker::{
 };
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 11;
+const CHECK_VERSION: i64 = 12;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
@@ -61,6 +60,8 @@ pub(super) async fn check_limit() -> Result<i64, Error> {
 
 pub(super) async fn refresh_version() -> laravel::Result<()> {
     let mut tx = db::begin().await?;
+    // Previews from before version 12 can hold a proposal that no longer exists.
+    let gone = r#""proposal":{"Conflict":"#;
     let preserve = tx
         .query("SELECT check_version FROM preferences")
         .scalar::<i64>()
@@ -78,7 +79,7 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
         db::query!(tx,
             "UPDATE editions SET generation = generation + 1, revision = NULL, error = NULL,
             audio = CASE WHEN {preserve} THEN audio END, results = NULL,
-            previews = CASE WHEN {preserve} THEN previews END, source_retry = NULL, search_request = NULL, source_summary = NULL,
+            previews = CASE WHEN {preserve} AND instr(previews, {gone}) = 0 THEN previews END, source_retry = NULL, search_request = NULL, source_summary = NULL,
             state = CASE WHEN state IN ('queued','checking') THEN 'queued'
                 WHEN state = 'paused' THEN 'paused' ELSE 'idle' END",
         )
@@ -205,11 +206,6 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             }
         }
         Command::Publish(fixes) => {
-            if fixes.len() > 1 && fixes.iter().any(|fix| fix.approval.reviewed_line.is_some()) {
-                return Err(Error::Invalid(
-                    "Review and export one disputed subtitle at a time.",
-                ));
-            }
             each(fixes.into_iter().map(|fix| publication::publish(fix, plex))).await?;
         }
         Command::Undo(ids) => each(ids.into_iter().map(publication::undo)).await?,
@@ -706,26 +702,19 @@ pub(super) async fn inspect(id: i64) -> Result<Inspection, Error> {
     if files.is_empty() {
         return Err(Error::Invalid("This result is no longer available."));
     }
-    let checked = row
-        .try_get::<bool>("current_check")?
-        .then_some(CheckedEdition {
-            id,
-            generation: row.try_get("generation")?,
-        });
-    if let Some(CheckedEdition { id, generation }) = checked {
+    if row.try_get("current_check")? {
+        let generation = row.try_get("generation")?;
         for (index, file) in files.iter_mut().enumerate() {
             if file.proposal.can_save() {
                 file.approval = Some(Approval {
                     id,
                     generation,
                     index,
-                    reviewed_line: None,
                 });
             }
         }
     }
     Ok(Inspection {
-        checked,
         speech: row
             .try_get::<Option<Vec<u8>>>("speech")?
             .unwrap_or_default(),

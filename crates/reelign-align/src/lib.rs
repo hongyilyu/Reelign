@@ -10,7 +10,7 @@ pub use matches::{Placement, place};
 mod sections;
 pub use sections::{Section, review_sections};
 mod speech;
-pub use speech::{SpeechFit, SpeechTrack};
+pub use speech::{STEP_MS, SpeechFit, SpeechTrack};
 
 const PPM: u64 = 1_000_000;
 const MAX_ERROR_MS: u32 = 3;
@@ -33,13 +33,15 @@ pub enum Alignment {
         /// Milliseconds to add after rounding the scaled time.
         offset_ms: i64,
     },
-    /// The evidence does not support a single timing map.
+    /// Parts of the track need different shifts. Only the time of each line says which.
+    Parts,
+    /// The evidence does not support any timing.
     Review(ReviewReason),
 }
 
 impl Alignment {
     /// Map a candidate timestamp to the reference timeline, returning `None`
-    /// for review or a result outside the unsigned millisecond range.
+    /// if no single map exists or for a result outside the unsigned millisecond range.
     pub fn map_ms(&self, candidate_ms: u32) -> Option<u32> {
         let (scaled, offset) = match *self {
             Self::Unchanged => return Some(candidate_ms),
@@ -48,7 +50,7 @@ impl Alignment {
                 scale_ppm,
                 offset_ms,
             } => (scale_ms(candidate_ms, scale_ppm), offset_ms),
-            Self::Review(_) => return None,
+            Self::Parts | Self::Review(_) => return None,
         };
         u32::try_from(scaled.checked_add(offset)?).ok()
     }
@@ -62,11 +64,11 @@ fn scale_ms(ms: u32, scale_ppm: u32) -> i64 {
 /// Why the comparison withheld a timing map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewReason {
-    /// Too little variation in the audio or subtitle timing to compare them.
+    /// No voice in the audio, or too few lines to compare with it.
     WeakSpeech,
-    /// The subtitle times do not follow dialogue consistently across the video.
+    /// Some part of the subtitles does not follow the dialogue.
     SpeechMismatch,
-    /// More than one timing change would explain the audio.
+    /// The same dialogue comes more than once.
     AmbiguousSpeech,
     /// The input files identify different TV episodes.
     EpisodeMismatch,
@@ -89,9 +91,9 @@ pub enum ReviewReason {
 impl fmt::Display for ReviewReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::WeakSpeech => "Too few distinct speech and subtitle intervals to check timing.",
-            Self::SpeechMismatch => "Could not confirm one timing correction from the dialogue.",
-            Self::AmbiguousSpeech => "Several timing changes fit the dialogue equally well.",
+            Self::WeakSpeech => "Too few lines or too little speech to check the timing.",
+            Self::SpeechMismatch => "The speech does not confirm the timing from start to end.",
+            Self::AmbiguousSpeech => "The lines fit the speech in more than one place.",
             Self::EpisodeMismatch => "The filenames identify different episodes.",
             Self::Sparse => "Fewer than three distinct dialogue starts.",
             Self::InvalidTimeline => "An entry is empty, reversed or out of order.",

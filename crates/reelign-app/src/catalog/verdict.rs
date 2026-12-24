@@ -124,15 +124,6 @@ fn weigh(
     if !sections.is_empty() {
         return (Verdict::Review(Doubt::Cut), sections);
     }
-    let mut conflicts: Vec<_> = files
-        .iter()
-        .copied()
-        .filter(|&i| matches!(previews[i].proposal, Proposal::Conflict(_)))
-        .collect();
-    if !conflicts.is_empty() {
-        conflicts.sort_by_key(|&i| !previews[i].supports_target(video, target));
-        return (Verdict::Review(Doubt::Timing), conflicts);
-    }
     let timed = |i: &&usize| {
         let cues = &previews[**i].cues;
         !cues.is_empty() && cues.iter().all(|line| line.proposed.is_some())

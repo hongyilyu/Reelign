@@ -778,6 +778,25 @@ fn ai_fixes_have_their_own_line_and_downloads_among_them_need_no_look() {
 }
 
 #[test]
+fn parts_off_by_different_amounts_are_a_fix_like_any_other() {
+    let parts = Verdict::Fix(Change::Matched);
+    let episodes = (1..=3).map(|n| episode(n, "Harbor", 1, n as u16, parts));
+    let shelf = shelf(episodes.collect());
+    assert_eq!(shelf.decisions.len(), 1);
+    let decision = &shelf.decisions[0];
+    assert_eq!(shelf.topic(decision.cases[0]), Topic::Shift);
+    assert_eq!(
+        shelf.brief(decision),
+        "3 episodes, off by different amounts"
+    );
+    assert_eq!(
+        shelf.sentence(decision),
+        "Parts of these subtitles are off by different amounts."
+    );
+    assert!(shelf.fix(decision.cases[0], None, 0).is_some());
+}
+
+#[test]
 fn episodes_timed_by_ai_share_a_decision() {
     let shelf = shelf(
         (1..=3)

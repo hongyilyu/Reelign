@@ -28,7 +28,7 @@ A specific video file for an item. Two files can represent the same cut and stil
 
 ### Reference
 
-The timing evidence for an edition and selected audio track, derived from speech activity in the video.
+The timing evidence for an edition and selected audio track: where in the video a voice starts and stops.
 
 ### Transcript
 
@@ -58,7 +58,7 @@ A timed subtitle entry with a start, an end and text. A cue may contain several 
 
 ### Timing map
 
-A rule that converts a candidate's cue times to the edition's timeline. It may change at verified edit points. AI timing instead gives every cue a time of its own.
+A rule that converts a candidate's cue times to the edition's timeline. If parts of the candidate need different shifts, or after AI timing, every cue has a time of its own instead.
 
 ### Sidecar
 

@@ -537,58 +537,6 @@ fn unchanged_timing_only_needs_a_copy_for_external_text() -> Result<(), Box<dyn 
 }
 
 #[test]
-fn disputed_boundary_is_a_review_only_above_the_limit_or_when_unpaired()
--> Result<(), Box<dyn std::error::Error>> {
-    use crate::{Change, Doubt, Verdict};
-    let video = Path::new("/fixture/Film (2025).mp4");
-    let lookup = crate::services::Lookup::from_title("Film (2025)", None);
-    for (error, unmatched) in [(100, None), (101, None), (0, Some(1))] {
-        let mut batch = Comparison::empty(video.to_owned());
-        batch.candidates.push(Candidate {
-            path: video.with_extension("en.srt"),
-            origin: Origin::File,
-            sources: vec![],
-            result: Ok(Assessment {
-                timing: Ok(Evidence::Speech(reelign_core::SpeechFit {
-                    alignment: Alignment::Offset(-1000),
-                    sections: 5,
-                    max_lag_ms: 0,
-                    worst_boundary: Some((1, error)),
-                    unmatched,
-                })),
-                cues: reelign_core::parse_srt(ORIGINAL)?,
-                script: None,
-                needs_utf8: false,
-                review: None,
-            }),
-        });
-        let mut embedded = batch.candidates[0].clone();
-        embedded.origin = Origin::Embedded(1);
-        batch.candidates.insert(0, embedded);
-        let checked = worker::summarize(
-            batch,
-            "Audio".into(),
-            &[Target::English],
-            vec![],
-            lookup.as_ref(),
-            &Default::default(),
-        )?
-        .evidence?;
-        let verdict = checked.results[0].verdict;
-        assert_eq!(checked.results[0].files[0], 1);
-        let proposal = checked.previews[1].proposal;
-        if error == 100 {
-            assert_eq!(proposal, Proposal::Offset);
-            assert_eq!(verdict, Verdict::Fix(Change::Shift(-1000)));
-        } else {
-            assert_eq!(proposal, Proposal::Conflict(1));
-            assert_eq!(verdict, Verdict::Review(Doubt::Timing));
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn an_identical_shifted_stream_or_conflicting_hit_cannot_absorb_a_download()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::services::{Lookup, Outcome, Report, Source, Track};

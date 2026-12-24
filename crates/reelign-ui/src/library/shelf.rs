@@ -431,6 +431,7 @@ impl Shelf {
             }
             Problem::Result(_, Verdict::Fix(change)) => match change {
                 Change::Shift(_) => Topic::Shift,
+                Change::Matched if !self.by_ai(case) => Topic::Shift,
                 Change::Speed { .. } => Topic::Speed,
                 Change::Copy | Change::Encode if !self.by_ai(case) => Topic::Copy,
                 Change::Copy | Change::Encode | Change::Matched => Topic::Ai,
@@ -596,7 +597,12 @@ impl Shelf {
                     "Subtitles run {} and drift further off.",
                     if scale_ppm > 1_000_000 { "fast" } else { "slow" }
                 ),
-                Verdict::Fix(Change::Matched) => "AI matched these subtitles to the speech.".into(),
+                Verdict::Fix(Change::Matched) if self.by_ai(case) => {
+                    "AI matched these subtitles to the speech.".into()
+                }
+                Verdict::Fix(Change::Matched) => {
+                    "Parts of these subtitles are off by different amounts.".into()
+                }
                 Verdict::Fix(Change::Copy) if self.by_ai(case) => {
                     "AI matched these subtitles to the speech. They already fit, so the copy keeps their times.".into()
                 }

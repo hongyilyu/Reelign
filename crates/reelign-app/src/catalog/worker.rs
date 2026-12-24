@@ -27,7 +27,7 @@ use super::{
     verdict::{assign_languages, judge},
 };
 use crate::{
-    Alignment, Comparison, Evidence, Origin,
+    Alignment, Comparison, Origin,
     discovery::Name,
     services::{self, LibrarySources, Lookup},
     video,
@@ -733,28 +733,10 @@ pub(super) fn summarize(
                 "Speed {:.6}× · {offset_ms:+} ms",
                 scale_ppm as f64 / 1_000_000.0
             ),
+            Alignment::Parts => "Parts need different shifts".into(),
             Alignment::Review(reason) => reason.to_string(),
         };
         let mut detail = format!("{language} · {timing}");
-        let mut conflict = None;
-        if let Ok(evidence @ Evidence::Speech(fit)) = assessment.timing {
-            if let Some((line, discrepancy)) = evidence.disputed_boundary() {
-                conflict = Some(line);
-                detail = match discrepancy {
-                    Some(ms) => format!(
-                        "{language} · Line {line} differs from speech by {ms} ms after the proposed adjustment."
-                    ),
-                    None => format!(
-                        "{language} · Line {line} has no distinct speech boundaries. Check this estimate in the video."
-                    ),
-                };
-            } else {
-                detail.push_str(&format!(
-                    " · {} sections · max section lag {} ms",
-                    fit.sections, fit.max_lag_ms
-                ));
-            }
-        }
         let review = assessment
             .review
             .as_ref()
@@ -766,7 +748,7 @@ pub(super) fn summarize(
         let within_reach = matches!(file.origin, Origin::Embedded(_))
             || (local && beside_video(&batch.reference, &file.path));
         let playable = within_reach && !assessment.needs_utf8;
-        if alignment == Alignment::Unchanged && conflict.is_none() && !playable {
+        if alignment == Alignment::Unchanged && !playable {
             detail = format!(
                 "{language} · The timing fits, but players {}",
                 if within_reach {
@@ -784,10 +766,7 @@ pub(super) fn summarize(
                 let original = cue.timing.clone();
                 let proposed = match review {
                     Some(review) => review.preview(&assessment.cues, index),
-                    None => alignment
-                        .map_ms(original.start)
-                        .zip(alignment.map_ms(original.end))
-                        .map(|(start, end)| start..end),
+                    None => assessment.proposed(index),
                 };
                 Line {
                     original,
@@ -803,18 +782,18 @@ pub(super) fn summarize(
             && (matches!(file.origin, Origin::Embedded(_))
                 || !matches!(origin, Provenance::Unknown))
             && alignment != Alignment::Review(crate::ReviewReason::EpisodeMismatch)
-            && (incomplete || conflict.is_some() || matches!(alignment, Alignment::Review(_)));
+            && (incomplete || matches!(alignment, Alignment::Review(_)));
         let proposal = match alignment {
             _ if forced || incomplete => Proposal::Inspect,
-            Alignment::Unchanged if playable && conflict.is_none() => Proposal::InSync,
+            Alignment::Unchanged if playable => Proposal::InSync,
             // Styled scripts are read-only.
             _ if assessment.script.is_some() => Proposal::Inspect,
-            _ if let Some(line) = conflict => Proposal::Conflict(line),
             _ if matches!(origin, Provenance::Unknown) => Proposal::Inspect,
             Alignment::Unchanged if within_reach && assessment.needs_utf8 => Proposal::Encoded,
             Alignment::Unchanged => Proposal::Unchanged,
             Alignment::Offset(_) => Proposal::Offset,
             Alignment::Drift { .. } => Proposal::Drift,
+            Alignment::Parts => Proposal::Matched,
             Alignment::Review(crate::ReviewReason::EpisodeMismatch) => Proposal::Inspect,
             Alignment::Review(_) if review.is_some() => Proposal::Sections,
             Alignment::Review(_) => Proposal::Inspect,
@@ -832,7 +811,7 @@ pub(super) fn summarize(
     }
     if let Some(lookup) = identity {
         for preview in &mut previews {
-            if (preview.proposal.can_save() || matches!(preview.proposal, Proposal::Conflict(_)))
+            if preview.proposal.can_save()
                 && !matches!(preview.origin, Provenance::Unknown)
                 && (preview
                     .origin

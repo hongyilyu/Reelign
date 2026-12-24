@@ -11,15 +11,8 @@ use crate::theme::{INK, LINE, SOFT, WAVE};
 pub(super) const PICTURE_MS: i64 = 45_000;
 const BARS: i64 = 80;
 
-fn excerpt_start(line: usize, count: usize) -> usize {
-    line.saturating_sub(2).min(count.saturating_sub(3))
-}
-
-/// Show the disputed line, start of a cut, or an excerpt a third of the way through.
+/// Show the start of a cut, or an excerpt a third of the way through.
 fn focus(file: &Preview) -> usize {
-    if let Proposal::Conflict(line) = file.proposal {
-        return excerpt_start(line, file.cues.len());
-    }
     let shift = |i: usize| {
         let line = &file.cues[i];
         line.proposed
@@ -136,38 +129,33 @@ pub(super) fn picture(file: &Preview, speech: &[u8], shift: i64) -> Stateful<Div
 
 pub(super) fn sample(file: &Preview, shift: i64) -> Div {
     let first = focus(file);
-    div().mt_4().flex().flex_col().gap(px(6.)).children(
-        file.cues
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(3)
-            .map(|(index, line)| {
-                let original = i64::from(line.original.start);
-                let proposed = line.proposed.as_ref().map(|p| i64::from(p.start) + shift);
-                div()
-                    .flex()
-                    .when(file.proposal == Proposal::Conflict(index + 1), |el| {
-                        el.font_weight(gpui::FontWeight::SEMIBOLD)
-                    })
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .line_clamp(2)
-                            .child(plain(&line.text)),
-                    )
-                    .child(
-                        time_column(original).when(proposed.is_some_and(|p| p != original), |el| {
-                            el.line_through().text_color(rgb(SOFT))
-                        }),
-                    )
-                    .when_some(proposed.filter(|&p| p != original), |el, time| {
-                        el.child(time_column(time))
-                    })
-            }),
-    )
+    div()
+        .mt_4()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .children(file.cues.iter().skip(first).take(3).map(|line| {
+            let original = i64::from(line.original.start);
+            let proposed = line.proposed.as_ref().map(|p| i64::from(p.start) + shift);
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .line_clamp(2)
+                        .child(plain(&line.text)),
+                )
+                .child(
+                    time_column(original).when(proposed.is_some_and(|p| p != original), |el| {
+                        el.line_through().text_color(rgb(SOFT))
+                    }),
+                )
+                .when_some(proposed.filter(|&p| p != original), |el, time| {
+                    el.child(time_column(time))
+                })
+        }))
 }
 
 fn time_column(ms: i64) -> Div {
@@ -198,16 +186,6 @@ fn plain(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn excerpt_includes_the_disputed_line_even_at_either_end() {
-        for count in [1usize, 2, 3, 72] {
-            for line in 1..=count {
-                let first = super::excerpt_start(line, count);
-                assert!((first..first + 3).contains(&(line - 1)));
-            }
-        }
-    }
 
     #[test]
     fn dialogue_loses_tags_but_not_words() {

@@ -6,8 +6,8 @@ use std::{fs, process::Command};
 
 #[test]
 fn silence_never_supplies_timing() -> Result<(), String> {
-    let track = detect(&vec![0; 16_000 * 40][..])?;
-    let lines: Vec<_> = (0..12)
+    let track = detect(&vec![0; 2 * 16_000 * 70][..])?;
+    let lines: Vec<_> = (0..20)
         .map(|i| i * 3000..i * 3000 + 1000 + i * 30)
         .collect();
     assert_eq!(track.assess(&lines), Err(ReviewReason::WeakSpeech));
@@ -41,16 +41,7 @@ fn generated_dialogue() -> Result<(), Box<dyn std::error::Error>> {
     fs::copy(root.join("late.srt"), root.join("Other.en.srt"))?;
     assert_eq!(open("Other.mkv")?.nearby(), [root.join("Other.en.srt")]);
     let times: Vec<[u32; 2]> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
-    let files = [
-        "early",
-        "late",
-        "fast",
-        "slow",
-        "cut",
-        "Show.S01E03",
-        "bad",
-        "rapid",
-    ];
+    let files = ["early", "late", "fast", "slow", "cut", "Show.S01E03", "bad"];
     let paths = files.map(|name| root.join(format!("{name}.srt")));
     let batch = rt.block_on(backend.sync_video(video, paths.to_vec()))?;
     assert_eq!(batch.candidates.len(), files.len());
@@ -68,49 +59,6 @@ fn generated_dialogue() -> Result<(), Box<dyn std::error::Error>> {
         let map = assessment.alignment();
         match name {
             "Show.S01E03" => assert_eq!(map, Alignment::Review(ReviewReason::EpisodeMismatch)),
-            "cut" => assert!(matches!(map, Alignment::Review(_))),
-            "rapid" => {
-                let output = root.join("rapid.reviewed.srt");
-                assert_eq!(map, Alignment::Review(ReviewReason::SpeechMismatch));
-                let review = assessment.review.as_ref().ok_or("no speech preview")?;
-                assert_eq!(
-                    review
-                        .sections()
-                        .iter()
-                        .map(|s| (s.first, s.shift_ms))
-                        .collect::<Vec<_>>(),
-                    [(0, -1500), (24, -2300), (35, -1500)]
-                );
-                assert!(
-                    rt.block_on(backend.save_copy(
-                        assessment,
-                        output.clone(),
-                        crate::CopyKind::Synced
-                    ))
-                    .is_err()
-                );
-                assert!(!output.exists());
-                rt.block_on(backend.save_copy(
-                    assessment,
-                    output.clone(),
-                    crate::CopyKind::Reviewed,
-                ))?;
-                let saved = reelign_core::parse_srt(&fs::read_to_string(output)?)?;
-                assert_eq!(saved.len(), 36);
-                for (i, line) in saved.iter().enumerate() {
-                    let [start, mut end] = times[i];
-                    if (24..34).contains(&i) {
-                        end = times[i + 1][0] - 50;
-                    }
-                    assert_eq!(line.timing, start..end);
-                    assert_eq!(
-                        review.preview(&assessment.cues, i),
-                        Some(line.timing.clone())
-                    );
-                    assert_eq!(line.text, assessment.cues[i].text);
-                    assert_eq!(line.timing.len(), assessment.cues[i].timing.len());
-                }
-            }
             _ => {
                 let original = fs::read(&file.path)?;
                 let output = rt.block_on(backend.save_copy(
@@ -135,6 +83,7 @@ fn generated_dialogue() -> Result<(), Box<dyn std::error::Error>> {
                     errors[n - 1]
                 );
                 assert!(errors[n - 1] <= 100);
+                assert_eq!(map == Alignment::Parts, name == "cut");
                 assert_eq!(original, fs::read(&file.path)?);
             }
         }
@@ -147,28 +96,16 @@ fn generated_dialogue() -> Result<(), Box<dyn std::error::Error>> {
         matches!(invalid.origin, crate::Origin::Embedded(_))
             && invalid.result.as_ref().is_err_and(|e| e.contains("UTF-8"))
     );
-    // The first embedded stream itself needs -2700 ms. Its mapped starts
-    // guide the other two copies, without importing that delay into either.
+    // Each track is compared with the speech on its own.
     for (i, file) in mixed.candidates[1..3].iter().enumerate() {
         assert_eq!(matches!(file.origin, crate::Origin::Embedded(_)), i == 1);
         let a = file.result.as_ref().map_err(String::as_str)?;
-        let review = a.review.as_ref().ok_or("no section review")?;
-        assert_eq!(
-            review.sections(),
-            [
-                crate::Section {
-                    first: 0,
-                    shift_ms: -1500
-                },
-                crate::Section {
-                    first: times.len() / 2,
-                    shift_ms: -2500
-                },
-            ]
-        );
+        assert_eq!(a.alignment(), Alignment::Parts);
+        assert!(a.review.is_none());
         assert_eq!(a.cues.len(), times.len());
         for (index, &[start, end]) in times.iter().enumerate() {
-            assert_eq!(review.preview(&a.cues, index), Some(start..end));
+            let time = a.proposed(index).ok_or("no time")?;
+            assert!(time.start.abs_diff(start) <= 100 && time.end.abs_diff(end) <= 100);
         }
     }
     let mut dual = open("dual.mkv")?;

@@ -156,6 +156,7 @@ pub(in crate::library) fn brief(problem: Problem, ai: bool) -> String {
             Verdict::Missing if ai => "no good subtitle".into(),
             Verdict::Missing => "no subtitles".into(),
             Verdict::Blocked => "couldn’t be checked".into(),
+            Verdict::Fix(Change::Matched) if ai => "AI fix ready".into(),
             Verdict::Fix(change) => brief_change(change),
             Verdict::Review(doubt) => match doubt {
                 Doubt::Choice => "several files fit",
@@ -181,7 +182,7 @@ pub(in crate::library) fn brief_change(change: Change) -> String {
         Change::Speed { .. } => "drifting".into(),
         Change::Copy => "copy as is".into(),
         Change::Encode => "unusual text format".into(),
-        Change::Matched => "AI fix ready".into(),
+        Change::Matched => "off by different amounts".into(),
     }
 }
 

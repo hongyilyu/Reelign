@@ -15,7 +15,7 @@ use gpui::{
 use reelign_app::{Alignment, Candidate, Comparison, CopyKind, Cue, Evidence, Origin, Video};
 
 use super::Library;
-use crate::theme::{HOVER, INK, LINE, SOFT, TODO, primary, quiet, secondary};
+use crate::theme::{INK, LINE, SOFT, primary, quiet, secondary};
 
 pub(super) enum Screen {
     Library,
@@ -669,13 +669,10 @@ impl Library {
                     .map_or_else(|| "Outside the video".into(), |t| interval(t.start, t.end)),
             )
         } else {
-            mapped(cue, assessment.alignment())
+            let time = assessment.proposed(index);
+            time.map(|time| interval(time.start, time.end))
         };
-        let disputed = assessment
-            .disputed_boundary()
-            .is_some_and(|(line, _)| line == index + 1);
         result_row()
-            .when(disputed, highlight_dispute)
             .child(cue_row(index, cue, proposed))
             .into_any_element()
     }
@@ -729,12 +726,14 @@ impl Library {
                     })
                     .child(summary(candidate))
                     .when_some(
-                        candidate.result.as_ref().ok().and_then(|a| a.timing.ok()),
+                        candidate
+                            .result
+                            .as_ref()
+                            .ok()
+                            .and_then(|a| a.timing.as_ref().ok()),
                         |el, fit| {
                             let detail = match fit {
-                                Evidence::Speech(s) => {
-                                    format!("{} sections checked against speech", s.sections)
-                                }
+                                Evidence::Speech(_) => "Confirmed by the speech".into(),
                                 Evidence::Subtitles(s) => {
                                     format!("{} matched intervals", s.intervals)
                                 }
@@ -744,12 +743,9 @@ impl Library {
                     ),
             )
             .when_some(
-                buttons[index].as_ref().zip(candidate.result.as_ref().ok()),
-                |el, (handle, assessment)| {
-                    let mut label = format!("{action} · {name}");
-                    if let Some((line, error)) = assessment.disputed_boundary() {
-                        label.push_str(&format!(" · {}", review::warning(line, error)));
-                    }
+                buttons[index].as_ref().filter(|_| candidate.result.is_ok()),
+                |el, handle| {
+                    let label = format!("{action} · {name}");
                     el.child(
                         secondary(("inspect", index), action)
                             .track_focus(handle)
@@ -890,15 +886,9 @@ fn proposal(alignment: Alignment) -> String {
             "Drift · ×{:.6} then {offset_ms:+} ms",
             f64::from(scale_ppm) / 1_000_000.
         ),
+        Alignment::Parts => "Parts are off by different amounts".into(),
         Alignment::Review(reason) => format!("Review · {reason}"),
     }
-}
-
-pub(super) fn highlight_dispute(row: Div) -> Div {
-    row.bg(rgb(HOVER))
-        .border_l_4()
-        .border_color(rgb(TODO))
-        .font_weight(FontWeight::SEMIBOLD)
 }
 
 pub(super) fn cue_row(index: usize, cue: &Cue, proposed: Option<String>) -> Div {
@@ -927,13 +917,6 @@ pub(super) fn cue_row(index: usize, cue: &Cue, proposed: Option<String>) -> Div 
                 .when_some(proposed, |el, times| el.child(line("Proposed", times, INK)))
                 .child(div().mt_1().child(cue.text.clone())),
         )
-}
-
-fn mapped(cue: &Cue, alignment: Alignment) -> Option<String> {
-    Some(interval(
-        alignment.map_ms(cue.timing.start)?,
-        alignment.map_ms(cue.timing.end)?,
-    ))
 }
 
 pub(super) fn interval(start: u32, end: u32) -> String {

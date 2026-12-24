@@ -480,7 +480,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             let before = inspect(id).await?.files.remove(0);
             assert_eq!(before.proposal, Proposal::Offset);
             let old = before.approval.ok_or("expected a reviewed offset")?;
-            fs::copy(root.join("rapid.srt"), &source)?;
+            fs::copy(root.join("cut.srt"), &source)?;
             configure(root, &server.url, true)?;
             let shim = root.join("ffmpeg");
             fs::write(&shim, "#!/bin/sh\nexit 1\n")?;
@@ -528,7 +528,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
                 execute(Command::List).await?.items[0].editions[0]
                     .problems()
                     .next(),
-                Some(Problem::Result(_, Verdict::Review(_)))
+                Some(Problem::Result(_, Verdict::Fix(_)))
             ));
             assert!(execute(export(old)).await.is_err());
             Ok::<_, Box<dyn Error>>((id, old))
@@ -543,49 +543,47 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             assert!(!output.exists());
             assert!(execute(export(old)).await.is_err());
             let files = inspect(id).await?.files;
-            let rapid = files
+            let cut = files
                 .iter()
-                .find(|p| p.proposal == Proposal::Sections)
-                .ok_or("missing reviewed speech sections")?;
-            assert!(rapid.detail.contains("Detected speech"));
-            assert_eq!(rapid.cues.len(), 36);
+                .find(|p| p.proposal == Proposal::Matched)
+                .ok_or("missing fix")?;
             assert!(files.iter().any(|p| p.source.contains("Plex selection")
                 && p.approval.is_none()
                 && p.origin.path().is_none()));
-            let reviewed = rapid.approval.ok_or("missing explicit review action")?;
-            for save in [Save::BesideVideo, Save::Replace(1)] {
-                assert!(
-                    execute(Command::Publish(vec![crate::Fix {
-                        approval: reviewed,
-                        target: Target::English,
-                        save,
-                        shift_ms: 0
-                    }]))
-                    .await
-                    .is_err()
-                );
-            }
+            let reviewed = cut.approval.ok_or("missing explicit review action")?;
             let saved = execute(export(reviewed)).await?;
             let publication = &saved.items[0].editions[0].publications[0];
             assert_eq!(publication.state, SaveState::Exported);
             let parsed = reelign_core::parse_srt(&fs::read_to_string(&publication.path)?)?;
-            assert_eq!(parsed.len(), 36);
-            for (i, (actual, expected)) in parsed.iter().zip(&rapid.cues).enumerate() {
-                let delay = if (24..35).contains(&i) { 2300 } else { 1500 };
-                assert_eq!(
-                    actual.timing,
-                    expected.original.start - delay..expected.original.end - delay
-                );
+            let truth: Vec<(u32, u32)> =
+                serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
+            assert_eq!(parsed.len(), truth.len());
+            for ((actual, expected), (start, end)) in parsed.iter().zip(&cut.cues).zip(truth) {
+                assert!(close(&actual.timing, start, end), "{actual:?}");
                 assert_eq!(actual.text, expected.text);
             }
             assert_eq!(execute(export(reviewed)).await?, saved);
             execute(Command::Undo(vec![publication.id])).await?;
             assert!(!output.exists() && !publication.path.exists());
-            assert_eq!(fs::read(&source)?, fs::read(root.join("rapid.srt"))?);
+            assert_eq!(fs::read(&source)?, fs::read(root.join("cut.srt"))?);
             assert_eq!(server.requests().len(), 12);
             Ok::<_, Box<dyn Error>>(())
         })
         .await
+}
+
+/// Speech tells the time to about a twentieth of a second.
+pub(super) fn about(verdict: Verdict) -> Verdict {
+    match verdict {
+        Verdict::Fix(crate::Change::Shift(ms)) => {
+            Verdict::Fix(crate::Change::Shift((ms - 50) / 100 * 100))
+        }
+        other => other,
+    }
+}
+
+pub(super) fn close(time: &std::ops::Range<u32>, start: u32, end: u32) -> bool {
+    time.start.abs_diff(start) <= 100 && time.end.abs_diff(end) <= 100
 }
 
 pub(super) async fn spoken_episode(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
@@ -699,7 +697,7 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
         assert_eq!(fs::read(&mixed)?, late);
         assert_eq!(actual.len(), truth.len());
         for (index, (cue, (a, b))) in actual.iter().zip(truth).enumerate() {
-            assert_eq!(cue.timing, a..b);
+            assert!(close(&cue.timing, a, b), "{cue:?}");
             assert_eq!(cue.text, format!("Line {}\n对白", index + 1));
         }
         Ok(())
@@ -709,9 +707,8 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
 
 #[tokio::test]
 #[ignore = "requires the Linux desktop worker, FFmpeg, Python 3 and eSpeak NG"]
-async fn isolated_line_edits_stay_visible_in_the_library_even_when_the_global_fit_is_good() -> Test
-{
-    use crate::{Change, Doubt, Proposal, export::time};
+async fn one_line_out_of_step_does_not_keep_a_file_from_its_fix() -> Test {
+    use crate::{Change, Doubt, export::time};
     use laravel::db;
 
     let area = tempfile::tempdir()?;
@@ -756,24 +753,21 @@ async fn isolated_line_edits_stay_visible_in_the_library_even_when_the_global_fi
                     .outcome(Target::English)
                     .ok_or("missing verdict")?
                     .verdict;
-                if edit != 0 {
-                    assert_eq!(verdict, Verdict::Review(Doubt::Timing));
-                    assert_eq!(preview.proposal, Proposal::Conflict(28));
-                } else if delay == 0 {
+                if delay == 0 {
                     assert_eq!(verdict, Verdict::InSync);
                 } else if ambiguous {
                     assert_eq!(verdict, Verdict::Review(Doubt::Identity));
                 } else {
-                    assert_eq!(verdict, Verdict::Fix(Change::Shift(-1500)));
+                    let Verdict::Fix(Change::Shift(ms)) = verdict else {
+                        return Err(format!("{verdict:?}").into());
+                    };
+                    assert!(ms.abs_diff(-1500) <= 100, "{ms}");
                 }
                 assert_eq!(
                     edition.problems().count(),
                     usize::from(verdict != Verdict::InSync)
                 );
-                assert_eq!(
-                    preview.approval.is_some(),
-                    !ambiguous && edit == 0 && delay != 0
-                );
+                assert_eq!(preview.approval.is_some(), !ambiguous && delay != 0);
                 assert!(edition.publications.is_empty());
                 assert_eq!(fs::read_to_string(&source)?, text);
             }
@@ -894,7 +888,7 @@ async fn equivalent_and_conflicting_provider_languages_preserve_the_local_fix() 
                 .outcome(Target::English)
                 .ok_or("missing result")?;
             assert_eq!(
-                outcome.verdict,
+                about(outcome.verdict),
                 Verdict::Fix(crate::Change::Shift(-2700)),
                 "{suffix}"
             );

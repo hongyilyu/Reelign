@@ -90,7 +90,7 @@ pub fn review_sections(lines: &[Range<u32>], starts: &[u32]) -> Vec<Section> {
 
 // Each line casts at most one vote per bin, strongest at the nearest start.
 // This keeps rapid exchanges or a packet burst from dominating a window.
-pub(super) fn peak(lines: &[Range<u32>], starts: &[u32], radius: i32) -> Option<i32> {
+fn peak(lines: &[Range<u32>], starts: &[u32], radius: i32) -> Option<i32> {
     let mut bins = vec![0u64; (2 * LIMIT / STEP + 1) as usize];
     let mut votes = vec![0u32; bins.len()];
     let mut touched = Vec::new();

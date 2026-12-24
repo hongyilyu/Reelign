@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use crate::{Assessment, Candidate, Comparison, Evidence, catalog::worker};
-use reelign_core::{Alignment, SpeechTrack};
+use reelign_core::{Alignment, STEP_MS, SpeechTrack};
 
 use super::*;
 
@@ -211,6 +211,18 @@ fn title(mut seed: u64) -> (Vec<Range<u32>>, Vec<bool>) {
     (lines, frames)
 }
 
+/// The voice behind these lines. They come up a quarter of a second before it, as usual.
+fn heard(frames: &[bool]) -> SpeechTrack {
+    let mut frames = frames.to_vec();
+    for run in frames.chunk_by_mut(|a, b| a == b).filter(|run| run[0]) {
+        let before = run.len().min(25);
+        run[..before].fill(false);
+    }
+    let step = |i: usize| f32::from(u8::from(frames[(i * STEP_MS as usize + 16) / 10]));
+    let steps = frames.len() * 10 / STEP_MS as usize;
+    SpeechTrack::new((0..steps).map(step).collect())
+}
+
 fn speech_edges(frames: &[bool]) -> Vec<Range<u32>> {
     let mut edges = vec![];
     let mut start = 0;
@@ -302,9 +314,7 @@ async fn evaluate(
     fs::write(&origin, &source)?;
     let cues = reelign_core::parse_srt(&source).map_err(io::Error::other)?;
     let times: Vec<_> = cues.iter().map(|cue| cue.timing.clone()).collect();
-    let timing = SpeechTrack::new(frames)
-        .assess(&times)
-        .map(Evidence::Speech);
+    let timing = heard(frames).assess(&times).map(Evidence::Speech);
     let mut batch = Comparison::empty(f.video.clone());
     batch.candidates.push(Candidate {
         path: origin.clone(),
@@ -492,7 +502,7 @@ async fn a_short_edit_or_cut_across_silence_needs_review_even_with_a_close_speec
                     line.start + shift..line.end + shift
                 })
                 .collect();
-            let fit = SpeechTrack::new(&mask)
+            let fit = heard(&mask)
                 .assess(&source)
                 .map_err(|_| Error::Invalid("Expected a close speech fit"))?;
             let proposal = match fit.alignment {

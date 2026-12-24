@@ -6,7 +6,7 @@ use std::{ffi::OsString, path::Path, process::ExitCode, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 use whisper_rs::{
     DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext,
-    WhisperContextParameters, WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
+    WhisperContextParameters, WhisperVadParams,
 };
 
 use super::{Phrase, model};
@@ -14,6 +14,7 @@ use crate::{
     Video,
     catalog::{WorkerGroup, end_with_desktop},
     video,
+    voice::{self, RATE},
 };
 
 pub(crate) const COMMAND: &str = "speech:text";
@@ -21,7 +22,6 @@ pub(crate) const COMMAND: &str = "speech:text";
 pub(crate) const VERSION: &str = "large-v3-turbo-q5_0.1";
 
 const FAILED: &str = "Speech recognition stopped early. It needs about 2 GB of free memory. Close other apps, then check again.";
-const RATE: usize = 16_000;
 
 /// Two threads of one core slow each other down, and more than twelve hardly help one film.
 fn threads(films: usize) -> usize {
@@ -105,9 +105,7 @@ struct Section {
 fn listen(models: &Path, threads: i32, audio: Vec<f32>) -> Result<Vec<Vec<Word>>, String> {
     let model = |name| models.join(name).to_string_lossy().into_owned();
     let error = |error: whisper_rs::WhisperError| error.to_string();
-    let mut settings = WhisperVadContextParams::new();
-    settings.set_n_threads(threads);
-    let mut voice = WhisperVadContext::new(&model(model::VOICE), settings).map_err(error)?;
+    let mut voice = voice::detector(threads)?;
     let mut settings = WhisperVadParams::new();
     // Cutting only long silences keeps sentences whole, which helps both words and times.
     settings.set_min_silence_duration(2_000);

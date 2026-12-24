@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeSet,
-    io::{self, BufReader, Read},
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::PathBuf,
     process::Stdio,
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use reelign_core::SpeechTrack;
+use reelign_core::{STEP_MS, SpeechTrack};
 use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt,
@@ -20,9 +20,11 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
-use webrtc_vad::{SampleRate, Vad, VadMode};
 
-use crate::{Backend, Comparison, Target, comparison, discovery};
+use crate::{
+    Backend, Comparison, Target, comparison, discovery,
+    voice::{self, RATE},
+};
 pub(super) mod subtitles;
 
 /// A local video and the audio stream to use as its timing source.
@@ -397,7 +399,7 @@ pub(crate) async fn probe(path: PathBuf, nearby: Vec<PathBuf>) -> Result<Video, 
 
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
 
-// WebRTC runs on a blocking worker. Bound each pipe read so a stalled
+// Speech detection runs on a blocking worker. Bound each pipe read so a stalled
 // mount cannot hang analysis, without timing out a slow but active transfer.
 struct AudioPipe(ChildStdout);
 
@@ -408,32 +410,39 @@ impl Read for AudioPipe {
 }
 
 async fn decode(video: &Video) -> Result<SpeechTrack, String> {
-    read_audio(&video.path, video.stream(), "8000", detect).await
+    read_audio(&video.path, video.stream(), detect).await
 }
 
-/// One audio stream at the rate and in the format the speech model expects.
+/// One audio stream in the format the speech models expect.
 pub(crate) async fn samples(path: PathBuf, stream: u32) -> Result<Vec<f32>, String> {
-    read_audio(&path, stream, "16000", |pcm| {
-        const LIMIT: u64 = 12 * 3600 * 16_000 * 2;
-        let mut bytes = Vec::new();
-        pcm.take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Cannot read decoded audio ({e})"))?;
-        if bytes.len() as u64 > LIMIT {
-            return Err("Choose a video shorter than 12 hours.".into());
+    read_audio(&path, stream, |mut pcm| {
+        let samples = read_samples(&mut pcm, LONGEST + 1)?;
+        if samples.len() > LONGEST {
+            return Err(TOO_LONG.into());
         }
-        let samples = bytes.as_chunks::<2>().0.iter();
-        Ok(samples
-            .map(|&sample| f32::from(i16::from_le_bytes(sample)) / 32_768.)
-            .collect())
+        Ok(samples)
     })
     .await
+}
+
+const LONGEST: usize = 12 * 3600 * RATE;
+const TOO_LONG: &str = "Choose a video shorter than 12 hours.";
+
+/// The next samples, fewer than asked for only at the end.
+fn read_samples(pcm: &mut impl Read, count: usize) -> Result<Vec<f32>, String> {
+    let mut bytes = Vec::new();
+    pcm.take(2 * count as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read decoded audio ({e})"))?;
+    let samples = bytes.as_chunks::<2>().0.iter();
+    Ok(samples
+        .map(|&sample| f32::from(i16::from_le_bytes(sample)) / 32_768.)
+        .collect())
 }
 
 async fn read_audio<T: Send + 'static>(
     path: &std::path::Path,
     stream: u32,
-    rate: &str,
     consume: impl FnOnce(AudioPipe) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let path = tokio::fs::canonicalize(path)
@@ -456,9 +465,9 @@ async fn read_audio<T: Send + 'static>(
             "-filter_threads",
             "1",
             "-af",
-            &format!("aresample={rate}:async=1:first_pts=0"),
+            &format!("aresample={RATE}:async=1:first_pts=0"),
             "-ar",
-            rate,
+            &RATE.to_string(),
             "-f",
             "s16le",
             "pipe:1",
@@ -481,41 +490,23 @@ async fn read_audio<T: Send + 'static>(
     Ok(result)
 }
 
-fn detect(pcm: impl Read) -> Result<SpeechTrack, String> {
-    let mut reader = BufReader::new(pcm);
-    let mut vad = Vad::new_with_rate_and_mode(SampleRate::Rate8kHz, VadMode::Aggressive);
-    let mut frame = [0; 160]; // 80 signed 16-bit samples per 10 ms
-    let mut speech = Vec::new();
+/// Listens to one minute at a time, so a long film needs no more memory than a short one.
+fn detect(mut pcm: impl Read) -> Result<SpeechTrack, String> {
+    let mut detector = voice::detector(1)?;
+    let mut voice = Vec::new();
     loop {
-        match reader.read_exact(&mut frame) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("Cannot read decoded audio ({e})")),
+        let minute = read_samples(&mut pcm, 60 * RATE)?;
+        if minute.is_empty() {
+            return Ok(SpeechTrack::new(voice));
         }
-        if speech.len() >= 12 * 3600 * 100 {
-            return Err("Choose a video shorter than 12 hours.".into());
+        if voice.len() * STEP_MS as usize >= 12 * 3_600_000 {
+            return Err(TOO_LONG.into());
         }
-        let samples: [i16; 80] =
-            std::array::from_fn(|i| i16::from_le_bytes([frame[2 * i], frame[2 * i + 1]]));
-        let voice = vad
-            .is_voice_segment(&samples)
-            .map_err(|_| "Invalid audio frame.")?;
-        speech.push(voice);
+        detector
+            .detect_speech(&minute)
+            .map_err(|e| format!("Cannot detect speech ({e})."))?;
+        voice.extend_from_slice(detector.probabilities());
     }
-    // WebRTC keeps its speech flag on for another 60–90 ms. Trim that tail,
-    // remove isolated clicks, and bridge pauses shorter than a syllable.
-    for run in speech.chunk_by_mut(|a, b| a == b) {
-        if run[0] {
-            let keep = if run.len() < 15 { 0 } else { run.len() - 8 };
-            run[keep..].fill(false);
-        }
-    }
-    for run in speech.chunk_by_mut(|a, b| a == b) {
-        if !run[0] && run.len() <= 18 {
-            run.fill(true);
-        }
-    }
-    Ok(SpeechTrack::new(&speech))
 }
 
 #[cfg(test)]

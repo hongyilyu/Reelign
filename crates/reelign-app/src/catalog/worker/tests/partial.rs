@@ -32,13 +32,13 @@ pub(super) fn unreadable(suffix: &str) -> Candidate {
 }
 
 pub(super) fn assessment(alignment: Alignment, text: &str) -> Assessment {
+    let time = |ms| alignment.map_ms(ms).unwrap_or(ms + 250);
     Assessment {
         timing: Ok(Evidence::Speech(SpeechFit {
             alignment,
-            sections: 5,
-            max_lag_ms: 0,
-            worst_boundary: None,
-            unmatched: None,
+            times: [(2_000, 3_000)]
+                .map(|(start, end)| time(start)..time(end))
+                .to_vec(),
         })),
         cues: vec![reelign_core::Cue {
             timing: 2_000..3_000,
@@ -302,16 +302,6 @@ fn plex_offers_without_text_only_matter_while_nothing_is_found() -> Result<(), S
 
 #[test]
 fn a_styled_script_in_sync_is_settled_and_any_other_stays_read_only() -> Result<(), String> {
-    let line = |worst_boundary, unmatched| Assessment {
-        timing: Ok(Evidence::Speech(SpeechFit {
-            alignment: FITS,
-            sections: 5,
-            max_lag_ms: 0,
-            worst_boundary,
-            unmatched,
-        })),
-        ..script(FITS)
-    };
     let drift = Alignment::Drift {
         scale_ppm: 1_042_000,
         offset_ms: 0,
@@ -336,8 +326,7 @@ fn a_styled_script_in_sync_is_settled_and_any_other_stays_read_only() -> Result<
         (elsewhere, LOOK),
         (styled("chs.ass", LATE), LOOK),
         (styled("chs.ass", drift), LOOK),
-        (file("chs.ass", Ok(line(Some((1, 101)), None))), LOOK),
-        (file("chs.ass", Ok(line(None, Some(1)))), LOOK),
+        (styled("chs.ass", Alignment::Parts), LOOK),
         (
             file("chs.ass", Ok(wrong_episode)),
             Verdict::Review(Doubt::Timing),
@@ -357,6 +346,31 @@ fn a_styled_script_in_sync_is_settled_and_any_other_stays_read_only() -> Result<
             elsewhere
         );
     }
+    Ok(())
+}
+
+#[test]
+fn parts_with_different_shifts_are_one_fix_without_ai() -> Result<(), String> {
+    let text = "Close the door.";
+    let parts = || assessment(Alignment::Parts, text);
+    let checked = check(
+        vec![file("en.srt", Ok(parts()))],
+        &[Target::English],
+        Report::default(),
+    )?;
+    let result = &checked.results[0];
+    assert_eq!(result.verdict, Verdict::Fix(Change::Matched));
+    assert!(!result.ai && result.untimed.is_empty());
+    let preview = &checked.previews[0];
+    assert_eq!(preview.proposal, Proposal::Matched);
+    assert_eq!(preview.cues[0].proposed, Some(2_250..3_250));
+    // An embedded track has no file to correct.
+    let embedded = Candidate {
+        origin: Origin::Embedded(2),
+        ..file("en.track-2.srt", Ok(parts()))
+    };
+    let checked = check(vec![embedded], &[Target::English], Report::default())?;
+    assert_eq!(verdicts(&checked), [LOOK]);
     Ok(())
 }
 
@@ -392,16 +406,6 @@ fn only_files_with_uncertain_timing_are_left_to_ai() -> Result<(), String> {
         ..assessment(FITS, "Close the door.")
     };
     let lost = || unclear(ReviewReason::SpeechMismatch);
-    let disputed = Assessment {
-        timing: Ok(Evidence::Speech(SpeechFit {
-            alignment: LATE,
-            sections: 5,
-            max_lag_ms: 0,
-            worst_boundary: Some((1, 400)),
-            unmatched: None,
-        })),
-        ..lost()
-    };
     let tries = |files: Vec<Candidate>| -> Result<Vec<Untimed>, String> {
         let checked = check(files, &[Target::English], Report::default())?;
         let result = &checked.results[0];
@@ -413,7 +417,6 @@ fn only_files_with_uncertain_timing_are_left_to_ai() -> Result<(), String> {
         (lost(), first(false)),
         (unclear(ReviewReason::AmbiguousSpeech), first(false)),
         (unclear(ReviewReason::WeakSpeech), first(false)),
-        (disputed, first(false)),
         // Another episode, or a styled script that cannot be saved.
         (unclear(ReviewReason::EpisodeMismatch), vec![]),
         (
@@ -425,6 +428,7 @@ fn only_files_with_uncertain_timing_are_left_to_ai() -> Result<(), String> {
         ),
         (assessment(FITS, "Close the door."), vec![]),
         (assessment(LATE, "Close the door."), vec![]),
+        (assessment(Alignment::Parts, "Close the door."), vec![]),
     ] {
         assert_eq!(tries(vec![file("en.srt", Ok(result))])?, expected);
     }

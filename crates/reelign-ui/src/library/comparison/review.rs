@@ -3,26 +3,10 @@ use super::{
     summary,
 };
 use crate::theme::{INK, SOFT, primary, secondary};
-use gpui::{Context, Div, FontWeight, ListOffset, ListState, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, ListOffset, div, prelude::*, px, rgb};
 use reelign_app::{Assessment, Review};
 
-pub(super) fn warning(line: usize, error: Option<u32>) -> String {
-    match error {
-        Some(ms) => format!(
-            "Check line {line}. The initial estimate differs from detected speech by {ms} ms."
-        ),
-        None => format!("Check line {line}. It has no distinct speech boundaries."),
-    }
-}
-
 pub(super) fn explanation(a: &Assessment) -> String {
-    if let Some((line, error)) = a.disputed_boundary() {
-        return format!(
-            "Review · {} · {}",
-            proposal(a.alignment()),
-            warning(line, error)
-        );
-    }
     let Some(review) = &a.review else {
         return proposal(a.alignment());
     };
@@ -65,27 +49,12 @@ pub(super) fn explanation(a: &Assessment) -> String {
     )
 }
 
-pub(super) fn cue_list(count: usize, disputed_line: Option<usize>) -> ListState {
-    let cues = rows(count);
-    if let Some(line) = disputed_line {
-        cues.scroll_to(ListOffset {
-            item_ix: line - 1,
-            ..Default::default()
-        });
-    }
-    cues
-}
-
 impl Inspection {
     pub(super) fn new(candidate: usize, assessment: &Assessment) -> Self {
-        let line = assessment.disputed_boundary().map(|(line, _)| line);
-        let section = line
-            .zip(assessment.review.as_ref())
-            .map_or(0, |(line, review)| review.section_for_cue(line - 1));
         Self {
             candidate,
-            section,
-            cues: cue_list(assessment.cues.len(), line),
+            section: 0,
+            cues: rows(assessment.cues.len()),
             save: Save::Ready,
         }
     }
@@ -157,9 +126,6 @@ impl Library {
             let status = review.validate(&a.cues);
             let valid = status.is_ok();
             let mut hints = Vec::new();
-            if let Some((line, ms)) = a.disputed_boundary() {
-                hints.push(warning(line, ms));
-            }
             match status {
                 Err(error) => hints.push(error),
                 Ok(separated) => {

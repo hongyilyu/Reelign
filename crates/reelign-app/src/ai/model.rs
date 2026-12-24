@@ -29,19 +29,10 @@ pub(crate) struct Source {
     pub sha256: String,
 }
 
-/// Recognizes the words.
 pub(crate) const WORDS: &str = "ggml-large-v3-turbo-q5_0.bin";
-/// Finds where anyone speaks at all.
-pub(crate) const VOICE: &str = "ggml-silero-v6.2.0.bin";
 
 pub(crate) fn sources() -> Vec<Source> {
     vec![
-        Source {
-            url: "https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin".into(),
-            name: VOICE,
-            size: 885_098,
-            sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987".into(),
-        },
         Source {
             url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin".into(),
             name: WORDS,
