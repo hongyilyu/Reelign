@@ -492,10 +492,17 @@ fn a_language_that_could_not_be_checked_is_the_only_problem() {
         topic.headline(1, shelf.language(decision.cases[0])),
         "1 couldn’t be checked for English subtitles"
     );
-    // The sentence never passes a guess off as the language.
-    let mut guessed = film(Verdict::InSync);
-    guessed.editions[0].results[1].guess = true;
-    let shelf = two_languages(vec![guessed]);
+    // No text passes a guess off as the language.
+    let guessed = |verdict| {
+        let mut film = film(verdict);
+        film.editions[0].results[1].guess = true;
+        film
+    };
+    let shelf = two_languages(vec![guessed(late(1_800))]);
+    let text = "Simplified Chinese (a guess) 1.8 s late";
+    assert_eq!(shelf.brief(&shelf.decisions[0]), text);
+    assert_eq!(status(&shelf.catalog.items[0]), text);
+    let shelf = two_languages(vec![guessed(Verdict::InSync)]);
     assert_eq!(
         shelf.sentence(&shelf.decisions[0]),
         "Cannot check Moon.en.srt (Expected a UTF-8 subtitle). \

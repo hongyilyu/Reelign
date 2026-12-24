@@ -472,9 +472,12 @@ impl Shelf {
 
     /// Two or three words for lists.
     pub fn brief(&self, decision: &Decision) -> String {
-        let mut what = brief(decision.cases[0].problem);
-        if let Some(language) = self.language(decision.cases[0]) {
-            what = format!("{language} {what}");
+        let case = decision.cases[0];
+        let mut what = brief(case.problem);
+        if self.language(case).is_some()
+            && let Some(result) = self.outcome(case)
+        {
+            what = format!("{} {what}", label(result));
         }
         match self.titles(decision) {
             1 => what,
@@ -824,12 +827,15 @@ pub(super) fn status(item: &Item) -> String {
         Mark::Decide | Mark::Stuck => {
             let mut editions = item.editions.iter();
             let first = editions.find_map(|e| Some((e, e.problems().next()?)));
-            first.map_or_else(String::new, |(edition, problem)| match problem.target() {
-                // The other languages can be fine.
-                Some(target) if edition.results.len() > 1 => {
-                    format!("{} {}", target.label(), brief(problem))
+            first.map_or_else(String::new, |(edition, problem)| {
+                let result = problem.target().and_then(|t| edition.outcome(t));
+                match result {
+                    // The other languages can be fine.
+                    Some(result) if edition.results.len() > 1 => {
+                        format!("{} {}", label(result), brief(problem))
+                    }
+                    _ => brief(problem),
                 }
-                _ => brief(problem),
             })
         }
     }

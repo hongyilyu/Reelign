@@ -29,14 +29,12 @@ use crate::{
 const ANSWER: &str = "answer";
 
 impl Library {
-    /// What there is to read scrolls. Controls stay below it, in view at any height,
-    /// unless a guess has to be read before the language can be trusted.
+    /// What there is to read scrolls. Controls stay below it, in view at any height.
     /// `alone` means that the panel fills a small window.
     pub(in crate::library) fn side(&self, alone: bool, cx: &Context<Self>) -> Option<AnyElement> {
         // Room for the picture matters most while the subtitles are being moved.
         let tight = alone && self.adjusting();
         let mut error = self.error.as_ref();
-        let mut unread = false;
         let (content, controls) = match self.panel.as_ref()? {
             Panel::Row(key) => (self.row_panel(key, cx)?, div()),
             Panel::Title(subject) => match self.shelf.decision_for(*subject) {
@@ -44,9 +42,6 @@ impl Library {
                     let decision = &self.shelf.decisions[index];
                     // A failed undo is already the sentence above.
                     error = error.filter(|error| **error != self.shelf.sentence(decision));
-                    // A guess is always the only case of its decision.
-                    let result = self.shelf.outcome(decision.cases[0]);
-                    unread = !self.adjusting() && result.is_some_and(|r| r.guess);
                     self.decision(decision, subject.0, tight, cx)
                 }
                 None => {
@@ -54,11 +49,6 @@ impl Library {
                     self.settled(item, edition, cx)
                 }
             },
-        };
-        let (inline, fixed) = if unread {
-            (Some(controls), None)
-        } else {
-            (None, Some(controls))
         };
         let undo = (!tight).then(|| self.taken_back(cx)).flatten();
         // Its own ground, since the picture can scroll below it.
@@ -82,14 +72,13 @@ impl Library {
                         .min_h_0()
                         .overflow_y_scroll()
                         .px(px(PANEL_PADDING))
-                        .child(content)
-                        .children(inline),
+                        .child(content),
                 )
                 .child(
                     div()
                         .flex_shrink_0()
                         .px(px(PANEL_PADDING))
-                        .children(fixed)
+                        .child(controls)
                         .children(error.map(|error| alert(error).mt_4()))
                         .children(undo.map(|undo| undo.mt_5())),
                 )
@@ -296,9 +285,13 @@ impl Library {
         if !gaps.is_empty() && !matches!(case.problem, Problem::Result(_, Verdict::Blocked)) {
             content = content.child(soft(reasons(gaps)).mt_2());
         }
-        if self.shelf.outcome(case).is_some_and(|o| o.guess) {
+        let guess = self.shelf.outcome(case).is_some_and(|o| o.guess);
+        if guess {
             let doubt = "The file could be in another of your languages. Read the lines first.";
             content = content.child(soft(doubt).mt_2());
+        } else if matches!(case.problem, Problem::Result(_, Verdict::Missing)) {
+            let guess = edition.results.iter().find(|r| r.guess).map(guess_note);
+            content = content.children(guess.map(|note| soft(note).mt_2()));
         }
         let candidates = case
             .problem
@@ -355,6 +348,10 @@ impl Library {
                 let editions: Vec<_> = items.flat_map(|item| &item.editions).collect();
                 el.child(self.links(edition, &editions, asks, cx))
             });
+        if guess {
+            // The buttons scroll with the lines, so that the lines come first.
+            return (content.child(controls), div());
+        }
         (content, controls)
     }
 
@@ -726,26 +723,22 @@ impl Library {
             );
         }
         let wanted = item.editions.iter().filter(|e| e.wanted());
-        let mut results = wanted.flat_map(|e| &e.results);
-        let guess = results.find(|r| r.verdict == Verdict::InSync && r.guess);
-        if let Some(result) = guess.filter(|_| state == Mark::Fine) {
-            content = content.child(
-                soft(format!(
-                    "The file for {} could be in another of your languages.",
-                    result.target.label()
-                ))
-                .mt_2(),
-            );
+        let fine = wanted
+            .flat_map(|e| e.results.iter().map(move |r| (e, r)))
+            .filter(|(_, r)| r.verdict == Verdict::InSync && state == Mark::Fine);
+        if let Some((_, result)) = fine.clone().find(|(_, r)| r.guess) {
+            content = content.child(soft(guess_note(result)).mt_2());
         }
-        let mut wanted = item.editions.iter().filter(|e| e.wanted());
-        let open = wanted.find_map(|e| {
-            let gap = |r: &&Outcome| r.verdict == Verdict::InSync && !r.gaps.is_empty();
-            Some((e, e.results.iter().find(gap)?))
-        });
-        let open = open.filter(|_| state == Mark::Fine);
-        if let Some((_, result)) = open {
-            // Each language can have its own, and one retry only covers one of them.
-            let text = format!("{}. {}", result.target.label(), reasons(&result.gaps));
+        // One search at a time, with the retry for it. Files and details lists them all.
+        let open = fine.clone().find(|(_, r)| !r.gaps.is_empty());
+        if let Some((edition, result)) = open {
+            let mut text = reasons(&result.gaps);
+            if edition.results.len() > 1 {
+                text = format!("{}. {text}", result.target.label());
+            }
+            if item.editions.len() > 1 {
+                content = content.child(soft(file_name(edition)).text_sm());
+            }
             content = content.child(soft(text).mt_2());
         }
         let retry = open
@@ -855,6 +848,11 @@ fn sentence_case(text: &str) -> String {
     let mut chars = text.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string());
     format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+}
+
+fn guess_note(result: &Outcome) -> String {
+    let language = result.target.label();
+    format!("The file for {language} could be in another of your languages.")
 }
 
 fn file_name(edition: &Edition) -> String {
