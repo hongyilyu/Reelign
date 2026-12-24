@@ -8,7 +8,7 @@ Reelign is a desktop application in development for finding and synchronizing ex
 
 ## Run Reelign
 
-Use stable Rust with Cargo and a native build toolchain. Install FFmpeg with both `ffmpeg` and `ffprobe` on your PATH. The desktop targets macOS and Linux. On Linux, use a Wayland or X11 session with a working desktop file picker.
+Use stable Rust with Cargo and a native build toolchain, including CMake, a C++ compiler and Clang for the speech recognition library. Install FFmpeg with both `ffmpeg` and `ffprobe` on your PATH. The desktop targets macOS and Linux. On Linux, use a Wayland or X11 session with a working desktop file picker.
 
 ```sh
 cargo run --locked -p reelign-ui
@@ -35,7 +35,7 @@ A different edit can require different delays in different scenes. If there is n
 
 For embedded text, Reelign first checks the track against speech and applies any measured correction to its timestamps. It can then use those times to suggest section shifts for another track. Blu-ray PGS image timestamps can also provide estimates for review. Reelign cannot read the words in these images or verify their timing against the dialogue. If the speed differs and every start and end matches after scaling, the preview shows a multiplier such as ×1.041667. The adjustment buttons shift the lines after scaling. Conflicting estimates leave the adjustment to you. **Next section** jumps to each change. Use the one-second and 50 ms controls to adjust the displayed range. **Reset** restores that range's original estimate. If the final line extends past the video, the preview indicates that its end will be shortened to the video runtime.
 
-When Reelign cannot identify the section shifts, **Adjust timing** applies a manual shift to the whole file. Try another file if different sections need different changes. A conflicting episode number blocks correction. Timing alone cannot confirm episode identity or translation quality. The app analyzes speech locally without transcription or translation. Music and sound effects can make speech detection unreliable. Even a good match can miss an isolated line or a brief edit. Check the timing on both sides of scene changes before saving.
+When Reelign cannot identify the section shifts, **Adjust timing** applies a manual shift to the whole file. Try another file if different sections need different changes. A conflicting episode number blocks correction. Timing alone cannot confirm episode identity or translation quality. This screen analyzes speech on your computer without transcribing it. Music and sound effects can make speech detection unreliable. Even a good match can miss an isolated line or a brief edit. Check the timing on both sides of scene changes before saving.
 
 The automatic speech comparison covers shifts up to two minutes in either direction and one playback speed adjustment of up to 5%. It needs at least nine distinct dialogue intervals spanning 20 seconds. It checks short stretches throughout the video for matching speech starts. When the evidence is weak or a scene changes timing, the app asks you to review it. Use numbered SRT entries with comma-separated milliseconds, for example `00:00:05,200 --> 00:00:07,772`. The limits are 4 MiB per subtitle and 16 MiB of successfully parsed subtitles per batch. Video size does not count toward either limit. Decoding stops after 12 hours of audio. An audio or embedded subtitle read times out after 90 seconds without data.
 
@@ -74,13 +74,13 @@ For Chinese, Reelign goes by the text of a file. A name or an online label in th
 
 A subtitle file that Reelign cannot read, or an online search that fails, affects only the languages it could have supplied. If nothing else was found for a language, it **couldn’t be checked**, and the title says why. Your other languages keep their results, and you can save their fixes. After repairing a file, use **Check again**. After a failed search, use **Retry online**. Until then the title keeps mentioning that search. If the video itself is unreadable, its audio cannot be decoded or its files changed during the check, the whole title **couldn’t be checked**.
 
-Reelign stores folder paths, check requests, results and preview text in SQLite at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS. **Remove** forgets a folder's catalog and undo records and leaves its files in place, including any hidden backups. Verify interrupted saves first. If the original folder or a required backup is permanently gone, an unverified copy may prevent removal of one edition. **Remove** discards the history for the entire folder. Adding it again skips marked copies and leaves their names occupied.
+Reelign stores folder paths, check requests, results, preview text and the words recognized for AI timing in SQLite at `$XDG_DATA_HOME/reelign/reelign.sqlite` on Linux (by default `~/.local/share/reelign/reelign.sqlite`) or `~/Library/Application Support/reelign/reelign.sqlite` on macOS. **Remove** forgets a folder's catalog and undo records and leaves its files in place, including any hidden backups. Verify interrupted saves first. If the original folder or a required backup is permanently gone, an unverified copy may prevent removal of one edition. **Remove** discards the history for the entire folder. Adding it again skips marked copies and leaves their names occupied.
 
 ### Fix a title
 
 If a track already plays alongside the video and appears to fit, Reelign leaves it alone. This includes embedded tracks and ASS or SSA files next to the video. A playable track can still belong to the wrong edition. Check the dialogue and timing before watching. A download still needs a file on disk. An SRT in GBK, Big5 or UTF-16 needs a UTF-8 copy even if it fits, because [Plex recommends UTF-8](https://support.plex.tv/articles/200471133-adding-local-subtitles-to-your-media/) and may show the wrong characters otherwise. Reelign cannot save styled scripts, so one in GBK or Big5 asks for a look. **Prepare a single clear match automatically** in Settings opens the decision when only one clear fix remains and no search for that language failed. You still approve saves. If a line disagrees with the overall timing or the app cannot separate two lines in continuous speech, review the highlighted line against the video. The speech detector can miss short edits.
 
-1. Read what is wrong and compare the picture with the lines below it. For downloads, check the source, language and edition individually. **Copy** keeps the original SRT timing and text. **Fix** saves a corrected copy. **Fix all** does the same for each episode of the season listed in the panel, or for each title on a line of the summary.
+1. Read what is wrong and compare the picture with the lines below it. For downloads, check the source, language and edition individually, unless AI timing compared their words with the film. **Copy** keeps the original SRT timing and text. **Fix** saves a corrected copy. **Fix all** does the same for each episode of the season listed in the panel, or for each title on a line of the summary.
 2. If the result sounds slightly off, select **Adjust** and move the subtitles with the buttons or by dragging the dark bars. The adjustment is added to the proposed shift of each file being saved.
 3. If several files fit, pick one. If the subtitles were made for a different cut, check the lines around each cut before saving the copy. For a disputed SRT, **Review timing** opens the highlighted line. Check it against the video before selecting **Review local export** and **Export reviewed timing**. This keeps the proposed times, including any remaining error. **Open video** lets you adjust a local file manually.
 4. If a title has no subtitles, say whether you need them. **No** settles it for good, for that language only if you picked several. **Yes** keeps it on the list. Put a file next to the video and select **Check again**, or choose **Search online** after configuring [online sources](SOURCES.md). For a group of episodes, **Check again** and **Not needed** apply to the group. **Search online** searches once for the displayed episode, file and language, even with online library checks off. Review the result here to copy it, fix it or leave it alone. To change your mind, open the title and select **I do need subtitles**, **I don’t need subtitles** or, after a yes, **Not needed**.
@@ -98,13 +98,37 @@ The library can save checked local and downloaded SRT files. Embedded tracks and
 
 **Refresh the exact Plex item after saving** is a separate opt-in. Enable it before saving a checked, mapped item. Only a verified library copy qualifies. If the request fails, open **Files and details** and choose **Retry Plex refresh**. This checks the match and saved file again without writing another copy. A successful request does not confirm that Plex has indexed or selected the track. [Isolated tests](M4-VERIFICATION.md) cover this workflow. Live server compatibility and unattended saving remain unverified.
 
+### Let AI time what a check can’t
+
+A check compares sound with subtitle times. When that gives no reliable answer, AI timing can compare words instead. It is off by default. The single-video screen never uses it.
+
+1. Get an [OpenAI API key](https://platform.openai.com/api-keys) with credit. A ChatGPT subscription doesn’t include API use.
+2. Open **Settings**. Under **AI timing**, turn on **Try AI when a check can’t fix the timing** and select **Paste key**.
+3. Select **Save**. Reelign downloads a 574 MB speech model once. It then starts on every title marked **timing unclear** or **different cut**, without another click.
+
+A film can take from several minutes to more than an hour, depending on its length and your computer. Checks go first: no film starts while a check is waiting. **Pause** stops AI timing too. If you pause or quit while Reelign recognizes the speech of a film, it starts that film again later. Recognized speech is kept, so another subtitle, another language or a retry doesn’t repeat it.
+
+To work on several films at once, change the number under **AI timing**. Each film needs about 2 GB of memory. A higher number applies at once. After you lower it, films in progress still finish.
+
+AI timing tries the files in order until one fits.
+
+- **A fix is ready.** The summary lists it under **can be fixed with AI timing**, with the usual **Fix** and **Fix all**. **Fix all** includes downloads here, because their words were compared with the film. A file whose language or kind of Chinese is a guess is listed under **need a closer look** instead, so you see its lines first. Nothing is saved until you click.
+- **The file already fits.** The title needs nothing, or offers a copy with the original times. If the text leaves open which kind of Chinese it is, you still take a look.
+- **It fits, but can’t be saved.** The file name doesn’t clearly show the language, as in `Show.S01E01.YYeTs.srt`. The title says so.
+- **Nothing fits.** The title says that no good subtitle was found, or names another kind of Chinese that you have.
+- **AI timing can’t go on.** For a refused key, missing credit, a lost connection or a failed download, the library shows the reason once. Fix the problem and select **Try again**. This resumes every waiting title. Films on a drive that is not connected wait until it is back, and then carry on by themselves.
+
+AI timing only moves lines. It never changes, translates or adds text. It accepts a file if at least half of the lines match words in the film and at least 60% of those matches agree with the lines around them. A few lines can still be off, so check a scene before you watch. If a stretch has too few reliable matches, for example because of songs, poor sound or a cut just before the end, it moves with the lines around it. A cut hidden there can go unnoticed, and those lines can be off by the size of that cut. Styled scripts, forced tracks, files for another episode and titles with an unclear name stay with you.
+
+[What leaves your computer](SOURCES.md#ai-timing) lists exactly what OpenAI receives.
+
 ### Development checks
 
 The [speech tests](crates/reelign-align/tests/speech.rs) cover timing recovery, ambiguity, silence and cuts. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video in a temporary folder, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. The same command tests styled embedded tracks and retries against local service doubles with temporary video and catalog files.
 
 ```sh
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored --nocapture
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored --nocapture --skip ai::trial
 ```
 
 The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/accuracy.rs). Independent editions still need separate evaluation.
@@ -114,6 +138,13 @@ cargo test --locked -p reelign-align --test accuracy -- --nocapture
 cargo test --locked --workspace
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+```
+
+The optional [AI timing trial](crates/reelign-app/src/ai/trial.rs) runs speech recognition, matching and placement on real films and compares the result with times found independently. It needs the speech model, an OpenAI key and your own films. Its first lines describe the folder.
+
+```sh
+cargo build --locked --release -p reelign-ui
+REELIGN_TRIAL=/path/to/trial REELIGN_BIN="$PWD/target/release/reelign" cargo test --locked --release -p reelign-app --lib ai::trial -- --ignored --nocapture
 ```
 
 To compare the five synthetic subtitle-only tracks with [FFsubsync](https://github.com/smacke/ffsubsync) and [ALASS](https://github.com/kaegi/alass), install `ffsubsync` and `alass-cli` on your PATH and run the optional test below. The [benchmark](crates/reelign-app/tests/baselines.rs) uses temporary SRT files and reports median, 95th-percentile and maximum error across all 144 entry boundaries per track. Neither tool is needed to run Reelign.
@@ -158,7 +189,7 @@ These are examples. The app has no fixed language pair. A bilingual track contai
 
 ### Online sources
 
-Reelign checks [OpenSubtitles.com](https://ai.opensubtitles.com/api-docs) before [SubDL](https://subdl.com/api-doc/) when both are enabled. Users choose which sources to enable and supply any required account access. Reelign prefers local candidates and respects download limits. An unavailable service never prevents local checks. Online searches send only the lookup fields needed by that service. Video and audio stay on the local network.
+Reelign checks [OpenSubtitles.com](https://ai.opensubtitles.com/api-docs) before [SubDL](https://subdl.com/api-doc/) when both are enabled. Users choose which sources to enable and supply any required account access. Reelign prefers local candidates and respects download limits. An unavailable service never prevents local checks. Online searches send only the lookup fields needed by that service. Video and audio stay on the local network. If you turn on [AI timing](#let-ai-time-what-a-check-cant), OpenAI receives the recognized words and subtitle text.
 
 ## Library and review
 
@@ -174,6 +205,7 @@ Reelign checks [OpenSubtitles.com](https://ai.opensubtitles.com/api-docs) before
 | A track in a separate folder or download fits without correction | Save it unchanged if the destination is safe |
 | One candidate has a reliable correction across the whole edition | Save a retimed copy and record how to undo it |
 | Candidates disagree, evidence is sparse, or an edit is ambiguous | Show the alternatives and the reason for review |
+| The timing stays uncertain and AI timing is on | Match the lines to the recognized words. Propose the first file that fits, or report that no good subtitle was found |
 | All enabled searches finished and found no suitable track | Mark the target missing and offer another search |
 | A source failed and the search is inconclusive | Offer a retry and retain any useful candidates |
 
@@ -188,4 +220,4 @@ Safety takes priority over preference. Reject a wrong episode regardless of form
 | 3. Expand discovery | Expand embedded format support, read local ASS/SSA, add configurable online search and connect Plex directly. A failed Plex import still leaves the folder workflow usable. |
 | 4. Enable assisted saving | Validate automatic decisions on held-out media, protect originals, verify writes on mounted shares, support undo and refresh the affected Plex item when enabled. |
 
-The MVP uses deterministic alignment throughout. It excludes playback, AI, transcription, translation, optical character recognition, plugins and additional media servers. The [engineering plan](DESIGN.md) gives the implementation and acceptance tests.
+The MVP aligns deterministically. Optional [AI timing](#let-ai-time-what-a-check-cant) takes over only where that finds no answer. The MVP excludes playback, translation, new subtitle text, optical character recognition, plugins and additional media servers. The [engineering plan](DESIGN.md) gives the implementation and acceptance tests.

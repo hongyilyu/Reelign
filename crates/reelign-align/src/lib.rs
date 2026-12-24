@@ -5,6 +5,8 @@
 
 use std::{fmt, ops::Range};
 
+mod matches;
+pub use matches::{Placement, place};
 mod sections;
 pub use sections::{Section, review_sections};
 mod speech;

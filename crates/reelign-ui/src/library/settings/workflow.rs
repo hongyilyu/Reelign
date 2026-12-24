@@ -1,10 +1,9 @@
-use gpui::{Context, Div, FontWeight, Role, Stateful, div, prelude::*, rgb};
+use gpui::{Context, Div, FontWeight, Role, Stateful, Window, div, prelude::*, rgb};
 use reelign_app::{
     PAUSE_BEFORE_CHANGING_SOURCES, ProviderKey, ProviderKeys, SavePreference, SettingsSnapshot,
-    SourceChoices,
 };
 
-use super::{Library, Settings, WorkflowEdit, alert};
+use super::{Editor, Library, MEMORY, Settings, WorkflowEdit, alert};
 use crate::theme::{LINE, PAPER, SOFT, TODO, secondary, soft};
 
 fn options() -> Div {
@@ -15,6 +14,7 @@ fn options() -> Div {
 pub(super) enum Provider {
     OpenSubtitles,
     SubDL,
+    OpenAI,
 }
 
 impl Provider {
@@ -22,14 +22,19 @@ impl Provider {
         match self {
             Self::OpenSubtitles => "OpenSubtitles",
             Self::SubDL => "SubDL",
+            Self::OpenAI => "OpenAI",
         }
     }
 
-    fn selected(self, choices: SourceChoices) -> bool {
+    fn label(self) -> &'static str {
         match self {
-            Self::OpenSubtitles => choices.opensubtitles,
-            Self::SubDL => choices.subdl,
+            Self::OpenAI => "Try AI when a check can’t fix the timing",
+            _ => self.name(),
         }
+    }
+
+    fn selected(self, mut settings: SettingsSnapshot) -> bool {
+        self.enabled(&mut settings).is_some_and(|on| *on)
     }
 
     fn key_status(self, edit: &WorkflowEdit) -> (bool, bool) {
@@ -39,13 +44,16 @@ impl Provider {
                 edit.keys.opensubtitles.is_some(),
             ),
             Self::SubDL => (edit.saved.keys.subdl, edit.keys.subdl.is_some()),
+            Self::OpenAI => (edit.saved.keys.openai, edit.keys.openai.is_some()),
         }
     }
 
-    fn enabled(self, choices: &mut SourceChoices) -> &mut bool {
+    /// Missing while the file that holds the choice cannot be read.
+    fn enabled(self, settings: &mut SettingsSnapshot) -> Option<&mut bool> {
         match self {
-            Self::OpenSubtitles => &mut choices.opensubtitles,
-            Self::SubDL => &mut choices.subdl,
+            Self::OpenSubtitles => settings.sources.as_mut().map(|s| &mut s.opensubtitles),
+            Self::SubDL => settings.sources.as_mut().map(|s| &mut s.subdl),
+            Self::OpenAI => Some(&mut settings.workflow.ai),
         }
     }
 
@@ -53,6 +61,7 @@ impl Provider {
         match self {
             Self::OpenSubtitles => &mut keys.opensubtitles,
             Self::SubDL => &mut keys.subdl,
+            Self::OpenAI => &mut keys.openai,
         }
     }
 }
@@ -74,33 +83,35 @@ impl WorkflowEdit {
     }
 
     pub(super) fn changed(&self) -> bool {
-        self.draft.workflow != self.saved.workflow || self.sources_changed()
+        self.draft.workflow != self.saved.workflow
+            || self.keys.openai.is_some()
+            || self.sources_changed()
     }
 
     pub(super) fn missing_key(&self) -> Option<&'static str> {
-        let draft = self.draft.sources?;
-        let saved = self.saved.sources?;
-        let missing = |provider: Provider| {
-            provider.selected(draft)
-                && !provider.selected(saved)
-                && provider.key_status(self) == (false, false)
-        };
-        if missing(Provider::OpenSubtitles) {
-            Some("Paste an OpenSubtitles API key or turn off OpenSubtitles.")
-        } else if missing(Provider::SubDL) {
-            Some("Paste a SubDL API key or turn off SubDL.")
-        } else {
-            None
-        }
+        let mut providers =
+            [Provider::OpenSubtitles, Provider::SubDL, Provider::OpenAI].into_iter();
+        providers.find_map(|provider| self.needs_key(provider))
     }
 
-    fn sources(&self, active: bool, cx: &Context<Library>) -> Div {
+    fn needs_key(&self, provider: Provider) -> Option<&'static str> {
+        let missing = provider.selected(self.draft)
+            && !provider.selected(self.saved)
+            && provider.key_status(self) == (false, false);
+        missing.then_some(match provider {
+            Provider::OpenSubtitles => "Paste an OpenSubtitles API key or turn off OpenSubtitles.",
+            Provider::SubDL => "Paste a SubDL API key or turn off SubDL.",
+            Provider::OpenAI => "Paste an OpenAI API key or turn off AI timing.",
+        })
+    }
+
+    fn sources(&self, checking: bool, cx: &Context<Library>) -> Div {
         let Some(choices) = self.draft.sources else {
             return options().child(alert(
                 "Check the format and owner-only permissions of sources.json, then reopen Settings. Saving, review and refresh preferences are still available.",
             ));
         };
-        if active {
+        if checking {
             return options()
                 .child(if choices.library {
                     "Online library search is on."
@@ -131,15 +142,19 @@ impl WorkflowEdit {
                     ))
                 },
             )
-            .child(self.provider(Provider::OpenSubtitles, choices, cx))
-            .child(self.provider(Provider::SubDL, choices, cx))
-            .children(self.missing_key().map(alert))
+            .child(self.provider(Provider::OpenSubtitles, cx))
+            .child(self.provider(Provider::SubDL, cx))
+            .children(
+                (self.needs_key(Provider::OpenSubtitles))
+                    .or_else(|| self.needs_key(Provider::SubDL))
+                    .map(alert),
+            )
             .child(soft(
                 "Paste a key to add or replace it on Save. Keys stay in owner-only files.",
             ))
     }
 
-    pub(super) fn sections(&self, active: bool, cx: &Context<Library>) -> [Div; 3] {
+    pub(super) fn sections(&self, checking: bool, cx: &Context<Library>) -> [Div; 3] {
         let toggle = |label, field: fn(&mut reelign_app::WorkflowSettings) -> &mut bool| {
             let mut draft = self.draft.workflow;
             choice(
@@ -193,23 +208,17 @@ impl WorkflowEdit {
             .child(soft(
                 "Requires a verified item in a configured Plex folder.",
             ));
-        [self.sources(active, cx), saving, automation]
+        [self.sources(checking, cx), saving, automation]
     }
 
-    fn provider(
-        &self,
-        provider: Provider,
-        choices: SourceChoices,
-        cx: &Context<Library>,
-    ) -> Stateful<Div> {
+    fn provider(&self, provider: Provider, cx: &Context<Library>) -> Stateful<Div> {
         let name = provider.name();
         let toggle = choice(
-            name,
-            provider.selected(choices),
+            provider.label(),
+            provider.selected(self.draft),
             Role::CheckBox,
             move |settings| {
-                if let Some(sources) = &mut settings.sources {
-                    let selected = provider.enabled(sources);
+                if let Some(selected) = provider.enabled(settings) {
                     *selected = !*selected;
                 }
             },
@@ -227,10 +236,11 @@ impl WorkflowEdit {
             .flex()
             .items_center()
             .gap_2()
-            .child(toggle.flex_1())
-            .child(div().text_color(rgb(SOFT)).child(status))
+            .child(toggle.flex_1().min_w_0())
+            .child(div().flex_shrink_0().text_color(rgb(SOFT)).child(status))
             .child(
                 secondary(("paste-key", provider as usize), "Paste key")
+                    .flex_shrink_0()
                     .aria_label(format!("Paste {name} API key"))
                     .aria_description(status)
                     .cursor_pointer()
@@ -239,7 +249,9 @@ impl WorkflowEdit {
                         else {
                             return;
                         };
-                        if editor.saving.is_some() || view.shelf.catalog.active {
+                        // Searches must not lose their key halfway. AI timing reads its own each time.
+                        let busy = view.shelf.catalog.checking && provider != Provider::OpenAI;
+                        if editor.saving.is_some() || busy {
                             return;
                         }
                         let Some(edit) = &mut editor.workflow else {
@@ -267,6 +279,47 @@ impl WorkflowEdit {
             .id(("provider", provider as usize))
             .child(row)
             .children(error.map(|(_, message)| alert(message)))
+    }
+}
+
+impl Library {
+    pub(super) fn ai_section(
+        &self,
+        editor: &Editor,
+        edit: &WorkflowEdit,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let field = editor
+            .films
+            .view(
+                "film-limit",
+                "Films timed with AI at a time",
+                format!("Default is 1. {MEMORY}"),
+                |editor| &mut editor.films,
+                editor.saving.is_none() && editor.films.input.is_focused(window),
+                cx,
+            )
+            .aria_max_numeric_value(16.);
+        let on = edit.saved.workflow.ai && !edit.changed();
+        let stopped = self.shelf.catalog.ai_stopped.as_ref().filter(|_| on);
+        options()
+            .child(edit.provider(Provider::OpenAI, cx))
+            .children(edit.needs_key(Provider::OpenAI).map(alert))
+            .children(stopped.map(|reason| self.ai_stopped(reason, cx)))
+            .child(soft("Speech becomes text on this computer. OpenAI gets that text and the subtitle lines, never the audio."))
+            .child(soft("Needs an OpenAI API key and uses its credit, usually a few cents a film. Saving downloads a 574 MB speech model once."))
+            .child(
+                div()
+                    .mt_1()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(field)
+                    .child("films at a time"),
+            )
+            .children(editor.films.count.error().map(alert))
+            .child(soft(MEMORY))
     }
 }
 
@@ -316,7 +369,7 @@ fn choice(
                     })
                 }),
         )
-        .child(label)
+        .child(div().min_w_0().child(label))
         .on_click(cx.listener(move |view, _, _, cx| {
             if let Some(editor) = view.settings.as_mut().and_then(Settings::editor_mut)
                 && editor.saving.is_none()
@@ -325,7 +378,7 @@ fn choice(
                 let mut draft = workflow.draft;
                 edit(&mut draft);
                 // The worker can start between rendering a source control and its click.
-                if view.shelf.catalog.active && draft.sources != workflow.draft.sources {
+                if view.shelf.catalog.checking && draft.sources != workflow.draft.sources {
                     return;
                 }
                 workflow.draft = draft;
@@ -338,6 +391,7 @@ fn choice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reelign_app::SourceChoices;
 
     #[test]
     fn new_providers_require_their_own_stored_or_pasted_key() -> Result<(), reelign_app::Error> {
@@ -390,5 +444,24 @@ mod tests {
         edit.draft.sources = Some(SourceChoices::default());
         assert!(edit.sources_changed());
         assert_eq!(edit.missing_key(), None);
+    }
+
+    #[test]
+    fn ai_timing_needs_its_own_key_even_without_readable_sources() -> Result<(), reelign_app::Error>
+    {
+        let mut edit = WorkflowEdit::new(SettingsSnapshot::default());
+        assert!(edit.draft.sources.is_none() && !edit.changed());
+        edit.draft.workflow.ai = true;
+        assert!(edit.missing_key().is_some_and(|msg| msg.contains("OpenAI")));
+        edit.keys.openai = Some(ProviderKey::parse("sk-test".into())?);
+        assert_eq!(edit.missing_key(), None);
+        // A running check keeps its sources. AI timing has no part in them.
+        assert!(edit.changed() && !edit.sources_changed());
+        let mut saved = SettingsSnapshot::default();
+        saved.workflow.ai = true;
+        let mut edit = WorkflowEdit::new(saved);
+        edit.draft.workflow.ai = false;
+        assert_eq!(edit.missing_key(), None);
+        Ok(())
     }
 }

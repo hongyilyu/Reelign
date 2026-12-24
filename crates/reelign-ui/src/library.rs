@@ -21,7 +21,8 @@ use details::Page;
 use find::Find;
 use gpui::{
     ClickEvent, Context, Div, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState,
-    PathPromptOptions, Pixels, Role, Stateful, Task, Window, div, prelude::*, px, rgb,
+    PathPromptOptions, Pixels, Role, SharedString, Stateful, Task, Window, div, prelude::*, px,
+    rgb,
 };
 use map::Entry;
 use panel::{Answer, Evidence, Panel, Step, alert};
@@ -245,7 +246,8 @@ impl Library {
         }
         let done = self.shelf.count.done();
         self.pace = match self.pace {
-            _ if !self.shelf.catalog.active => None,
+            // How long AI timing takes says nothing about checks.
+            _ if !self.shelf.catalog.checking || self.shelf.count.with_ai > 0 => None,
             Some(pace) if pace.done <= done => Some(pace),
             _ => Some(Pace {
                 since: Instant::now(),
@@ -311,6 +313,7 @@ impl Library {
             Command::Recover(_) => Request::Writing("Checking what was saved…"),
             Command::Cancel => Request::Writing("Pausing…"),
             Command::Resume => Request::Writing("Resuming…"),
+            Command::StartAi => Request::Writing("Starting AI timing…"),
             Command::Leave(_)
             | Command::Reopen(_)
             | Command::Need(_)
@@ -359,10 +362,13 @@ impl Library {
                     view.send(Command::List, cx);
                 } else {
                     view.finish_step(cx);
-                    if view.shelf.catalog.active {
+                    let catalog = &view.shelf.catalog;
+                    let busy = catalog.active || view.model_download().is_some();
+                    let wait = if busy { 800 } else { 5_000 };
+                    if busy || catalog.away {
                         view.poll = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor()
-                                .timer(Duration::from_millis(800))
+                                .timer(Duration::from_millis(wait))
                                 .await;
                             let _ = this.update(cx, |view, cx| view.send(Command::List, cx));
                         }));
@@ -434,13 +440,29 @@ impl Library {
     }
 
     /// What the app is doing right now, when it is worth waiting for.
-    fn activity(&self) -> Option<&'static str> {
+    fn activity(&self) -> Option<SharedString> {
         match (&self.request, self.folder_work) {
-            (Request::Writing(status), _) => Some(status),
-            (_, Some(FolderWork::Choosing)) => Some("Choosing folders…"),
-            (_, Some(FolderWork::Scanning)) => Some("Looking for videos…"),
-            _ => None,
+            (Request::Writing(status), _) => Some((*status).into()),
+            (_, Some(FolderWork::Choosing)) => Some("Choosing folders…".into()),
+            (_, Some(FolderWork::Scanning)) => Some("Looking for videos…".into()),
+            _ => self.model_download().map(|(received, total)| {
+                let mb = |bytes: u64| bytes / 1_000_000;
+                let progress = match mb(received) {
+                    0 => String::new(),
+                    received => format!(" {received} of {} MB", mb(total)),
+                };
+                format!("Downloading the speech model…{progress}").into()
+            }),
         }
+    }
+
+    /// The speech model AI timing still has to get, unless something keeps it from trying.
+    fn model_download(&self) -> Option<(u64, u64)> {
+        let catalog = &self.shelf.catalog;
+        let on = self.workflow().is_some_and(|workflow| workflow.ai);
+        (on && catalog.wants_speech_model())
+            .then(|| self.backend.model_download())
+            .flatten()
     }
 
     fn bar(&self, narrow: bool, window: &Window, cx: &Context<Self>) -> Div {

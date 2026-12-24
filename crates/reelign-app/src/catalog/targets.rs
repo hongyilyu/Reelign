@@ -146,6 +146,8 @@ pub(crate) struct Reading {
     pub name: Hint,
     /// `Hint::Other` if the text is not Chinese.
     pub text: Hint,
+    /// The check read this file but could not settle its timing.
+    pub untimed: bool,
 }
 
 impl Reading {
@@ -157,7 +159,11 @@ impl Reading {
             text if name.chinese() || name == Hint::Unknown => text,
             _ => Hint::Other,
         };
-        Self { name, text }
+        Self {
+            name,
+            text,
+            untimed: false,
+        }
     }
 
     /// The part that decides about this request.

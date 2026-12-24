@@ -53,6 +53,28 @@ impl fmt::Display for SrtError {
 
 impl std::error::Error for SrtError {}
 
+/// Dialogue without its styling tags.
+pub fn without_tags(text: &str) -> String {
+    let mut rest = text;
+    let mut out = String::new();
+    while let Some(at) = rest.find(['<', '{']) {
+        let (before, tag) = rest.split_at(at);
+        out.push_str(before);
+        // "I <3 you" opens no tag.
+        let named =
+            tag[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '\\'));
+        let end = tag.find(if tag.starts_with('<') { '>' } else { '}' });
+        match end.filter(|_| named) {
+            Some(end) => rest = &tag[end + 1..],
+            None => {
+                out.push_str(&tag[..1]);
+                rest = &tag[1..];
+            }
+        }
+    }
+    out + rest
+}
+
 /// Parse a complete UTF-8 SubRip track in file order.
 ///
 /// Cue labels need not be consecutive. Starts may coincide and cues may

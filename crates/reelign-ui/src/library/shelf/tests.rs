@@ -16,6 +16,8 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
             downloaded: false,
             gaps: vec![],
             guess: false,
+            untimed: vec![],
+            ai: false,
             detail: String::new(),
         }],
         error: None,
@@ -29,6 +31,7 @@ fn edition(id: i64, verdict: Verdict) -> Edition {
         left: vec![],
         needs: Needs::default(),
         skipped: false,
+        ai: None,
     }
 }
 
@@ -242,6 +245,8 @@ fn two_languages_of_one_film_are_separate_decisions() {
         downloaded: false,
         gaps: vec![],
         guess: false,
+        untimed: vec![],
+        ai: false,
         detail: String::new(),
     });
     let shelf = Shelf::new(Catalog {
@@ -349,7 +354,11 @@ fn a_question_about_subtitles_is_asked_once() {
         let topic = |d: &Decision| (shelf.topic(d.cases[0]), d.cases.len());
         shelf.decisions.iter().map(topic).collect()
     };
-    let (ask, missing) = (Topic::Ask(Target::English), Topic::Missing(Target::English));
+    let (target, tried) = (Target::English, false);
+    let (ask, missing) = (
+        Topic::Ask { target, tried },
+        Topic::Missing { target, tried },
+    );
     assert_eq!(topics(&shelf), [(ask, 2), (ask, 1)]);
     // Yes for one episode leaves the question about the other.
     let yes = shelf.answered(&shelf.decisions[0].cases[..1], true);
@@ -743,4 +752,201 @@ fn a_copy_for_an_older_text_format_goes_where_players_will_use_it() {
         shelf.fix(d.cases[0], None, 0).map(|fix| fix.save)
     });
     assert!(saves.eq([Some(Save::Alternate), Some(Save::BesideVideo)]));
+}
+
+fn timed_by_ai(id: i64, title: &str, verdict: Verdict) -> Item {
+    let mut item = film(id, title, verdict);
+    item.editions[0].results[0].ai = true;
+    item
+}
+
+#[test]
+fn ai_fixes_have_their_own_line_and_downloads_among_them_need_no_look() {
+    let matched = Verdict::Fix(Change::Matched);
+    let mut download = timed_by_ai(2, "Moon", matched);
+    download.editions[0].results[0].downloaded = true;
+    let mut guess = timed_by_ai(3, "Paper Lanterns", matched);
+    guess.editions[0].results[0].guess = true;
+    let copy = timed_by_ai(4, "Winter Wiring", Verdict::Fix(Change::Copy));
+    let shelf = shelf(vec![film(1, "Harbor", late(2_100)), download, guess, copy]);
+    let case = |i: usize| shelf.decisions[i].cases[0];
+    let topics: Vec<_> = (0..4).map(|i| shelf.topic(case(i))).collect();
+    assert_eq!(topics, [Topic::Shift, Topic::Ai, Topic::Look, Topic::Ai]);
+    assert_eq!(Topic::Ai.headline(3, None), "3 can be fixed with AI timing");
+    assert_eq!(shelf.brief(&shelf.decisions[1]), "AI fix ready");
+    assert_eq!(
+        shelf.sentence(&shelf.decisions[1]),
+        "AI matched these subtitles to the speech."
+    );
+    let looks: Vec<_> = (0..4).map(|i| shelf.needs_own_look(case(i))).collect();
+    assert_eq!(looks, [false, false, true, false]);
+    assert!(shelf.fix(case(1), None, 0).is_some());
+}
+
+#[test]
+fn episodes_timed_by_ai_share_a_decision() {
+    let shelf = shelf(
+        (1..=3)
+            .map(|n| {
+                let mut item = episode(n, "Harbor", 1, n as u16, Verdict::Fix(Change::Matched));
+                item.editions[0].results[0].ai = true;
+                item
+            })
+            .collect(),
+    );
+    assert_eq!(shelf.decisions.len(), 1);
+    assert_eq!(shelf.brief(&shelf.decisions[0]), "3 episodes, AI fix ready");
+}
+
+#[test]
+fn a_download_in_another_form_needs_a_look_even_after_ai() {
+    let only = Verdict::Review(Doubt::Only {
+        found: Target::Traditional,
+        ready: true,
+    });
+    for (verdict, look) in [(only, true), (Verdict::Fix(Change::Matched), false)] {
+        let mut item = timed_by_ai(1, "Moon (2009)", verdict);
+        item.editions[0].results[0].downloaded = true;
+        let shelf = shelf(vec![item]);
+        assert_eq!(shelf.needs_own_look(shelf.decisions[0].cases[0]), look);
+    }
+}
+
+#[test]
+fn a_file_ai_could_time_but_not_save_says_why() {
+    let read_only = Verdict::Review(Doubt::ReadOnly);
+    for (item, reason) in [
+        (film(1, "Moon (2009)", read_only), "embedded"),
+        (timed_by_ai(1, "Moon (2009)", read_only), "file name"),
+    ] {
+        let shelf = shelf(vec![item]);
+        let sentence = shelf.sentence(&shelf.decisions[0]);
+        assert!(sentence.contains(reason), "{sentence}");
+        assert_eq!(shelf.brief(&shelf.decisions[0]), "can’t save here");
+    }
+}
+
+#[test]
+fn what_ai_found_names_its_language_once() {
+    let matched = Verdict::Fix(Change::Matched);
+    for (verdict, prefix, list) in [
+        (matched, Some("English"), "English AI fix ready"),
+        (
+            Verdict::Fix(Change::Copy),
+            Some("English"),
+            "English copy as is",
+        ),
+        (Verdict::Missing, None, "English no good subtitle"),
+    ] {
+        let mut item = timed_by_ai(1, "Moon (2009)", verdict);
+        let results = &mut item.editions[0].results;
+        results.push(Outcome {
+            target: Target::Simplified,
+            verdict: Verdict::InSync,
+            ai: false,
+            ..results[0].clone()
+        });
+        let shelf = two_languages(vec![item]);
+        let decision = &shelf.decisions[0];
+        let case = decision.cases[0];
+        assert_eq!(shelf.prefix(case), prefix);
+        assert_eq!(shelf.brief(decision), list);
+        assert_eq!(status(&shelf.catalog.items[0]), list);
+        let sentence = shelf.sentence(decision);
+        assert_eq!(sentence.contains("English"), prefix.is_none(), "{sentence}");
+    }
+}
+
+#[test]
+fn a_title_on_its_way_through_ai_timing_asks_for_nothing() {
+    let on_its_way = |ai| {
+        let mut item = film(1, "Harbor", Verdict::Review(Doubt::Timing));
+        let edition = &mut item.editions[0];
+        edition.ai = Some(ai);
+        edition.results[0].untimed = vec![reelign_app::Untimed {
+            file: 0,
+            guess: false,
+        }];
+        item
+    };
+    for (ai, text) in [
+        (AiTiming::Running, "timing with AI"),
+        (AiTiming::Waiting, "waiting for AI timing"),
+        (AiTiming::Away, "waiting for its video"),
+        (AiTiming::Paused, "waiting for AI timing"),
+    ] {
+        let mut item = on_its_way(ai);
+        assert_eq!(
+            (mark(&item), status(&item).as_str()),
+            (Mark::Timing(ai), text)
+        );
+        let one = shelf(vec![item.clone(), film(2, "Moon", Verdict::InSync)]);
+        assert!(one.decisions.is_empty());
+        assert_eq!((one.count.done(), one.count.timing), (1, 1));
+        // A fix for another language is ready meanwhile.
+        let mut other = edition(1, late(2_100)).results.remove(0);
+        other.target = Target::French;
+        item.editions[0].results.push(other);
+        assert_eq!(mark(&item), Mark::Decide);
+        let one = shelf(vec![item]);
+        assert_eq!((one.decisions.len(), one.count.done()), (1, 0));
+        assert_eq!((one.count.with_ai, one.count.timing), (1, 0));
+        // A check of another copy comes first.
+        let mut item = on_its_way(ai);
+        let mut copy = edition(3, Verdict::InSync);
+        copy.state = EditionState::Queued;
+        item.editions.push(copy);
+        assert_eq!(mark(&item), Mark::Waiting);
+        item.editions[1].state = EditionState::Checked;
+        item.editions[1].ai = Some(AiTiming::Running);
+        assert_eq!(mark(&item), Mark::Timing(AiTiming::Running));
+    }
+    let both = shelf(vec![
+        on_its_way(AiTiming::Running),
+        on_its_way(AiTiming::Waiting),
+    ]);
+    assert_eq!((both.timed_by_ai(), both.count.with_ai), (1, 2));
+}
+
+#[test]
+fn a_title_whose_subtitles_were_all_tried_lacks_good_ones() {
+    let mut answered = timed_by_ai(2, "Moon", Verdict::Missing);
+    answered.editions[0]
+        .needs
+        .languages
+        .insert(Target::English, true);
+    let shelf = shelf(vec![
+        film(1, "Harbor", Verdict::Missing),
+        answered,
+        timed_by_ai(3, "Second Unit", Verdict::Missing),
+    ]);
+    let text = |i: usize| {
+        let decision = &shelf.decisions[i];
+        let headline = shelf.topic(decision.cases[0]).headline(1, None);
+        [headline, shelf.brief(decision), shelf.sentence(decision)]
+    };
+    assert_eq!(
+        text(0),
+        [
+            "1 has no subtitles. Do you need any?",
+            "no subtitles",
+            "No matching subtitle file. Do you need subtitles?",
+        ]
+    );
+    assert_eq!(
+        text(1),
+        [
+            "1 still needs good subtitles",
+            "no good subtitle",
+            "Still no good subtitle. Add one beside this video or check your sources.",
+        ]
+    );
+    assert_eq!(
+        text(2),
+        [
+            "1 has no good subtitles. Do you need any?",
+            "no good subtitle",
+            "No good subtitle found. Do you need subtitles?",
+        ]
+    );
 }

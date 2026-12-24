@@ -47,7 +47,7 @@ pub(super) fn judge(
 }
 
 /// Nothing fits, but the title may have Chinese subtitles that no request covers.
-fn other_form(
+pub(super) fn other_form(
     target: Target,
     targets: &[Target],
     previews: &[Preview],

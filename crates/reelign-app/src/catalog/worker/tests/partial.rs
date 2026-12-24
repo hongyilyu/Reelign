@@ -6,7 +6,7 @@ use super::super::Checked;
 use super::*;
 use crate::{
     Alignment, Assessment, Candidate, Change, Comparison, Evidence, Gap, Origin, Proposal,
-    ReviewReason,
+    ReviewReason, Untimed,
     services::{Failure, Lookup, Outcome as Found, Report, Source},
 };
 use Verdict::{Blocked, InSync, Missing};
@@ -384,5 +384,85 @@ fn a_styled_script_ranks_like_any_other_file_of_its_language() -> Result<(), Str
         let checked = check(files, &targets, Report::default())?;
         assert_eq!(verdicts(&checked), [Missing, InSync], "{text}");
     }
+    Ok(())
+}
+
+#[test]
+fn only_files_with_uncertain_timing_are_left_to_ai() -> Result<(), String> {
+    let unclear = |reason| Assessment {
+        timing: Err(reason),
+        ..assessment(FITS, "Close the door.")
+    };
+    let lost = || unclear(ReviewReason::SpeechMismatch);
+    let disputed = Assessment {
+        timing: Ok(Evidence::Speech(SpeechFit {
+            alignment: LATE,
+            sections: 5,
+            max_lag_ms: 0,
+            worst_boundary: Some((1, 400)),
+            unmatched: None,
+        })),
+        ..lost()
+    };
+    let tries = |files: Vec<Candidate>| -> Result<Vec<Untimed>, String> {
+        let checked = check(files, &[Target::English], Report::default())?;
+        let result = &checked.results[0];
+        assert!(!result.ai);
+        Ok(result.untimed.clone())
+    };
+    let first = |guess| vec![Untimed { file: 0, guess }];
+    for (result, expected) in [
+        (lost(), first(false)),
+        (unclear(ReviewReason::AmbiguousSpeech), first(false)),
+        (unclear(ReviewReason::WeakSpeech), first(false)),
+        (disputed, first(false)),
+        // Another episode, or a styled script that cannot be saved.
+        (unclear(ReviewReason::EpisodeMismatch), vec![]),
+        (
+            Assessment {
+                script: Some("[Events]".into()),
+                ..lost()
+            },
+            vec![],
+        ),
+        (assessment(FITS, "Close the door."), vec![]),
+        (assessment(LATE, "Close the door."), vec![]),
+    ] {
+        assert_eq!(tries(vec![file("en.srt", Ok(result))])?, expected);
+    }
+    assert_eq!(tries(vec![file("en.forced.srt", Ok(lost()))])?, []);
+    assert_eq!(tries(vec![unreadable("en.srt")])?, []);
+    // One of the files settles the language.
+    let fits = timed("en.sdh.srt", FITS);
+    assert_eq!(tries(vec![file("en.srt", Ok(lost())), fits])?, []);
+
+    // What a file says decides how close it is, not its name. An embedded track can still
+    // turn out to be fine.
+    let chinese = |text| Assessment {
+        timing: Err(ReviewReason::SpeechMismatch),
+        ..assessment(FITS, text)
+    };
+    let one = "把门关上，我们明天再说吧。";
+    let two = "把门关上，我们明天再说吧。\nClose the door, we will talk tomorrow.";
+    let embedded = Candidate {
+        origin: Origin::Embedded(2),
+        ..file("en.track-2.srt", Ok(lost()))
+    };
+    let files = vec![
+        file("chs.srt", Ok(chinese(two))),
+        embedded,
+        file("chs&eng.srt", Ok(chinese(one))),
+    ];
+    let checked = check(files, &[Target::PreferSimplified], Report::default())?;
+    let order: Vec<_> = checked.results[0].untimed.iter().map(|u| u.file).collect();
+    assert_eq!(order, [2, 0], "English does not stand in for Chinese");
+    let unlabeled = Candidate {
+        origin: Origin::Embedded(2),
+        ..file("track-2.srt", Ok(lost()))
+    };
+    assert_eq!(tries(vec![unlabeled])?, first(false));
+    let both = [Target::English, Target::Spanish];
+    let checked = check(vec![file("srt", Ok(lost()))], &both, Report::default())?;
+    assert_eq!(checked.results[0].untimed, first(true));
     Ok(())
 }

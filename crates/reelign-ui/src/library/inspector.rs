@@ -282,6 +282,7 @@ impl Library {
                 }
                 Proposal::Offset => "Saving shifts every line by the same amount.",
                 Proposal::Drift => "Saving corrects the speed of every line.",
+                Proposal::Matched => "Saving moves the lines to match the speech.",
             };
             header = header.child(note(description));
             if approval.is_some() && selected.is_none() && languages.is_empty() {

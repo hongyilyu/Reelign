@@ -64,6 +64,8 @@ pub enum Command {
     Cancel,
     /// Continue checks explicitly stopped by the user.
     Resume,
+    /// Give AI timing another try with everything it could not finish.
+    StartAi,
 }
 
 impl Command {
@@ -144,10 +146,24 @@ pub struct Catalog {
     pub items: Vec<Item>,
     /// Requested tracks, shared across editions.
     pub targets: Vec<Target>,
-    /// At least one edition is queued or being checked.
+    /// At least one edition is queued, being checked or on its way through AI timing.
     pub active: bool,
+    /// At least one edition is queued or being checked.
+    pub checking: bool,
     /// At least one unfinished edition was canceled.
     pub paused: bool,
+    /// Why AI timing cannot go on, while it is on.
+    pub ai_stopped: Option<String>,
+    /// AI timing can only go on with at least one title once its video is back.
+    pub away: bool,
+}
+
+impl Catalog {
+    /// If AI timing is on, it needs its speech model by now. While everything is paused,
+    /// the download waits too.
+    pub fn wants_speech_model(&self) -> bool {
+        self.ai_stopped.is_none() && (self.active || !self.paused)
+    }
 }
 
 /// A numbered episode. Specials belong to season zero, distinct from a missing season.
@@ -230,6 +246,21 @@ pub struct Edition {
     pub needs: Needs,
     /// These answers rule out every requested language, so there is nothing to check or ask.
     pub skipped: bool,
+    /// Where AI timing is with the languages the check could not settle, while it is on.
+    pub ai: Option<AiTiming>,
+}
+
+/// Progress of AI timing for one edition. Of several copies of a film, the first of these counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AiTiming {
+    /// Its speech is being recognized or its lines are being matched.
+    Running,
+    /// Nothing has started yet.
+    Waiting,
+    /// Its video is not there, for example because its drive is not connected.
+    Away,
+    /// Stopped by the user.
+    Paused,
 }
 
 /// What an edition needs from the user.
@@ -277,22 +308,33 @@ impl Edition {
             .map(|p| Problem::Unconfirmed(p.id))
             .or(blocked.then_some(Problem::Blocked));
         let results = self
-            .results
-            .iter()
-            .filter(|r| {
-                checked
-                    && r.verdict != Verdict::InSync
-                    && !self.left.contains(&Some(r.target))
-                    && self.needs.languages.get(&r.target) != Some(&false)
-                    && !self.publications.iter().any(|p| {
-                        p.target == r.target
-                            && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
-                    })
-            })
+            .unsettled()
+            .filter(|r| checked && (self.ai.is_none() || r.untimed.is_empty()))
             .map(|r| Problem::Result(r.target, r.verdict));
         let (blocked, open): (Vec<_>, Vec<_>) =
             results.partition(|p| matches!(p, Problem::Result(_, Verdict::Blocked)));
         whole.into_iter().chain(open).chain(blocked)
+    }
+
+    /// Results other than in sync that the user has not settled in some other way.
+    fn unsettled(&self) -> impl Iterator<Item = &Outcome> {
+        self.results.iter().filter(|r| {
+            r.verdict != Verdict::InSync
+                && !self.left.contains(&Some(r.target))
+                && self.needs.languages.get(&r.target) != Some(&false)
+                && !self.publications.iter().any(|p| {
+                    p.target == r.target
+                        && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
+                })
+        })
+    }
+
+    /// Languages AI timing can still settle.
+    pub fn untimed(&self) -> impl Iterator<Item = Target> {
+        let current = self.wanted() && self.current;
+        self.unsettled()
+            .filter(move |r| current && !r.untimed.is_empty())
+            .map(|r| r.target)
     }
 
     /// Result of the last check for this target.
@@ -340,8 +382,23 @@ pub struct Outcome {
     /// The file has no label and could be in another requested language too.
     #[serde(default)]
     pub guess: bool,
+    /// Files whose timing the check could not settle but AI timing might, best first.
+    #[serde(default)]
+    pub untimed: Vec<Untimed>,
+    /// AI timing reached this result after the check could not.
+    #[serde(default)]
+    pub ai: bool,
     /// Evidence or reason for the result.
     pub detail: String,
+}
+
+/// A readable file with uncertain timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Untimed {
+    /// Position of its preview.
+    pub file: usize,
+    /// It could be in another requested language too.
+    pub guess: bool,
 }
 
 /// A part of the check that failed for one language, with the reason.
@@ -353,18 +410,23 @@ pub enum Gap {
     Search(String),
     /// Plex offers a subtitle without its text, and nothing else was found.
     Listing(String),
+    /// AI timing could not finish.
+    Ai(String),
 }
 
 impl Gap {
     /// A new online search could close it.
     pub fn is_search(&self) -> bool {
-        !matches!(self, Self::File(_))
+        matches!(self, Self::Search(_) | Self::Listing(_))
     }
 
     /// Explanation for the user.
     pub fn reason(&self) -> &str {
         match self {
-            Self::File(reason) | Self::Search(reason) | Self::Listing(reason) => reason,
+            Self::File(reason)
+            | Self::Search(reason)
+            | Self::Listing(reason)
+            | Self::Ai(reason) => reason,
         }
     }
 }
@@ -384,7 +446,7 @@ pub enum Verdict {
     Blocked,
 }
 
-/// A change that keeps every line and applies to the whole file.
+/// A change that keeps every line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
     /// Copy the file next to the video without retiming it.
@@ -400,6 +462,8 @@ pub enum Change {
         /// Milliseconds added after scaling.
         offset_ms: i64,
     },
+    /// Give every line the time AI timing found for its words.
+    Matched,
 }
 
 /// Why a check cannot offer one fix.
@@ -519,6 +583,7 @@ impl Preview {
         match self.proposal {
             Proposal::Unchanged => Some(Change::Copy),
             Proposal::Encoded => Some(Change::Encode),
+            Proposal::Matched => Some(Change::Matched),
             Proposal::Offset => shift(first).map(Change::Shift),
             Proposal::Drift => {
                 let original = i64::from(last.original.start) - i64::from(first.original.start);

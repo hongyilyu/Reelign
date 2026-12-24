@@ -1,0 +1,195 @@
+//! What lists, headlines and sentences call things.
+
+use reelign_app::{AiTiming, Change, Doubt, Gap, Item, Outcome, Problem, SaveState, Verdict};
+
+use super::{Mark, mark};
+
+pub(in crate::library) fn season_name(season: Option<u16>) -> String {
+    match season {
+        Some(0) => "Specials".into(),
+        Some(n) => format!("Season {n}"),
+        None => "No season number".into(),
+    }
+}
+
+pub(in crate::library) fn item_name(item: &Item) -> String {
+    match item.episode {
+        Some(e) => match e.season {
+            Some(0) => format!("{}, special {}", item.title, e.number),
+            Some(season) => format!("{}, season {season}, episode {}", item.title, e.number),
+            None => format!("{}, episode {}", item.title, e.number),
+        },
+        None => item.title.clone(),
+    }
+}
+
+/// The language of a result, and whether that is a guess.
+pub(in crate::library) fn label(result: &Outcome) -> String {
+    let label = result.target.label();
+    if result.guess {
+        format!("{label} (a guess)")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Only the text is in question, because the file plays already or is not on disk yet.
+pub(in crate::library) fn text_only(verdict: Verdict, online: bool) -> bool {
+    match verdict {
+        Verdict::Review(Doubt::Script) => true,
+        Verdict::Review(Doubt::Only { ready, .. }) => ready || online,
+        _ => false,
+    }
+}
+
+/// Which language this is about. Some problems with Chinese already say so.
+pub(super) fn about(result: &Outcome, what: String) -> String {
+    match result.verdict {
+        Verdict::Review(Doubt::Only { .. } | Doubt::Script) => what,
+        _ => format!("{} {what}", label(result)),
+    }
+}
+
+/// What the check could not cover, in full sentences.
+pub(in crate::library) fn reasons(gaps: &[Gap]) -> String {
+    let reasons: Vec<_> = gaps.iter().map(Gap::reason).collect();
+    reasons.join(" ")
+}
+
+/// `ai` means that AI timing came to this result.
+pub(in crate::library) fn brief(problem: Problem, ai: bool) -> String {
+    match problem {
+        Problem::Blocked => "couldn’t be checked".into(),
+        Problem::Unconfirmed(_) => "save unconfirmed".into(),
+        Problem::Result(_, verdict) => match verdict {
+            Verdict::InSync => "available for playback".into(),
+            Verdict::Missing if ai => "no good subtitle".into(),
+            Verdict::Missing => "no subtitles".into(),
+            Verdict::Blocked => "couldn’t be checked".into(),
+            Verdict::Fix(change) => brief_change(change),
+            Verdict::Review(doubt) => match doubt {
+                Doubt::Choice => "several files fit",
+                Doubt::Cut => "different cut",
+                Doubt::Timing => "timing unclear",
+                Doubt::ReadOnly => "can’t save here",
+                Doubt::Identity => "unclear name",
+                Doubt::Script => "unclear kind of Chinese",
+                Doubt::Only { found, .. } => return format!("{} instead", found.label()),
+            }
+            .into(),
+        },
+    }
+}
+
+pub(in crate::library) fn brief_change(change: Change) -> String {
+    match change {
+        Change::Shift(ms) => format!(
+            "{} s {}",
+            decimal(rounded(ms)),
+            if ms < 0 { "late" } else { "early" }
+        ),
+        Change::Speed { .. } => "drifting".into(),
+        Change::Copy => "copy as is".into(),
+        Change::Encode => "unusual text format".into(),
+        Change::Matched => "AI fix ready".into(),
+    }
+}
+
+/// Where AI timing is with a title, for lists.
+pub(in crate::library) fn progress(ai: AiTiming) -> &'static str {
+    match ai {
+        AiTiming::Running => "timing with AI",
+        AiTiming::Waiting | AiTiming::Paused => "waiting for AI timing",
+        AiTiming::Away => "waiting for its video",
+    }
+}
+
+/// What the map says about an item when the pointer reaches it.
+pub(in crate::library) fn status(item: &Item) -> String {
+    match mark(item) {
+        Mark::Waiting => "to check".into(),
+        Mark::Checking => "checking".into(),
+        Mark::Timing(ai) => progress(ai).into(),
+        Mark::Gone => "not found".into(),
+        Mark::Skipped => "no subtitles needed".into(),
+        Mark::Fine => settled(item).into(),
+        Mark::Decide | Mark::Stuck => {
+            let mut editions = item.editions.iter();
+            let first = editions.find_map(|e| Some((e, e.problems().next()?)));
+            first.map_or_else(String::new, |(edition, problem)| {
+                let result = problem.target().and_then(|t| edition.outcome(t));
+                let brief = brief(problem, result.is_some_and(|result| result.ai));
+                match result {
+                    // The other languages can be fine.
+                    Some(result) if edition.results.len() > 1 => about(result, brief),
+                    _ => brief,
+                }
+            })
+        }
+    }
+}
+
+/// Why nothing is left to decide.
+fn settled(item: &Item) -> &'static str {
+    let editions = || item.editions.iter().filter(|e| !e.unavailable);
+    let saved = |state| {
+        editions()
+            .flat_map(|e| &e.publications)
+            .any(|p| p.state == state)
+    };
+    if saved(SaveState::Saved) {
+        "fixed"
+    } else if saved(SaveState::Exported) {
+        "fixed copy exported"
+    } else if editions().any(|e| !e.left.is_empty()) {
+        "left as it was"
+    } else {
+        "available for playback"
+    }
+}
+
+/// Nobody notices a hundredth of a second in a delay of several.
+pub(super) fn rounded(ms: i64) -> i64 {
+    let step = if ms.abs() >= 1_000 { 100 } else { 10 };
+    (ms + ms.signum() * step / 2) / step * step
+}
+
+fn decimal(ms: i64) -> String {
+    let text = format!("{:.2}", ms.unsigned_abs() as f64 / 1_000.);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+pub(in crate::library) fn seconds(ms: i64) -> String {
+    let value = decimal(ms);
+    let unit = if value == "1" { "second" } else { "seconds" };
+    format!("{value} {unit}")
+}
+
+pub(in crate::library) fn number(n: usize) -> String {
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+pub(in crate::library) fn skipping(n: usize) -> String {
+    let verb = if n == 1 { "doesn’t" } else { "don’t" };
+    format!("{} {verb} need subtitles", number(n))
+}
+
+pub(in crate::library) fn plural(n: usize, one: &str) -> String {
+    format!("{} {one}{}", number(n), if n == 1 { "" } else { "s" })
+}
+
+pub(in crate::library) fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}

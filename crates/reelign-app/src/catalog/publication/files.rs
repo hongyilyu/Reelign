@@ -15,9 +15,10 @@ use rustix::fs::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Record, inputs};
+use super::{Preview, Record, inputs};
 use crate::comparison::FILE_LIMIT;
 
+pub(in crate::catalog) const STALE: &str = "The files changed since the last check. Look for new videos in Settings, then check this title again.";
 pub(super) const CHANGED: &str =
     "This file changed or belongs to someone else. It was left in place.";
 const MARK: &str = "user.reelign.publication";
@@ -57,7 +58,7 @@ pub(in crate::catalog) struct Revision {
     #[serde(flatten)]
     media: MediaRevision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(in crate::catalog) download_digest: Option<[u8; 32]>,
+    pub(super) download_digest: Option<[u8; 32]>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +82,7 @@ struct SubtitleFolder {
     mount: u64,
 }
 
-pub(in crate::catalog) fn download_digest(
+pub(super) fn download_digest(
     lookup: &crate::services::Lookup,
     previews: &[u8],
     item: Option<&str>,
@@ -173,6 +174,20 @@ impl Revision {
         })
     }
 
+    /// Tie downloaded text to the edition it was found for.
+    pub(in crate::catalog) fn pin_downloads(
+        &mut self,
+        previews: &[Preview],
+        json: &[u8],
+        lookup: Option<&crate::services::Lookup>,
+        item: Option<&str>,
+    ) -> Result<(), serde_json::Error> {
+        if let Some(lookup) = lookup.filter(|_| previews.iter().any(Preview::downloaded)) {
+            self.download_digest = Some(download_digest(lookup, json, item)?);
+        }
+        Ok(())
+    }
+
     pub(super) fn verify_video(&self, video: &Path) -> io::Result<()> {
         let file = File::from(rustix::fs::open(video, READ, Mode::empty())?);
         if self.media.video != video.as_os_str().as_bytes()
@@ -194,9 +209,7 @@ impl Revision {
         if source.is_some_and(|source| !files.candidates.iter().any(|p| p == source))
             || self.media != live.media
         {
-            return Err(io::Error::other(
-                "The files changed since the last check. Look for new videos in Settings, then check this title again.",
-            ));
+            return Err(io::Error::other(STALE));
         }
         Ok(())
     }

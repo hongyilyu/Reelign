@@ -3,13 +3,13 @@
 use gpui::{
     Context, Div, FontWeight, ListAlignment, ListState, Role, Window, div, prelude::*, px, rgb,
 };
-use reelign_app::{Command, Edition, EditionState, Problem, Publication, SaveState};
+use reelign_app::{AiTiming, Command, Edition, EditionState, Problem, Publication, SaveState};
 
 use super::{
     Library,
     inspector::Inspector,
     panel::alert,
-    shelf::{brief, item_name, label},
+    shelf::{brief, item_name, label, progress},
 };
 use crate::theme::{INK, LINE, SOFT, TODO, quiet, secondary};
 
@@ -137,7 +137,13 @@ impl Library {
                 EditionState::Paused => ("Paused", SOFT),
                 EditionState::Checking => ("Checking", INK),
                 EditionState::Blocked => ("Couldn’t be checked", TODO),
-                EditionState::Checked => ("Checked", SOFT),
+                EditionState::Checked => match edition.ai {
+                    Some(AiTiming::Running) => ("Timing with AI", INK),
+                    Some(AiTiming::Waiting) => ("Waiting for AI timing", SOFT),
+                    Some(AiTiming::Away) => ("Waiting for its video", SOFT),
+                    Some(AiTiming::Paused) => ("Paused", SOFT),
+                    None => ("Checked", SOFT),
+                },
             }
         };
         let id = edition.id;
@@ -200,7 +206,11 @@ impl Library {
                     .map(|p| self.publication_row(p, cx)),
             )
             .children(edition.results.iter().map(|result| {
-                let state = brief(Problem::Result(result.target, result.verdict));
+                let ai = (edition.ai).filter(|_| edition.untimed().any(|t| t == result.target));
+                let state = match ai {
+                    Some(ai) => progress(ai).into(),
+                    None => brief(Problem::Result(result.target, result.verdict), result.ai),
+                };
                 div()
                     .mt_1()
                     .child(format!("{}: {state}", label(result)))

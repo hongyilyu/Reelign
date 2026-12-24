@@ -5,8 +5,8 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use reelign_app::{
-    Change, Command, Doubt, Edition, Fix, Gap, Item, Outcome, Preview, Problem, Proposal, Save,
-    SavePreference, SaveState, Shared, Target, Verdict,
+    AiTiming, Change, Command, Doubt, Edition, Fix, Gap, Item, Outcome, Preview, Problem, Proposal,
+    Save, SavePreference, SaveState, Shared, Target, Verdict,
 };
 
 use super::{
@@ -180,6 +180,7 @@ impl Library {
                     count if count.all() == 0 => "not found".into(),
                     count if count.waiting + count.checking > 0 => "to check".into(),
                     _ if group.len() == 1 => status(&items[group[0]]),
+                    count if count.timing > 0 => "waiting for AI timing".into(),
                     count if count.total == 0 => "no subtitles needed".into(),
                     _ => "settled".into(),
                 },
@@ -329,7 +330,14 @@ impl Library {
                     if file.online {
                         content = content.child(soft(file.source.clone()).mt_2());
                     }
-                    if looks_fine || matches!(file.proposal, Proposal::Conflict(_)) {
+                    let doubted = matches!(file.proposal, Proposal::Conflict(_));
+                    // Once AI timing has tried, nobody has to check lines of another form of
+                    // Chinese in the video.
+                    let other = matches!(
+                        case.problem,
+                        Problem::Result(_, Verdict::Review(Doubt::Only { .. }))
+                    );
+                    if (looks_fine || doubted) && !(other && self.shelf.by_ai(case)) {
                         content = content.child(soft(file.detail.clone()).mt_2());
                     }
                     content = content
@@ -346,7 +354,10 @@ impl Library {
             }
             _ => {}
         }
-        let asks = matches!(self.shelf.topic(case), Topic::Ask(_) | Topic::Missing(_));
+        let asks = matches!(
+            self.shelf.topic(case),
+            Topic::Ask { .. } | Topic::Missing { .. }
+        );
         let destination = fixes.as_ref().and_then(|f| self.destination(case, f));
         let controls = div()
             .when(self.adjusting(), |el| el.child(self.adjustment(cx)))
@@ -550,7 +561,7 @@ impl Library {
             }
             Problem::Result(_, Verdict::Missing) => {
                 let answer = |button, needed| self.answer(button, &decision.cases, needed, cx);
-                if matches!(self.shelf.topic(case), Topic::Ask(_)) {
+                if matches!(self.shelf.topic(case), Topic::Ask { .. }) {
                     return row
                         .child(answer(primary(ANSWER, "Yes"), true))
                         .child(answer(quiet("no", "No"), false));
@@ -740,7 +751,21 @@ impl Library {
     /// A title with nothing left to decide.
     fn settled(&self, item: &Item, edition: &Edition, cx: &Context<Self>) -> (Div, Div) {
         let state = mark(item);
+        let stopped = (self.shelf.catalog.ai_stopped.as_ref())
+            .filter(|_| state == Mark::Timing(AiTiming::Waiting));
         let text = match state {
+            _ if let Some(reason) = stopped => reason.clone(),
+            Mark::Timing(ai) => {
+                let now = match ai {
+                    AiTiming::Running => "AI is trying now. This can take several minutes.",
+                    AiTiming::Waiting => "It is waiting for AI timing.",
+                    AiTiming::Away => {
+                        "Its video isn’t there. Reconnect the drive, or look for new videos in Settings."
+                    }
+                    AiTiming::Paused => "AI timing is paused.",
+                };
+                format!("The quick check couldn’t time this one. {now}")
+            }
             Mark::Waiting => "Not checked yet.".into(),
             Mark::Checking => "Being checked now.".into(),
             Mark::Gone => {
@@ -807,8 +832,32 @@ impl Library {
                 .filter(|p| p.state != SaveState::Undone)
                 .map(|p| self.publication_row(p, cx).mt_4()),
         );
+        let busy = matches!(state, Mark::Checking | Mark::Timing(AiTiming::Running));
+        let checkable = !editions.is_empty() && !busy && stopped.is_none();
         let controls = div()
-            .when(!editions.is_empty() && state != Mark::Checking, |el| {
+            .when(stopped.is_some(), |el| {
+                let waiting = item.editions.iter().filter(|e| e.ai.is_some());
+                let ignored: Vec<_> = waiting
+                    .flat_map(|e| e.untimed().map(|t| e.question(Some(t))))
+                    .collect();
+                el.child(
+                    div()
+                        .mt_5()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            self.action(primary(ANSWER, "Try again"), cx, |view, _, cx| {
+                                view.send(Command::StartAi, cx)
+                            }),
+                        )
+                        .child(
+                            self.action(quiet("leave", "Ignore"), cx, move |view, _, cx| {
+                                view.leave(ignored.clone(), cx)
+                            }),
+                        ),
+                )
+            })
+            .when(checkable, |el| {
                 let label = if state == Mark::Waiting {
                     "Check now"
                 } else {
@@ -867,7 +916,8 @@ fn heading(name: String, text: String) -> Div {
 
 pub(in crate::library) fn alert(error: &str) -> Stateful<Div> {
     div()
-        .id("error")
+        // Two of them can be on the screen at once.
+        .id(SharedString::from(error.to_owned()))
         .role(Role::Alert)
         .aria_label(error.to_owned())
         .pl_3()

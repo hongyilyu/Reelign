@@ -17,6 +17,7 @@
 | Allow one or more configurable targets, including bilingual tracks. | Simplified Chinese and Chinese–English bilingual subtitles are the motivating choices. They can be alternatives or separate requested outputs. |
 | Align multiple candidates before choosing a winner. | Release labels, picture resolution and filenames cannot prove that dialogue follows the same timeline. |
 | Use deterministic timing analysis and keep the alignment engine independent. | Constant delays, progressive drift and edits across releases need reproducible tests. Cache evidence once per edition and selected audio track. |
+| Fall back to AI only where that analysis finds no timing, and only if the user turns it on. | The alternative is to review the file by hand, which nobody wants to do. Speech becomes text on the user’s computer. A language model only says which phrase each subtitle line belongs to. Ordinary code turns those matches into times and decides whether to accept them. |
 | Use assisted saving. | Save high-confidence results automatically, preserve originals and support undo. Show ambiguous cases and their evidence for human review. |
 | Open to the library as a map of titles, with a summary of the same decisions. | Users need to see where the problems are and settle them without browsing folders. A season usually shares one release and one fix. Films do not, even within a series. |
 | Organize movies and shows as a library with series, seasons, episodes and individual inspection. | Users need progress counts, exceptions and cue-level evidence without playing media inside the app. |
@@ -26,7 +27,7 @@
 ## Deferred
 
 - **Plugins and other servers.** Plex is the only server in the MVP. Revisit a public Rust interface when adding Jellyfin or another real integration. Recompiling to add an integration is acceptable. A runtime plugin loader is unnecessary.
-- **AI.** There is no AI dependency in the MVP. A future optional verifier could evaluate ambiguous matches. The deterministic engine would still own timestamps. Transcription, translation and generating new subtitles are outside the current scope.
+- **More AI.** The MVP works without AI. It uses AI only to recognize speech and to match lines to the words. Signing in with ChatGPT, other models, translation and generating new subtitles are outside the current scope. Transcripts are evidence for timing and are never saved as subtitles.
 - **Playback.** Inspection uses text, timestamps and timing evidence. The desktop app does not need a player.
 
 ## To validate before release

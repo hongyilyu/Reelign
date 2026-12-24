@@ -1,13 +1,13 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::{Client, RequestBuilder, StatusCode, Url, header};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 
 use super::{Failure, Remote};
 use crate::comparison::FILE_LIMIT;
 
-pub(super) fn client() -> Remote<Client> {
+pub(crate) fn client() -> Remote<Client> {
     Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
@@ -43,25 +43,19 @@ pub(super) fn now() -> u64 {
         .as_secs()
 }
 
+/// How long the service asks to be left alone.
+pub(crate) fn retry_after(headers: &header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?;
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let until = httpdate::parse_http_date(value).ok()?;
+    Some(until.duration_since(SystemTime::now()).unwrap_or_default())
+}
+
 fn retry_at(headers: &header::HeaderMap) -> u64 {
-    let now = now();
-    headers
-        .get(header::RETRY_AFTER)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| {
-            s.parse::<u64>()
-                .map(|seconds| now.saturating_add(seconds))
-                .ok()
-                .or_else(|| {
-                    httpdate::parse_http_date(s)
-                        .ok()?
-                        .duration_since(UNIX_EPOCH)
-                        .ok()
-                        .map(|d| d.as_secs())
-                })
-        })
-        .unwrap_or(now + 60)
-        .min(now + 86_400)
+    let wait = retry_after(headers).map_or(60, |wait| wait.as_secs());
+    now() + wait.min(86_400)
 }
 
 pub(super) fn retry_time(until: u64) -> String {
@@ -86,7 +80,7 @@ pub(super) async fn download(request: RequestBuilder) -> Remote<Vec<u8>> {
 // Never format transport errors, response bodies or URLs. SubDL authenticates its query
 // and OpenSubtitles returns a signed link.
 async fn read(request: RequestBuilder, download: bool) -> Remote<Vec<u8>> {
-    let mut response = request.send().await.map_err(|_| Failure::Unavailable)?;
+    let response = request.send().await.map_err(|_| Failure::Unavailable)?;
     match response.status() {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Failure::Access),
@@ -96,15 +90,20 @@ async fn read(request: RequestBuilder, download: bool) -> Remote<Vec<u8>> {
         StatusCode::NOT_FOUND | StatusCode::GONE if download => return Err(Failure::Expired),
         _ => return Err(Failure::Unavailable),
     }
+    let data = limited(response).await?;
+    if data.is_empty() && download {
+        return Err(Failure::Expired);
+    }
+    Ok(data)
+}
+
+pub(crate) async fn limited(mut response: Response) -> Remote<Vec<u8>> {
     let mut data = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unavailable)? {
         if data.len() + chunk.len() > FILE_LIMIT as usize {
             return Err(Failure::TooLarge);
         }
         data.extend_from_slice(&chunk);
-    }
-    if data.is_empty() && download {
-        return Err(Failure::Expired);
     }
     Ok(data)
 }

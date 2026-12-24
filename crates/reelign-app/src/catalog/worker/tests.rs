@@ -335,7 +335,7 @@ fn partial_results_keep_valid_cues_without_inferring_missing()
 
 #[tokio::test]
 async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Result<(), Error> {
-    use super::{Source, inputs, read_inputs};
+    use super::{Source, inputs};
     let media = tempfile::tempdir()?;
     let video = media.path().join("Film.mp4");
     fs::write(&video, b"original")?;
@@ -348,20 +348,20 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
         stamp: inputs::current(&video)?.stamp,
         video,
     };
-    assert!(read_inputs(&source).await.is_ok());
+    assert!(source.read_inputs().await.is_ok());
     fs::write(media.path().join("Film.en.srt"), b"new subtitle")?;
     assert_eq!(
-        read_inputs(&source).await.map(|(i, _)| i.candidates.len()),
+        source.read_inputs().await.map(|(i, _)| i.candidates.len()),
         Ok(1)
     );
     source.stamp = inputs::current(&source.video)?.stamp;
     let sidecar = media.path().join("Film.en.srt");
     fs::remove_file(&sidecar)?;
-    assert!(read_inputs(&source).await.is_err());
+    assert!(source.read_inputs().await.is_err());
     fs::write(&sidecar, b"edited")?;
-    assert!(read_inputs(&source).await.is_ok());
+    assert!(source.read_inputs().await.is_ok());
     fs::write(&source.video, b"replacement")?;
-    assert!(read_inputs(&source).await.is_err());
+    assert!(source.read_inputs().await.is_err());
     Ok(())
 }
 
@@ -947,6 +947,8 @@ async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() ->
             downloaded: false,
             gaps: vec![],
             guess: false,
+            untimed: vec![],
+            ai: false,
             detail: String::new(),
         }])?;
         db::query!("UPDATE editions SET state='done', results={results} WHERE id={first}")
