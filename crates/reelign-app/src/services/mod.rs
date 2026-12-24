@@ -266,11 +266,15 @@ impl Report {
     }
 
     fn resume_library(&mut self) {
-        // A fresh queue worker builds one current section index for the batch.
-        // Old misses must not trigger another full index read on every edition.
-        self.attempts.retain(|a| {
-            !(a.source == Source::PlexSelected
-                && matches!(a.result, Err(Failure::Unmapped | Failure::PlexConflict)))
+        // The match and the selection can change in Plex at any time, so read them again.
+        // A fresh queue worker builds one current section index for the batch. Old misses
+        // must not trigger another full index read on every edition.
+        self.attempts.retain_mut(|a| {
+            if a.source != Source::PlexSelected {
+                return true;
+            }
+            a.carried = matches!(a.result, Ok(Outcome::Track(_)));
+            a.carried || matches!(a.result, Err(Failure::Throttled(_)))
         });
     }
 
@@ -283,29 +287,29 @@ impl Report {
             .filter(|a| matches!(a.result, Err(_) | Ok(Outcome::Listings(_))))
             .map(|a| a.language.clone())
             .collect();
-        self.attempts.retain_mut(|a| {
-            // The match and the selection can change in Plex at any time.
-            a.carried |= a.source == Source::PlexSelected && a.result.is_ok();
-            match a.result {
-                Err(_) | Ok(Outcome::Track(_)) => true,
-                Ok(Outcome::Empty) if !a.carried => open
-                    .iter()
-                    .any(|code| a.language.starts_with(code) || code.starts_with(&a.language)),
-                Ok(_) => false,
-            }
+        self.attempts.retain(|a| match a.result {
+            Err(_) | Ok(Outcome::Track(_)) => true,
+            Ok(Outcome::Empty) => open
+                .iter()
+                .any(|code| a.language.starts_with(code) || code.starts_with(&a.language)),
+            Ok(_) => false,
         });
     }
 
-    /// In a regular check, carried text only stands in for a source that fails now.
-    fn drop_replaced(&mut self) {
+    /// Carried text in the languages asked for only stands in for a source that fails now.
+    fn drop_replaced(&mut self, asked: impl Fn(Hint) -> bool) {
         let failed: Vec<_> = self
             .attempts
             .iter()
             .filter(|a| a.result.is_err())
             .map(|a| (a.source, a.language.clone()))
             .collect();
-        self.attempts
-            .retain(|a| !a.carried || failed.contains(&(a.source, a.language.clone())));
+        self.attempts.retain(|a| match &a.result {
+            Ok(Outcome::Track(track)) if a.carried && asked(track.hint()) => {
+                failed.contains(&(a.source, a.language.clone()))
+            }
+            _ => true,
+        });
     }
 
     // Keep useful text without suppressing a new request for the same provider key.
@@ -455,9 +459,13 @@ impl LibrarySources {
         }
     }
 
-    /// A failed search can be repeated, even if regular checks stay local.
-    pub fn configured(&self) -> bool {
-        !matches!(self.sources, Ok(None))
+    /// Whether a request could search for this video, even if regular checks stay local.
+    pub fn covers(&self, path: &Path) -> bool {
+        match &self.sources {
+            Ok(Some(sources)) => sources.plex_covers(path) || sources.has_providers(),
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 
     // Acquire only for opted-in remote work. The job checks its claim again
@@ -478,7 +486,7 @@ impl LibrarySources {
             return Search::Offline(report);
         }
         match &self.sources {
-            Ok(Some(sources)) if sources.plex_covers(path) || sources.has_providers() => {
+            Ok(Some(sources)) if self.covers(path) => {
                 if let Some(lookup) = lookup {
                     return Search::Online {
                         _permit: self.discovery.lock().await,
@@ -486,12 +494,15 @@ impl LibrarySources {
                         path,
                         lookup,
                         revision: self.revision,
-                        one_time: request.is_some(),
+                        only: request.map(|request| request.target),
                     };
                 }
                 report.record(Source::Settings, "", Err(Failure::Ambiguous));
             }
             Err(err) => report.record(Source::Settings, "", Err(*err)),
+            Ok(Some(_)) if request.is_some() => {
+                report.record(Source::PlexSelected, "", Err(Failure::OutsideMapping))
+            }
             _ if request.is_some() => {
                 report.record(Source::Settings, "", Err(Failure::Configuration))
             }
@@ -509,7 +520,7 @@ pub(crate) enum Search<'a> {
         path: &'a Path,
         lookup: &'a Lookup,
         revision: config::Revision,
-        one_time: bool,
+        only: Option<Target>,
     },
 }
 
@@ -520,16 +531,16 @@ impl Search<'_> {
         inputs: [u8; 32],
         retry: Option<&[u8]>,
     ) -> Report {
-        let (sources, path, lookup, revision, one_time, _permit) = match self {
+        let (sources, path, lookup, revision, only, _permit) = match self {
             Self::Offline(report) => return report,
             Self::Online {
                 sources,
                 path,
                 lookup,
                 revision,
-                one_time,
+                only,
                 _permit,
-            } => (sources, path, lookup, revision, one_time, _permit),
+            } => (sources, path, lookup, revision, only, _permit),
         };
         let mut report = Report::default();
         if let Some(saved) = retry.and_then(|data| serde_json::from_slice::<Report>(data).ok())
@@ -544,9 +555,7 @@ impl Search<'_> {
         let mut report = sources
             .discover(path, Some(lookup), languages, report)
             .await;
-        if !one_time {
-            report.drop_replaced();
-        }
+        report.drop_replaced(|hint| only.is_none_or(|target| target.rank(&hint).is_some()));
         report
     }
 }

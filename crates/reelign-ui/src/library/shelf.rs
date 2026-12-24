@@ -296,8 +296,8 @@ impl Shelf {
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
                 let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
                 x == y
-                    && !self.downloaded(a)
-                    && !self.downloaded(b)
+                    && !self.needs_own_look(a)
+                    && !self.needs_own_look(b)
                     && taken(a) == taken(b)
                     && match (one, two) {
                         (Change::Copy, Change::Copy) => true,
@@ -321,6 +321,13 @@ impl Shelf {
 
     pub fn downloaded(&self, case: Case) -> bool {
         self.outcome(case).is_some_and(|o| o.downloaded)
+    }
+
+    /// The reader has to see the lines before saving: a download, or a guessed language.
+    pub fn needs_own_look(&self, case: Case) -> bool {
+        let fix = matches!(case.problem, Problem::Result(_, Verdict::Fix(_)));
+        let guess = fix && self.gaps(case).iter().any(|gap| !gap.is_search());
+        guess || self.downloaded(case)
     }
 
     pub fn gaps(&self, case: Case) -> &[Gap] {

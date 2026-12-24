@@ -298,9 +298,9 @@ impl CheckEdition {
                 .map_err(std::io::Error::other)?,
             open_searches: previous
                 .into_iter()
-                .filter(|_| sources.configured())
+                .filter(|_| sources.covers(&video))
                 .map(|mut result| {
-                    result.gaps.retain(|gap| !matches!(gap, Gap::File(_)));
+                    result.gaps.retain(Gap::is_search);
                     (result.target, result.gaps)
                 })
                 .collect(),
@@ -628,6 +628,8 @@ fn beside_video(video: &Path, subtitle: &Path) -> bool {
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"."))
 }
 
+/// `kept` lists the languages this check did not search for, each with what its last
+/// search left open. An empty list means nothing. A failure now only concerns the rest.
 pub(super) fn summarize(
     mut batch: Comparison,
     audio: String,
@@ -742,8 +744,7 @@ pub(super) fn summarize(
             && conflict.is_none()
             && !playable
         {
-            detail =
-                format!("{language} · The timing fits, but players only look beside the video.");
+            detail = format!("{language} · The timing fits, but players need it beside the video.");
         }
         let cues = assessment
             .cues
@@ -812,7 +813,7 @@ pub(super) fn summarize(
     }
     super::verdict::merge_local_copies(&batch.reference, &mut previews, &mut tags);
     let hints: Vec<_> = unreadable.iter().map(|&(hint, _)| hint).collect();
-    assign_languages(&mut tags, &previews, targets, &hints);
+    let guesses = assign_languages(&mut tags, &previews, targets, &hints);
     let results: Vec<_> = targets
         .iter()
         .map(|&target| {
@@ -854,6 +855,11 @@ pub(super) fn summarize(
                 .and_then(Path::file_name)
                 .and_then(|s| s.to_str())
                 .unwrap_or(&selected.source);
+            if guesses.contains(&first) {
+                gaps.push(Gap::File(format!(
+                    "The language of {name} is a guess, because another subtitle file cannot be read."
+                )));
+            }
             Outcome {
                 target,
                 verdict,

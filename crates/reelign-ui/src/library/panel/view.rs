@@ -4,7 +4,7 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Stateful, div, prelude::*, px, rgb,
 };
 use reelign_app::{
-    Change, Command, Doubt, Edition, Fix, Gap, Item, Preview, Problem, Proposal, Save,
+    Change, Command, Doubt, Edition, Fix, Gap, Item, Outcome, Preview, Problem, Proposal, Save,
     SavePreference, SaveState, Shared, Verdict,
 };
 
@@ -459,8 +459,8 @@ impl Library {
         let again = || check(primary(ANSWER, "Check again"));
         let online = self.backend.has_sources();
         let gaps = self.shelf.gaps(case);
-        let unreadable = gaps.iter().any(|gap| matches!(gap, Gap::File(_)));
-        let failed = gaps.iter().any(|gap| !matches!(gap, Gap::File(_)));
+        let unreadable = gaps.iter().any(|gap| !gap.is_search());
+        let failed = gaps.iter().any(Gap::is_search);
         let mut label = if failed {
             "Retry online"
         } else {
@@ -518,7 +518,7 @@ impl Library {
             }
             Problem::Result(_, Verdict::Blocked) => {
                 // Without library search, only a new request can repeat the one that failed.
-                let row = if failed && online && decision.cases.len() == 1 {
+                let row = if failed && online {
                     row.child(search(primary(ANSWER, label)))
                         .child(check(quiet("check-again", "Check again")))
                 } else {
@@ -708,17 +708,19 @@ impl Library {
                     .mt_2(),
             );
         }
-        let mut fine = item
-            .editions
-            .iter()
-            .filter(|e| e.wanted())
-            .flat_map(|e| &e.results)
-            .filter(|r| r.verdict == Verdict::InSync);
-        if state == Mark::Fine
-            && let Some(result) = fine.find(|r| !r.gaps.is_empty())
-        {
+        let mut wanted = item.editions.iter().filter(|e| e.wanted());
+        let open = wanted.find_map(|e| {
+            let gap = |r: &&Outcome| r.verdict == Verdict::InSync && !r.gaps.is_empty();
+            Some((e, e.results.iter().find(gap)?))
+        });
+        let open = open.filter(|_| state == Mark::Fine);
+        if let Some((_, result)) = open {
             content = content.child(soft(reasons(&result.gaps)).mt_2());
         }
+        let retry = open
+            .filter(|(_, result)| result.gaps.iter().any(Gap::is_search))
+            .filter(|_| self.backend.has_sources())
+            .map(|(edition, result)| edition.question(Some(result.target)));
         if let Some(evidence) = &self.evidence
             && let Loaded::Ready(inspection) = &evidence.state
             && state == Mark::Fine
@@ -748,11 +750,16 @@ impl Library {
                 } else {
                     "Check again"
                 };
-                el.child(div().mt_5().flex().ml(px(-11.)).child(self.action(
-                    quiet("check-title", label),
-                    cx,
-                    move |view, _, cx| view.recheck(editions.clone(), cx),
-                )))
+                let check = self.action(quiet("check-title", label), cx, move |view, _, cx| {
+                    view.recheck(editions.clone(), cx)
+                });
+                let row = div().mt_5().flex().ml(px(-11.)).child(check);
+                el.child(row.when_some(retry, |row, request| {
+                    let button = quiet("search", "Retry online");
+                    row.child(self.action(button, cx, move |view, _, cx| {
+                        view.send(Command::Search(request), cx);
+                    }))
+                }))
             })
             .child(self.links(
                 edition,

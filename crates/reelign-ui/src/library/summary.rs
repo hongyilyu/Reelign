@@ -145,7 +145,7 @@ impl Library {
         let review = cases
             .iter()
             .copied()
-            .find(|&case| self.shelf.downloaded(case));
+            .find(|&case| self.shelf.needs_own_look(case));
         let action = if review.is_some() { Topic::Look } else { topic };
         if matches!(action, Topic::Shift | Topic::Speed | Topic::Copy) && self.workflow().is_none()
         {

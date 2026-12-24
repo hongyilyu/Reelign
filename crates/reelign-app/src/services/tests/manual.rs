@@ -165,6 +165,22 @@ async fn one_online_request_uses_folder_identity_and_only_the_chosen_language() 
         let local = execute(Command::List).await?;
         let results = &local.items[0].editions[0].results;
         assert!(results.iter().map(|r| r.verdict).eq(expected));
+        // Without any source there is no search left to repeat.
+        let removed = LibrarySources {
+            automatic: false,
+            sources: Ok(None),
+            revision: Default::default(),
+            discovery: Default::default(),
+        };
+        execute(Command::Check {
+            editions: vec![id],
+            recheck: true,
+        })
+        .await?;
+        run_pending(Arc::new(removed)).await?;
+        let local = execute(Command::List).await?;
+        let mut results = local.items[0].editions[0].results.iter();
+        assert!(results.all(|r| r.verdict == Verdict::Missing));
         Ok(())
     })
     .await

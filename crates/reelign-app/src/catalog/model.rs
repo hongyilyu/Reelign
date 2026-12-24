@@ -339,7 +339,7 @@ pub struct Outcome {
 /// A part of the check that failed for one language, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Gap {
-    /// A subtitle file is unreadable, and nothing else settles the language.
+    /// A subtitle file is unreadable, and nothing else settles the language for sure.
     File(String),
     /// An online source failed.
     Search(String),
@@ -348,6 +348,11 @@ pub enum Gap {
 }
 
 impl Gap {
+    /// A new online search could close it.
+    pub fn is_search(&self) -> bool {
+        !matches!(self, Self::File(_))
+    }
+
     /// Explanation for the user.
     pub fn reason(&self) -> &str {
         match self {

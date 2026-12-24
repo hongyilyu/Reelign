@@ -331,7 +331,7 @@ async fn a_partial_search_keeps_distinct_languages_even_for_identical_text() -> 
 
 #[tokio::test]
 #[ignore = "requires REELIGN_BIN pointing at a Linux desktop build plus FFmpeg"]
-async fn a_failed_decode_can_reuse_downloaded_text_on_retry() -> Test {
+async fn a_failed_decode_keeps_finished_searches_for_the_retry() -> Test {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     fixture(root).await?;
@@ -341,10 +341,17 @@ async fn a_failed_decode_can_reuse_downloaded_text_on_retry() -> Test {
             selected(),
             response("200 OK", SRT),
             ok(json!({"MediaContainer":{"size":0}})),
+            // A retry reads the selection again. The finished listing search stands.
+            selected(),
+            selected(),
+            response("200 OK", SRT),
             selected(),
             selected(),
             response("200 OK", SRT),
             ok(json!({"MediaContainer":{"size":0}})),
+            selected(),
+            selected(),
+            response("200 OK", SRT),
         ]
     })
     .await?;
@@ -389,7 +396,7 @@ async fn a_failed_decode_can_reuse_downloaded_text_on_retry() -> Test {
             Some(Problem::Result(_, Verdict::Review(_)))
         ));
         assert_eq!(inspect(id).await?.files[0].cues[0].text, "<i>Here</i>");
-        assert_eq!(server.requests().len(), 4);
+        assert_eq!(server.requests().len(), 7);
         let previous = inspect(id).await?.files;
         fs::write(
             root.join("TV/Show.S02E04.fr.srt"),
@@ -400,11 +407,11 @@ async fn a_failed_decode_can_reuse_downloaded_text_on_retry() -> Test {
         let retry = execute(Command::List).await?;
         assert_eq!(retry.items[0].editions[0].state, EditionState::Blocked);
         assert_eq!(inspect(id).await?.files, previous);
-        assert_eq!(server.requests().len(), 8);
+        assert_eq!(server.requests().len(), 11);
         execute(queue(false)).await?;
         assert!(worker(root)?.status().await?.success());
         assert_eq!(inspect(id).await?.files.len(), 2);
-        assert_eq!(server.requests().len(), 8);
+        assert_eq!(server.requests().len(), 14);
         Ok::<_, Box<dyn Error>>(())
     })
     .await
@@ -439,6 +446,9 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             selected(),
             response("200 OK", SRT),
             response("503 Offline", ""),
+            selected(),
+            selected(),
+            response("200 OK", SRT),
             response("503 Offline", ""),
             selected(),
             selected(),
@@ -572,7 +582,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             execute(Command::Undo(vec![publication.id])).await?;
             assert!(!output.exists() && !publication.path.exists());
             assert_eq!(fs::read(&source)?, fs::read(root.join("rapid.srt"))?);
-            assert_eq!(server.requests().len(), 9);
+            assert_eq!(server.requests().len(), 12);
             Ok::<_, Box<dyn Error>>(())
         })
         .await

@@ -109,7 +109,10 @@ async fn a_fix_is_saved_while_the_file_for_another_language_is_unreadable() -> T
         assert!(execute(save(edition, Target::Simplified)?).await.is_err());
         assert!(!output.exists());
         // Any new check reads it, even one that searches for another language.
-        execute(Command::Search(edition.question(Some(Target::French)))).await?;
+        let search = Command::Search(edition.question(Some(Target::French)));
+        let queued = execute(search).await?;
+        // Until then, only what was found is still worth showing.
+        assert_eq!(verdicts(episode(&queued)), [LATE]);
         run_pending(sources).await?;
         let repaired = execute(Command::List).await?;
         assert_eq!(verdicts(episode(&repaired)), [LATE, LATE, Verdict::Missing]);

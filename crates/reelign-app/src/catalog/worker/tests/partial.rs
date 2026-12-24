@@ -131,20 +131,21 @@ fn an_unreadable_file_only_blocks_languages_it_could_have_supplied() -> Result<(
 }
 
 #[test]
-fn an_unlabeled_file_prefers_a_language_without_an_unreadable_file() -> Result<(), String> {
+fn an_unlabeled_file_is_a_guess_beside_an_unreadable_file() -> Result<(), String> {
+    let both = [Target::English, Target::Spanish];
     let good = || file("srt", Ok(assessment(FITS, "Cierra la puerta.")));
-    for (targets, expected) in [
-        (
-            &[Target::English, Target::Spanish][..],
-            &[Blocked, InSync][..],
-        ),
-        (&[Target::English], &[InSync]),
+    let checked = check(vec![unreadable("en.srt"), good()], &both, Report::default())?;
+    assert_eq!(verdicts(&checked), [Blocked, InSync]);
+    assert!(matches!(checked.results[1].gaps[..], [Gap::File(_)]));
+    // Nothing to guess with one language, or with a file that can be read.
+    for (files, targets) in [
+        (vec![unreadable("en.srt"), good()], &both[..1]),
+        (vec![timed("en.srt", FITS), good()], &both[..]),
+        (vec![unreadable("chs.srt"), good()], &both[..]),
     ] {
-        let files = vec![unreadable("en.srt"), good()];
-        assert_eq!(
-            verdicts(&check(files, targets, Report::default())?),
-            expected
-        );
+        let checked = check(files, targets, Report::default())?;
+        assert_eq!(checked.results[0].verdict, InSync);
+        assert!(checked.results.iter().all(|r| r.gaps.is_empty()));
     }
     Ok(())
 }
@@ -318,6 +319,12 @@ fn a_styled_script_in_sync_is_settled_and_any_other_stays_read_only() -> Result<
         let settled = checked.previews[0].proposal == Proposal::InSync;
         assert_eq!(settled, verdict == InSync, "{name}");
         assert!(settled || checked.previews[0].proposal == Proposal::Inspect);
+        // Nothing else would explain a file that fits.
+        let elsewhere = name.contains("/Subs/");
+        assert_eq!(
+            checked.previews[0].detail.contains("beside the video"),
+            elsewhere
+        );
     }
     Ok(())
 }
@@ -337,7 +344,10 @@ fn a_styled_script_ranks_like_any_other_file_of_its_language() -> Result<(), Str
     // Letters in style overrides say nothing about a language. Other braces are text.
     let targets = [Target::English, Target::Simplified];
     let braces = file("srt", Ok(assessment(FITS, "{把门关上。}")));
-    for file in [styled("ass", FITS), braces] {
+    let note = r"{A note for the translator}把门关上。";
+    let mut commented = script(FITS);
+    commented.cues[0].text = note.into();
+    for file in [styled("ass", FITS), file("ass", Ok(commented)), braces] {
         let checked = check(vec![file], &targets, Report::default())?;
         assert_eq!(verdicts(&checked), [Missing, InSync]);
     }

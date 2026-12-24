@@ -93,7 +93,7 @@ impl Target {
     }
 
     /// How closely a tag matches this request, best first. `None` rules the file out.
-    pub(super) fn rank(self, hint: &Hint) -> Option<u8> {
+    pub(crate) fn rank(self, hint: &Hint) -> Option<u8> {
         match hint {
             Hint::Tagged(tag) if *tag == self.preferred() => Some(0),
             Hint::Tagged(Self::Bilingual) if self == Self::PreferSimplified => Some(1),

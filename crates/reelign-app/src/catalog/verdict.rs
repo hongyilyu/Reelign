@@ -122,27 +122,33 @@ pub(super) fn merge_local_copies(video: &Path, previews: &mut Vec<Preview>, tags
 
 /// A file without a clear label stands for one language: the first requested one
 /// that no labeled file covers and that its writing allows. A language with an
-/// unreadable file of its own comes last.
+/// unreadable file of its own comes last. Returns the files that could be in it too.
 pub(super) fn assign_languages(
     tags: &mut [Hint],
     previews: &[Preview],
     targets: &[Target],
     unreadable: &[Hint],
-) {
-    let labeled = |target: Target, tag| matches!(target.rank(tag), Some(0 | 1));
+) -> Vec<usize> {
+    let labeled = |target: Target, tag: &Hint| matches!(target.rank(tag), Some(0 | 1));
     let covered = |target: Target| {
         tags.iter()
             .zip(previews)
             .any(|(tag, file)| labeled(target, tag) && !inspection_fallback(file))
     };
     let mut open: Vec<Target> = targets.iter().copied().filter(|&t| !covered(t)).collect();
-    open.sort_by_key(|&target| unreadable.iter().any(|tag| labeled(target, tag)));
-    for (tag, file) in tags.iter_mut().zip(previews) {
+    let unread = |target: Target| unreadable.iter().any(|tag| labeled(target, tag));
+    open.sort_by_key(|&target| unread(target));
+    let mut guesses = vec![];
+    for (i, (tag, file)) in tags.iter_mut().zip(previews).enumerate() {
         if matches!(tag, Hint::Unknown | Hint::Chinese) {
             let written = Script::of(file);
             let fits = |t: &&Target| t.rank(tag).is_some() && Script::expected(**t) == written;
             let both = Hint::Tagged(Target::Bilingual);
-            *tag = match open.iter().find(fits) {
+            let fitting: Vec<_> = open.iter().filter(fits).collect();
+            if fitting.len() > 1 && fitting.last().is_some_and(|&&target| unread(target)) {
+                guesses.push(i);
+            }
+            *tag = match fitting.first() {
                 Some(target) => Hint::Tagged(target.preferred()),
                 None if written == Script::HanAndLatin
                     && open.iter().any(|t| t.rank(&both).is_some()) =>
@@ -153,6 +159,7 @@ pub(super) fn assign_languages(
             };
         }
     }
+    guesses
 }
 
 /// What the characters alone say about a language.
@@ -178,12 +185,16 @@ impl Script {
     }
 
     fn of(file: &Preview) -> Self {
-        // Letters in the `{\...}` overrides of a styled script are not dialogue.
+        // Braces hold overrides and comments in a script, but text in an SRT. The name
+        // of an embedded script has the extension too.
+        let mut names = file.source.split(" · ");
+        let script = names.any(|name| crate::discovery::styled(name.as_ref()));
         let dialogue = file.cues.iter().flat_map(|line| {
-            let mut parts = line.text.split(r"{\");
-            let before = parts.next();
-            let after = parts.filter_map(|part| Some(part.split_once('}')?.1));
-            before.into_iter().chain(after).flat_map(str::chars)
+            let mut hidden = false;
+            line.text.chars().filter(move |&c| {
+                hidden = script && (c == '{' || hidden && c != '}');
+                !hidden
+            })
         });
         let (mut han, mut kana, mut hangul, mut other) = (0, 0, 0, 0);
         for c in dialogue {
