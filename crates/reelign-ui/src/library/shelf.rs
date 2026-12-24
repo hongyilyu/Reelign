@@ -3,8 +3,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use reelign_app::{
-    Catalog, Change, Doubt, Edition, EditionState, Fix, Gap, Item, Needs, Outcome, Problem, Save,
-    SaveState, Target, Verdict,
+    AiTiming, Catalog, Change, Doubt, Edition, EditionState, Fix, Gap, Item, Needs, Outcome,
+    Problem, Save, SaveState, Target, Verdict,
+};
+
+mod words;
+use words::{about, rounded};
+pub(super) use words::{
+    brief, brief_change, item_name, label, list, number, plural, progress, reasons, season_name,
+    seconds, skipping, status, text_only,
 };
 
 /// A film series keeps its films apart. A show treats a season as one release.
@@ -51,6 +58,8 @@ impl Row {
 pub(super) enum Mark {
     Waiting,
     Checking,
+    /// Every check is done, and AI timing decides what comes of them.
+    Timing(AiTiming),
     /// Waits for a decision.
     Decide,
     /// Nothing to work with: no subtitles, or the check failed.
@@ -85,11 +94,13 @@ pub(super) fn mark(item: &Item) -> Mark {
     if any_in(item, &[EditionState::Queued, EditionState::Paused]) {
         return Mark::Waiting;
     }
+    let timing = item.editions.iter().filter_map(|e| e.ai).min();
     match item.editions.iter().flat_map(Edition::problems).next() {
         Some(Problem::Blocked | Problem::Result(_, Verdict::Missing | Verdict::Blocked)) => {
             Mark::Stuck
         }
         Some(_) => Mark::Decide,
+        None if let Some(ai) = timing => Mark::Timing(ai),
         None if any_in(item, &[EditionState::Idle]) => Mark::Waiting,
         None if !item.editions.iter().any(Edition::wanted) => Mark::Skipped,
         None => Mark::Fine,
@@ -104,16 +115,24 @@ pub(super) struct Count {
     pub skipped: usize,
     pub waiting: usize,
     pub checking: usize,
+    /// Titles that are checked and only miss AI timing.
+    pub timing: usize,
     pub decide: usize,
     pub stuck: usize,
     pub fine: usize,
+    /// Titles with AI timing to come, even if they have a decision to make already.
+    pub with_ai: usize,
+    /// Those, and titles with checks to come.
+    unfinished: usize,
 }
 
 impl Count {
-    fn add(&mut self, mark: Mark) {
+    fn add(&mut self, item: &Item) {
+        let mark = mark(item);
         let slot = match mark {
             Mark::Waiting => &mut self.waiting,
             Mark::Checking => &mut self.checking,
+            Mark::Timing(_) => &mut self.timing,
             Mark::Decide => &mut self.decide,
             Mark::Stuck => &mut self.stuck,
             Mark::Fine => &mut self.fine,
@@ -125,10 +144,13 @@ impl Count {
         };
         *slot += 1;
         self.total += 1;
+        let ai = item.editions.iter().any(|e| e.ai.is_some());
+        self.with_ai += usize::from(ai);
+        self.unfinished += usize::from(ai || matches!(mark, Mark::Waiting | Mark::Checking));
     }
 
     pub fn done(&self) -> usize {
-        self.total - self.waiting - self.checking
+        self.total - self.unfinished
     }
 
     /// Every title whose file is there.
@@ -175,12 +197,21 @@ pub(super) enum Topic {
     Shift,
     Speed,
     Copy,
+    /// AI timing found the times.
+    Ai,
     Look,
     /// Chinese was asked for in the first form and found in the second.
     Only(Target, Target),
     /// No subtitles in this language, and the user has not said whether they need them.
-    Ask(Target),
-    Missing(Target),
+    /// `tried` means that there are some, but none fits.
+    Ask {
+        target: Target,
+        tried: bool,
+    },
+    Missing {
+        target: Target,
+        tried: bool,
+    },
     /// `None` for whole files, or when only one language was requested.
     Blocked(Option<Target>),
 }
@@ -189,8 +220,11 @@ impl Topic {
     /// `language` is given when more than one was requested.
     pub fn headline(self, n: usize, language: Option<&str>) -> String {
         let one = n == 1;
-        let subtitles =
+        let mut subtitles =
             language.map_or_else(|| "subtitles".into(), |name| format!("{name} subtitles"));
+        if let Self::Ask { tried: true, .. } | Self::Missing { tried: true, .. } = self {
+            subtitles.insert_str(0, "good ");
+        }
         let n = number(n);
         match self {
             Self::Unconfirmed => format!(
@@ -204,6 +238,7 @@ impl Topic {
                 "{n} {} be copied without shifting the timing",
                 if one { "file can" } else { "files can" }
             ),
+            Self::Ai => format!("{n} can be fixed with AI timing"),
             Self::Look => format!("{n} {} a closer look", if one { "needs" } else { "need" }),
             Self::Only(asked, found) => format!(
                 "{n} {} {} instead of {}",
@@ -211,12 +246,12 @@ impl Topic {
                 found.label(),
                 asked.label()
             ),
-            Self::Ask(_) => format!(
+            Self::Ask { .. } => format!(
                 "{n} {} no {subtitles}. Do you need {}?",
                 if one { "has" } else { "have" },
                 if one { "any" } else { "them" }
             ),
-            Self::Missing(_) => {
+            Self::Missing { .. } => {
                 format!("{n} still need{} {subtitles}", if one { "s" } else { "" })
             }
             Self::Blocked(None) => format!("{n} couldn’t be checked"),
@@ -254,7 +289,7 @@ impl Shelf {
     pub fn tally(&self, items: impl IntoIterator<Item = usize>) -> Count {
         let mut count = Count::default();
         for item in items {
-            count.add(mark(&self.catalog.items[item]));
+            count.add(&self.catalog.items[item]);
         }
         count
     }
@@ -306,13 +341,15 @@ impl Shelf {
                 Problem::Result(y, two),
             ) => (x, one) == (y, two) && !self.needs_own_look(a) && !self.needs_own_look(b),
             (Problem::Result(x, Verdict::Fix(one)), Problem::Result(y, Verdict::Fix(two))) => {
-                let taken = |case| self.edition(case).outcome(x).map(|o| o.name_taken);
+                let same = |case| self.outcome(case).map(|o| (o.name_taken, o.ai));
                 x == y
                     && !self.needs_own_look(a)
                     && !self.needs_own_look(b)
-                    && taken(a) == taken(b)
+                    && same(a) == same(b)
                     && match (one, two) {
-                        (Change::Copy, Change::Copy) | (Change::Encode, Change::Encode) => true,
+                        (Change::Copy, Change::Copy)
+                        | (Change::Encode, Change::Encode)
+                        | (Change::Matched, Change::Matched) => true,
                         (Change::Shift(a), Change::Shift(b)) => {
                             a.signum() == b.signum() && (a - b).abs() <= 300
                         }
@@ -335,8 +372,9 @@ impl Shelf {
         self.outcome(case).is_some_and(|o| o.downloaded)
     }
 
-    /// The reader has to see the lines before answering: a download, a guessed language, or
-    /// another form of Chinese that does not play or hides an unreadable file.
+    /// The reader has to see the lines before answering: a guessed language, a download whose
+    /// words nobody compared with the film, or another form of Chinese that does not play or
+    /// hides an unreadable file.
     pub fn needs_own_look(&self, case: Case) -> bool {
         let unasked = |o: &Outcome| match o.verdict {
             Verdict::Review(Doubt::Only { ready, .. }) => {
@@ -344,8 +382,14 @@ impl Shelf {
             }
             _ => false,
         };
+        // AI timing compares what it fixes, but not another form of Chinese.
+        let compared = |o: &Outcome| o.ai && matches!(o.verdict, Verdict::Fix(_));
         self.outcome(case)
-            .is_some_and(|o| o.downloaded || o.guess || unasked(o))
+            .is_some_and(|o| o.guess || o.downloaded && !compared(o) || unasked(o))
+    }
+
+    pub fn by_ai(&self, case: Case) -> bool {
+        self.outcome(case).is_some_and(|o| o.ai)
     }
 
     pub fn gaps(&self, case: Case) -> &[Gap] {
@@ -360,19 +404,27 @@ impl Shelf {
                 Topic::Blocked(self.language(case).map(|_| target))
             }
             Problem::Result(target, Verdict::Missing) => {
+                let tried = self.by_ai(case);
                 match self.edition(case).needs.languages.get(&target) {
-                    None => Topic::Ask(target),
-                    Some(_) => Topic::Missing(target),
+                    None => Topic::Ask { target, tried },
+                    Some(_) => Topic::Missing { target, tried },
                 }
             }
             Problem::Result(target, Verdict::Review(Doubt::Only { found, .. })) => {
                 Topic::Only(target, found)
             }
             Problem::Result(_, Verdict::Review(_) | Verdict::InSync) => Topic::Look,
+            // A guess needs a look of its own. The other files need not wait for it.
+            Problem::Result(_, Verdict::Fix(_))
+                if self.by_ai(case) && self.needs_own_look(case) =>
+            {
+                Topic::Look
+            }
             Problem::Result(_, Verdict::Fix(change)) => match change {
                 Change::Shift(_) => Topic::Shift,
                 Change::Speed { .. } => Topic::Speed,
-                Change::Copy | Change::Encode => Topic::Copy,
+                Change::Copy | Change::Encode if !self.by_ai(case) => Topic::Copy,
+                Change::Copy | Change::Encode | Change::Matched => Topic::Ai,
             },
         }
     }
@@ -488,7 +540,7 @@ impl Shelf {
     /// Language to name before the sentence, unless the sentence is sure to name it.
     pub fn prefix(&self, case: Case) -> Option<&'static str> {
         match self.topic(case) {
-            Topic::Only(..) | Topic::Ask(_) => None,
+            Topic::Only(..) | Topic::Ask { .. } => None,
             _ => self.language(case),
         }
     }
@@ -504,7 +556,7 @@ impl Shelf {
     /// Two or three words for lists.
     pub fn brief(&self, decision: &Decision) -> String {
         let case = decision.cases[0];
-        let mut what = brief(case.problem);
+        let mut what = brief(case.problem, self.by_ai(case));
         if self.language(case).is_some()
             && let Some(result) = self.outcome(case)
         {
@@ -535,6 +587,10 @@ impl Shelf {
                     "Subtitles run {} and drift further off.",
                     if scale_ppm > 1_000_000 { "fast" } else { "slow" }
                 ),
+                Verdict::Fix(Change::Matched) => "AI matched these subtitles to the speech.".into(),
+                Verdict::Fix(Change::Copy) if self.by_ai(case) => {
+                    "AI matched these subtitles to the speech. They already fit, so the copy keeps their times.".into()
+                }
                 Verdict::Fix(Change::Copy) if self.downloaded(case) => {
                     "The download needs a file for playback. Check the text and timing before copying.".into()
                 }
@@ -546,19 +602,24 @@ impl Shelf {
                         .into()
                 }
                 Verdict::Missing => {
-                    if matches!(self.topic(case), Topic::Ask(_)) {
+                    let (none, found) = if self.by_ai(case) {
+                        ("good subtitle", " found")
+                    } else {
+                        ("matching subtitle file", "")
+                    };
+                    if matches!(self.topic(case), Topic::Ask { .. }) {
                         let language = self.language(case);
                         let what = language.map_or_else(String::new, |name| format!("{name} "));
-                        format!("No matching subtitle file. Do you need {what}subtitles?")
+                        format!("No {none}{found}. Do you need {what}subtitles?")
                     } else {
-                        "Still no matching subtitle file. Add one beside this video or check your sources."
-                            .into()
+                        format!("Still no {none}. Add one beside this video or check your sources.")
                     }
                 }
                 Verdict::Review(doubt) => match doubt {
                     Doubt::Choice => "More than one subtitle file fits. Pick the one you want.",
                     Doubt::Cut => "The subtitles were made for a different cut. Parts of the video need different shifts.",
                     Doubt::Timing => "Check the timing against the video before using this track.",
+                    Doubt::ReadOnly if self.by_ai(case) => "AI matched these subtitles to the speech, but the file name doesn’t clearly show their language, so there is no fix to save. Open the video to work with them.",
                     Doubt::ReadOnly => "This track is embedded, styled or lacks verified source text. Open the video to work with it.",
                     Doubt::Identity => "The file name doesn’t say clearly which title this is. Open the video to check it yourself.",
                     Doubt::Script => "The text is too short or too mixed to tell which kind of Chinese it is. Read the lines before you use it.",
@@ -676,6 +737,13 @@ impl Shelf {
         items.filter(|item| any_in(item, states)).count()
     }
 
+    /// Titles AI timing is working on right now.
+    pub fn timed_by_ai(&self) -> usize {
+        let items = self.catalog.items.iter();
+        let running = |e: &Edition| e.ai == Some(AiTiming::Running);
+        items.filter(|i| i.editions.iter().any(running)).count()
+    }
+
     /// Files whose check has not been requested.
     pub fn unchecked(&self) -> Vec<i64> {
         self.editions()
@@ -791,25 +859,6 @@ fn sort_name(name: &str) -> String {
         .to_owned()
 }
 
-pub(super) fn season_name(season: Option<u16>) -> String {
-    match season {
-        Some(0) => "Specials".into(),
-        Some(n) => format!("Season {n}"),
-        None => "No season number".into(),
-    }
-}
-
-pub(super) fn item_name(item: &Item) -> String {
-    match item.episode {
-        Some(e) => match e.season {
-            Some(0) => format!("{}, special {}", item.title, e.number),
-            Some(season) => format!("{}, season {season}, episode {}", item.title, e.number),
-            None => format!("{}, episode {}", item.title, e.number),
-        },
-        None => item.title.clone(),
-    }
-}
-
 /// A failed search in a title with nothing left to decide, one at a time since a retry
 /// covers one. Files and details lists them all.
 pub(super) fn open_search(item: &Item) -> Option<(&Edition, &Outcome)> {
@@ -820,163 +869,6 @@ pub(super) fn open_search(item: &Item) -> Option<(&Edition, &Outcome)> {
         result.gaps.iter().any(Gap::is_search)
             && edition.needs.languages.get(&result.target) != Some(&false)
     })
-}
-
-/// The language of a result, and whether that is a guess.
-pub(super) fn label(result: &Outcome) -> String {
-    let label = result.target.label();
-    if result.guess {
-        format!("{label} (a guess)")
-    } else {
-        label.to_owned()
-    }
-}
-
-/// Only the text is in question, because the file plays already or is not on disk yet.
-pub(super) fn text_only(verdict: Verdict, online: bool) -> bool {
-    match verdict {
-        Verdict::Review(Doubt::Script) => true,
-        Verdict::Review(Doubt::Only { ready, .. }) => ready || online,
-        _ => false,
-    }
-}
-
-/// Which language this is about. Some problems with Chinese already say so.
-fn about(result: &Outcome, what: String) -> String {
-    match result.verdict {
-        Verdict::Review(Doubt::Only { .. } | Doubt::Script) => what,
-        _ => format!("{} {what}", label(result)),
-    }
-}
-
-/// What the check could not cover, in full sentences.
-pub(super) fn reasons(gaps: &[Gap]) -> String {
-    let reasons: Vec<_> = gaps.iter().map(Gap::reason).collect();
-    reasons.join(" ")
-}
-
-pub(super) fn brief(problem: Problem) -> String {
-    match problem {
-        Problem::Blocked => "couldn’t be checked".into(),
-        Problem::Unconfirmed(_) => "save unconfirmed".into(),
-        Problem::Result(_, verdict) => match verdict {
-            Verdict::InSync => "available for playback".into(),
-            Verdict::Missing => "no subtitles".into(),
-            Verdict::Blocked => "couldn’t be checked".into(),
-            Verdict::Fix(change) => brief_change(change),
-            Verdict::Review(doubt) => match doubt {
-                Doubt::Choice => "several files fit",
-                Doubt::Cut => "different cut",
-                Doubt::Timing => "timing unclear",
-                Doubt::ReadOnly => "can’t save here",
-                Doubt::Identity => "unclear name",
-                Doubt::Script => "unclear kind of Chinese",
-                Doubt::Only { found, .. } => return format!("{} instead", found.label()),
-            }
-            .into(),
-        },
-    }
-}
-
-pub(super) fn brief_change(change: Change) -> String {
-    match change {
-        Change::Shift(ms) => format!(
-            "{} s {}",
-            decimal(rounded(ms)),
-            if ms < 0 { "late" } else { "early" }
-        ),
-        Change::Speed { .. } => "drifting".into(),
-        Change::Copy => "copy as is".into(),
-        Change::Encode => "unusual text format".into(),
-    }
-}
-
-/// What the map says about an item when the pointer reaches it.
-pub(super) fn status(item: &Item) -> String {
-    match mark(item) {
-        Mark::Waiting => "to check".into(),
-        Mark::Checking => "checking".into(),
-        Mark::Gone => "not found".into(),
-        Mark::Skipped => "no subtitles needed".into(),
-        Mark::Fine => settled(item).into(),
-        Mark::Decide | Mark::Stuck => {
-            let mut editions = item.editions.iter();
-            let first = editions.find_map(|e| Some((e, e.problems().next()?)));
-            first.map_or_else(String::new, |(edition, problem)| {
-                let result = problem.target().and_then(|t| edition.outcome(t));
-                match result {
-                    // The other languages can be fine.
-                    Some(result) if edition.results.len() > 1 => about(result, brief(problem)),
-                    _ => brief(problem),
-                }
-            })
-        }
-    }
-}
-
-/// Why nothing is left to decide.
-fn settled(item: &Item) -> &'static str {
-    let editions = || item.editions.iter().filter(|e| !e.unavailable);
-    let saved = |state| {
-        editions()
-            .flat_map(|e| &e.publications)
-            .any(|p| p.state == state)
-    };
-    if saved(SaveState::Saved) {
-        "fixed"
-    } else if saved(SaveState::Exported) {
-        "fixed copy exported"
-    } else if editions().any(|e| !e.left.is_empty()) {
-        "left as it was"
-    } else {
-        "available for playback"
-    }
-}
-
-/// Nobody notices a hundredth of a second in a delay of several.
-fn rounded(ms: i64) -> i64 {
-    let step = if ms.abs() >= 1_000 { 100 } else { 10 };
-    (ms + ms.signum() * step / 2) / step * step
-}
-
-fn decimal(ms: i64) -> String {
-    let text = format!("{:.2}", ms.unsigned_abs() as f64 / 1_000.);
-    text.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-pub(super) fn seconds(ms: i64) -> String {
-    let value = decimal(ms);
-    let unit = if value == "1" { "second" } else { "seconds" };
-    format!("{value} {unit}")
-}
-
-pub(super) fn number(n: usize) -> String {
-    let digits = n.to_string();
-    let mut text = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            text.push(',');
-        }
-        text.push(digit);
-    }
-    text
-}
-
-pub(super) fn skipping(n: usize) -> String {
-    let verb = if n == 1 { "doesn’t" } else { "don’t" };
-    format!("{} {verb} need subtitles", number(n))
-}
-
-pub(super) fn plural(n: usize, one: &str) -> String {
-    format!("{} {one}{}", number(n), if n == 1 { "" } else { "s" })
-}
-
-pub(super) fn list(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [only] => only.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
-    }
 }
 
 #[cfg(test)]

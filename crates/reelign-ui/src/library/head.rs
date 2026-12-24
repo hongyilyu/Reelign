@@ -10,7 +10,9 @@ use super::{
     panel::alert,
     shelf::{Kind, list, number, plural, skipping},
 };
-use crate::theme::{HOVER, INK, LINE, OUTLINE, PAPER, SOFT, TODO, link, primary, quiet, title};
+use crate::theme::{
+    HOVER, INK, LINE, OUTLINE, PAPER, SOFT, TODO, link, primary, quiet, soft, title,
+};
 
 /// The button beside the headline. One identity lets the pointer state survive a change of label.
 const NEXT: &str = "next";
@@ -24,6 +26,12 @@ impl Library {
         let mut action = None;
         let mut asks = false;
         let mut also = None;
+        let check_more = || {
+            let label = format!("Check {} more", number(unchecked));
+            self.action(link("check-more", label), cx, |view, _, cx| {
+                view.check_unchecked(cx)
+            })
+        };
         let (headline, text) = if catalog.active || catalog.paused {
             let label = if catalog.active { "Pause" } else { "Resume" };
             let resume = catalog.paused && !catalog.active;
@@ -37,17 +45,32 @@ impl Library {
                     cx,
                 );
             }));
+            // AI timing can take days. Checks need not wait for it.
+            let waits = shelf.titles_in(&[EditionState::Paused]) > 0;
+            let mut then = "You can close Reelign and it carries on next time.";
+            if waits && catalog.active && !catalog.checking {
+                then = "The checks are paused.";
+                also = Some(self.action(
+                    link("resume-checks", "Resume them"),
+                    cx,
+                    |view, _, cx| view.send(Command::Resume, cx),
+                ));
+            } else if unchecked > 0 && !waits && !catalog.checking {
+                also = Some(check_more());
+            }
             let text = if resume {
                 "Paused.".into()
             } else {
-                let left = self.pace.and_then(|pace| {
-                    let left = shelf.titles_in(&[EditionState::Queued, EditionState::Checking]);
-                    time_left(pace, count.done(), left)
-                });
-                format!(
-                    "{}You can close Reelign and it carries on next time.",
-                    left.map_or_else(String::new, |left| format!("{left} "))
-                )
+                let timed = shelf.timed_by_ai();
+                let left = if timed > 0 {
+                    Some(format!("AI is timing {}.", plural(timed, "title")))
+                } else {
+                    self.pace.and_then(|pace| {
+                        let left = shelf.titles_in(&[EditionState::Queued, EditionState::Checking]);
+                        time_left(pace, count.done(), left)
+                    })
+                };
+                left.map_or_else(|| then.into(), |left| format!("{left} {then}"))
             };
             (
                 format!(
@@ -71,7 +94,7 @@ impl Library {
                         })),
                 );
             }
-            also = (unchecked > 0).then(|| format!("Check {} more", number(unchecked)));
+            also = (unchecked > 0).then(check_more);
             (
                 format!(
                     "{} of {} need{} you",
@@ -104,6 +127,25 @@ impl Library {
                     format!("{} to check", plural(unchecked, "new title"))
                 },
                 format!("{kinds}Check them for {} subtitles?", list(&languages)),
+            )
+        } else if count.timing > 0 {
+            (
+                format!(
+                    "{} of {} checked",
+                    number(count.done()),
+                    number(count.total)
+                ),
+                // If AI timing stopped, the reason follows with the number of titles.
+                match catalog.ai_stopped {
+                    Some(_) => String::new(),
+                    None => format!(
+                        "{} there. Reconnect the drive, or look for new videos in Settings.",
+                        match count.timing {
+                            1 => "1 video isn’t".into(),
+                            n => format!("{} videos aren’t", number(n)),
+                        }
+                    ),
+                },
             )
         } else if count.all() == 0 {
             action = Some(self.folder_action(
@@ -158,13 +200,7 @@ impl Library {
                                     .when(asks && self.languages.is_none(), |el| {
                                         el.child(self.change_languages("Change languages", cx))
                                     })
-                                    .when_some(also, |el, label| {
-                                        el.child(self.action(
-                                            link("check-more", label),
-                                            cx,
-                                            |view, _, cx| view.check_unchecked(cx),
-                                        ))
-                                    }),
+                                    .children(also),
                             ),
                     )
                     .children(action),
@@ -183,6 +219,9 @@ impl Library {
                         .child(div().h_full().rounded_full().bg(rgb(INK)).w(relative(done))),
                 )
             })
+            .children(
+                (catalog.ai_stopped.as_ref()).map(|reason| self.ai_stopped(reason, cx).mt_3()),
+            )
             .when(!panel, |el| {
                 el.children(self.error.as_ref().map(|error| alert(error).mt_3()))
                     .children(self.taken_back(cx).map(|undo| undo.mt_3()))
@@ -212,6 +251,20 @@ impl Library {
                     )
                 },
             )
+    }
+
+    /// One problem keeps AI timing from going on, however many titles wait for it.
+    pub(super) fn ai_stopped(&self, reason: &str, cx: &Context<Self>) -> Div {
+        let waiting = match self.shelf.count.with_ai {
+            0 => None,
+            1 => Some("1 title is waiting for AI timing.".to_owned()),
+            n => Some(format!("{} are waiting for AI timing.", plural(n, "title"))),
+        };
+        let retry = self.action(link("start-ai", "Try again"), cx, |view, _, cx| {
+            view.send(Command::StartAi, cx);
+        });
+        let next = div().flex().flex_wrap().gap_x_2();
+        div().child(alert(reason).child(next.children(waiting.map(soft)).child(retry)))
     }
 
     fn kinds(&self) -> String {

@@ -42,6 +42,7 @@ fn private_choices_keep_existing_plex_and_language_settings() -> Test {
         ProviderKeys {
             opensubtitles: Some(ProviderKey::parse("demo-key\n".into())?),
             subdl: None,
+            openai: None,
         },
     )?;
     assert!(
@@ -92,7 +93,8 @@ fn credentials_and_damaged_private_settings_are_never_overwritten_implicitly() -
             draft,
             ProviderKeys {
                 opensubtitles: Some(key),
-                subdl: None
+                subdl: None,
+                openai: None,
             }
         )
         .is_err()
@@ -130,6 +132,7 @@ fn backend_updates_search_choices_without_restarting() -> Test {
         ProviderKeys {
             opensubtitles: None,
             subdl: Some(ProviderKey::parse("test".into())?),
+            openai: None,
         },
     ))?;
     assert!(backend.has_sources());
@@ -307,7 +310,8 @@ fn running_worker_allows_review_preferences_only() -> Test {
             saved,
             ProviderKeys {
                 opensubtitles: Some(key),
-                subdl: None
+                subdl: None,
+                openai: None,
             }
         )
         .is_err()
@@ -320,5 +324,37 @@ fn running_worker_allows_review_preferences_only() -> Test {
     worker.unlock()?;
     save(dir, local, draft, ProviderKeys::default())?;
     assert!(read(dir)?.sources.ok_or(BAD_SOURCES)?.library);
+    Ok(())
+}
+
+#[test]
+fn the_openai_key_is_private_and_changes_during_a_check_without_repeating_searches() -> Test {
+    let dir = private_dir()?;
+    let dir = dir.path();
+    let worker = crate::worker_file(&dir.join("worker.lock"))?;
+    worker.try_lock()?;
+    let saved = read(dir)?;
+    assert!(!saved.workflow.ai && !saved.keys.openai);
+    assert_eq!((ai_films(dir), openai_key(dir).is_none()), (None, true));
+    let mut draft = saved;
+    draft.workflow.ai = true;
+    let keys = ProviderKeys {
+        openai: Some(ProviderKey::parse("sk-private\n".into())?),
+        ..ProviderKeys::default()
+    };
+    let searches = config::revision(dir);
+    let edited = save(dir, saved, draft, keys)?;
+    assert_eq!(config::revision(dir), searches);
+    assert!(edited.keys.openai && edited.workflow.ai);
+    assert_eq!(ai_films(dir), std::num::NonZeroU16::new(1));
+    let key = dir.join(OPENAI);
+    assert_eq!(fs::read_to_string(&key)?, "sk-private");
+    assert_eq!(fs::metadata(&key)?.mode() & 0o777, 0o600);
+    assert!(!format!("{edited:?}").contains("sk-private"));
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
+    assert!(openai_key(dir).is_none());
+    // Settings from before AI timing leave it off.
+    private(&dir.join(WORKFLOW), r#"{"prepare": true}"#)?;
+    assert_eq!(ai_films(dir), None);
     Ok(())
 }

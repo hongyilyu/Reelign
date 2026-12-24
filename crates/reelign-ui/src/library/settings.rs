@@ -4,11 +4,11 @@ use std::num::NonZeroU16;
 
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollAnchor,
-    ScrollHandle, Subscription, Task, Window, div, prelude::*, px, rgb,
+    ScrollHandle, Stateful, Subscription, Task, Window, div, prelude::*, px, rgb,
 };
 use reelign_app::{
     Command, LibraryRoot, PAUSE_BEFORE_CHANGING_SOURCES, ProviderKey, ProviderKeys,
-    SettingsSnapshot, parse_check_limit,
+    SettingsSnapshot, parse_check_limit, parse_film_limit,
 };
 
 use super::{
@@ -22,6 +22,7 @@ use crate::theme::{
 
 const RESOURCES: &str = "More at once finishes sooner, but uses more of this computer and of the network for shared folders.";
 const TIMING: &str = "A change applies after you pause and resume the current check.";
+const MEMORY: &str = "More at once can finish sooner, but each film needs about 2 GB of memory.";
 
 pub(super) struct Settings {
     checks: Checks,
@@ -37,11 +38,11 @@ enum Checks {
 }
 
 struct Editor {
-    input: FocusHandle,
-    count: Count,
+    checks: Field,
+    films: Field,
     workflow: Option<WorkflowEdit>,
     scroll: ScrollHandle,
-    sections: [SectionFocus; 4],
+    sections: [SectionFocus; 5],
     error: Option<String>,
     saving: Option<Task<()>>,
 }
@@ -65,7 +66,13 @@ enum Removal {
     Missing(i64),
 }
 
+struct Field {
+    input: FocusHandle,
+    count: Count,
+}
+
 struct Count {
+    parse: Parse,
     saved: String,
     draft: String,
     selected: bool,
@@ -73,12 +80,15 @@ struct Count {
     save_failed: bool,
 }
 
+type Parse = fn(&str) -> Result<NonZeroU16, reelign_app::Error>;
+
 impl Count {
-    fn new(saved: i64) -> Self {
+    fn new(parse: Parse, saved: i64) -> Self {
         let saved = saved.to_string();
         Self {
             draft: saved.clone(),
-            value: parse_check_limit(&saved).map_err(|e| e.to_string()),
+            value: parse(&saved).map_err(|e| e.to_string()),
+            parse,
             saved,
             selected: true,
             save_failed: false,
@@ -106,11 +116,18 @@ impl Count {
         self.validate();
     }
 
+    fn error(&self) -> Option<&str> {
+        if self.save_failed {
+            return Some("Could not save settings to the local catalog. Try again.");
+        }
+        self.value.as_ref().err().map(String::as_str)
+    }
+
     // Dropping punctuation could turn -1 or 1.5 into a different valid count.
     fn validate(&mut self) {
         self.selected = false;
         self.save_failed = false;
-        self.value = parse_check_limit(&self.draft).map_err(|e| e.to_string());
+        self.value = (self.parse)(&self.draft).map_err(|e| e.to_string());
         if let Ok(count) = self.value {
             self.draft = count.to_string();
         }
@@ -152,7 +169,7 @@ impl Library {
                 let save = primary("save-settings", "Save");
                 let error = settings
                     .editor()
-                    .and_then(|editor| editor.validation_error(self.shelf.catalog.active));
+                    .and_then(|editor| editor.validation_error(self.shelf.catalog.checking));
                 el.child(if let Some(error) = error {
                     save.tab_stop(false)
                         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -200,9 +217,16 @@ impl Library {
                                 _subscription: subscription,
                             }
                         });
+                        let films = workflow.as_ref().map_or(1, films);
                         Checks::Ready(Box::new(Editor {
-                            input: cx.focus_handle().tab_stop(true),
-                            count: Count::new(saved),
+                            checks: Field {
+                                input: cx.focus_handle().tab_stop(true),
+                                count: Count::new(parse_check_limit, saved),
+                            },
+                            films: Field {
+                                input: cx.focus_handle().tab_stop(true),
+                                count: Count::new(parse_film_limit, films),
+                            },
                             error: workflow.as_ref().err().map(ToString::to_string),
                             workflow: workflow.ok().map(WorkflowEdit::new),
                             scroll,
@@ -240,15 +264,13 @@ impl Library {
         let Some(editor) = self.settings.as_mut().and_then(Settings::editor_mut) else {
             return;
         };
-        if editor.validation_error(self.shelf.catalog.active).is_some() || editor.saving.is_some() {
+        let checking = self.shelf.catalog.checking;
+        if editor.validation_error(checking).is_some() || editor.saving.is_some() {
             return;
         }
-        let count = editor
-            .count
-            .value
-            .as_ref()
-            .ok()
-            .filter(|_| editor.count.changed())
+        let count = &editor.checks.count;
+        let count = (count.value.as_ref().ok())
+            .filter(|_| count.changed())
             .map(|&count| self.backend.set_check_limit(count));
         let workflow = editor
             .workflow
@@ -277,15 +299,22 @@ impl Library {
                 editor.saving = None;
                 match updated {
                     Ok(workflow) => {
+                        let saved = workflow.is_some();
                         if let Some(snapshot) = workflow {
                             view.preferences = super::Preferences::Ready(snapshot.workflow);
+                            editor.films.count.saved = films(&snapshot).to_string();
                             editor.workflow = Some(WorkflowEdit::new(snapshot));
                         }
-                        if !count_failed {
-                            return view.close_settings(window, cx);
+                        if count_failed {
+                            editor.checks.count.save_failed = true;
+                            window.focus(&editor.checks.input, cx);
+                        } else {
+                            view.close_settings(window, cx);
                         }
-                        editor.count.save_failed = true;
-                        window.focus(&editor.input, cx);
+                        // Turning AI timing on or off changes what titles show.
+                        if saved {
+                            view.send(Command::List, cx);
+                        }
                     }
                     Err(err) => {
                         editor.error = Some(err.to_string());
@@ -313,11 +342,17 @@ impl Library {
         let Some(editor) = self.settings.as_mut().and_then(Settings::editor_mut) else {
             return;
         };
-        if !editor.input.is_focused(window) || editor.saving.is_some() {
+        if editor.saving.is_some() {
             return;
         }
         let changed = editor.changed();
-        let count = &mut editor.count;
+        let count = if editor.checks.input.is_focused(window) {
+            &mut editor.checks.count
+        } else if editor.films.input.is_focused(window) {
+            &mut editor.films.count
+        } else {
+            return;
+        };
         if stroke.modifiers.secondary(cx) {
             match key {
                 "a" => count.selected = true,
@@ -345,8 +380,15 @@ impl Library {
                 }
             }
         }
+        if let (Ok(films), Some(edit)) = (&editor.films.count.value, &mut editor.workflow) {
+            edit.draft.workflow.ai_films = *films;
+        }
         cx.notify();
     }
+}
+
+fn films(settings: &SettingsSnapshot) -> i64 {
+    settings.workflow.ai_films.get().into()
 }
 
 impl Settings {
@@ -368,7 +410,7 @@ impl Settings {
         self.editor().is_some_and(|editor| editor.saving.is_some())
     }
 
-    fn checks(&self, active: bool, window: &Window, cx: &Context<Library>) -> Div {
+    fn checks(&self, checking: bool, window: &Window, cx: &Context<Library>) -> Div {
         let content = div().flex().flex_col().gap_2();
         let editor = match &self.checks {
             Checks::Loading { .. } => return content.child("Loading…"),
@@ -379,70 +421,84 @@ impl Settings {
             }
             Checks::Ready(editor) => editor,
         };
-        let error = if editor.count.save_failed {
-            Some("Could not save settings to the local catalog. Try again.")
-        } else {
-            editor.count.value.as_ref().err().map(String::as_str)
-        };
+        let timing = if checking { TIMING } else { "" };
+        let field = editor.checks.view(
+            "check-limit",
+            "Videos checked at a time",
+            format!("Default is 1. {RESOURCES} {timing}"),
+            |editor| &mut editor.checks,
+            editor.saving.is_none() && editor.checks.input.is_focused(window),
+            cx,
+        );
         content
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(editor.field(active, window, cx))
+                    .child(field)
                     .child("at a time"),
             )
-            .children(error.map(alert))
+            .children(editor.checks.count.error().map(alert))
             .child(soft(RESOURCES))
-            .when(active, |el| el.child(soft(TIMING)))
+            .when(checking, |el| el.child(soft(TIMING)))
     }
 }
 
 impl Editor {
     fn changed(&self) -> bool {
-        self.count.changed() || self.workflow.as_ref().is_some_and(WorkflowEdit::changed)
+        self.checks.count.changed()
+            || self.films.count.changed()
+            || self.workflow.as_ref().is_some_and(WorkflowEdit::changed)
     }
 
-    fn validation_error(&self, active: bool) -> Option<&str> {
-        if let Err(error) = &self.count.value {
+    fn validation_error(&self, checking: bool) -> Option<&str> {
+        if let Err(error) = &self.checks.count.value {
             return Some(error);
         }
         let edit = self.workflow.as_ref()?;
-        if active && edit.sources_changed() {
+        if let Err(error) = &self.films.count.value {
+            return Some(error);
+        }
+        if checking && edit.sources_changed() {
             return Some(PAUSE_BEFORE_CHANGING_SOURCES);
         }
         edit.missing_key()
     }
+}
 
-    fn field(
+impl Field {
+    fn view(
         &self,
-        active: bool,
-        window: &Window,
+        id: &'static str,
+        label: &'static str,
+        description: String,
+        of: fn(&mut Editor) -> &mut Self,
+        focused: bool,
         cx: &Context<Library>,
-    ) -> impl IntoElement + use<> {
-        let focused = self.input.is_focused(window) && self.saving.is_none();
-        let preview = self.count.preview();
-        let timing = if active { TIMING } else { "" };
+    ) -> Stateful<Div> {
+        let Self { input, count } = self;
+        let preview = count.preview();
         div()
-            .id("check-limit")
-            .track_focus(&self.input)
+            .id(id)
+            .track_focus(input)
             .tab_stop(true)
             .role(Role::NumberInput)
-            .aria_label("Videos checked at a time")
-            .aria_description(format!("Default is 1. {RESOURCES} {timing}"))
+            .aria_label(label)
+            .aria_description(description)
             .aria_value(preview.clone())
-            .when_some(self.count.value.as_ref().ok(), |field, count| {
+            .when_some(count.value.as_ref().ok(), |field, count| {
                 field.aria_numeric_value(f64::from(count.get()))
             })
             .aria_min_numeric_value(1.)
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, _, window, cx| {
+                cx.listener(move |view, _, window, cx| {
                     if let Some(editor) = view.settings.as_mut().and_then(Settings::editor_mut) {
-                        editor.count.selected = true;
-                        window.focus(&editor.input, cx);
+                        let field = of(editor);
+                        field.count.selected = true;
+                        window.focus(&field.input, cx);
                         cx.notify();
                     }
                 }),
@@ -459,10 +515,10 @@ impl Editor {
             .overflow_hidden()
             .child(
                 div()
-                    .when(focused && self.count.selected, |el| el.bg(rgb(LINE)))
+                    .when(focused && count.selected, |el| el.bg(rgb(LINE)))
                     .child(preview),
             )
-            .when(focused && !self.count.selected, |row| {
+            .when(focused && !count.selected, |row| {
                 row.child(div().w_px().h_5().bg(rgb(INK)))
             })
     }
@@ -487,7 +543,8 @@ impl Library {
                 )
                 .child(content.flex_1().min_w_0())
         };
-        let checks = settings.checks(self.shelf.catalog.active, window, cx);
+        let checking = self.shelf.catalog.checking;
+        let checks = settings.checks(checking, window, cx);
         let page = div()
             .id("settings-page")
             .when_some(settings.editor(), |el, editor| {
@@ -504,23 +561,22 @@ impl Library {
                 page.child(section("Subtitles", self.languages_section(cx)))
             });
         let page = if let Some(editor) = settings.editor() {
-            let [checking, sources, saving, automation] = &editor.sections;
+            let [checks_at, sources, ai, saving, automation] = &editor.sections;
             let tracked = |name, content, target: &SectionFocus| {
                 section(name, content)
                     .id(name)
                     .track_focus(&target.focus)
                     .anchor_scroll(Some(target.anchor.clone()))
             };
-            page.child(tracked("Checking", checks, checking)).when_some(
-                editor.workflow.as_ref(),
-                |page, workflow| {
-                    let [search, destination, review] =
-                        workflow.sections(self.shelf.catalog.active, cx);
+            page.child(tracked("Checking", checks, checks_at))
+                .when_some(editor.workflow.as_ref(), |page, workflow| {
+                    let [search, destination, review] = workflow.sections(checking, cx);
+                    let timing = self.ai_section(editor, workflow, window, cx);
                     page.child(tracked("Sources", search, sources))
+                        .child(tracked("AI timing", timing, ai))
                         .child(tracked("Saving", destination, saving))
                         .child(tracked("Review and Plex", review, automation))
-                },
-            )
+                })
         } else {
             page.child(section("Checking", checks))
         };
@@ -708,7 +764,7 @@ mod tests {
 
     #[test]
     fn edit_replaces_selection_and_validates_the_whole_number() {
-        let mut count = Count::new(3);
+        let mut count = Count::new(parse_check_limit, 3);
         count.insert("2");
         count.insert("0");
         assert_eq!(count.value.as_ref().map(|n| n.get()), Ok(20));
@@ -728,7 +784,7 @@ mod tests {
 
     #[test]
     fn long_pastes_preserve_significant_digits_or_remain_invalid() {
-        let mut count = Count::new(1);
+        let mut count = Count::new(parse_check_limit, 1);
         count.insert(&format!("{}24", "0".repeat(100_000)));
         assert_eq!(count.draft, "24");
         assert_eq!(
@@ -747,7 +803,7 @@ mod tests {
 
     #[test]
     fn overflow_stays_a_queue_error_until_corrected() {
-        let mut count = Count::new(1);
+        let mut count = Count::new(parse_check_limit, 1);
         for _ in 0..11 {
             count.insert("9");
         }

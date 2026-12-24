@@ -22,7 +22,7 @@ impl Library {
             .px(px(if narrow { 20. } else { 32. }))
             .pb_6();
         let count = self.shelf.count;
-        if self.shelf.decisions.is_empty() && count.waiting > 0 {
+        if self.shelf.decisions.is_empty() && count.waiting + count.timing > 0 {
             for (kind, one, many, unit) in [
                 (Kind::Show, "TV show", "TV shows", Some("episode")),
                 (Kind::Series, "film series", "film series", Some("film")),
@@ -147,20 +147,25 @@ impl Library {
             .copied()
             .find(|&case| self.shelf.needs_own_look(case));
         let action = if review.is_some() { Topic::Look } else { topic };
-        if matches!(action, Topic::Shift | Topic::Speed | Topic::Copy) && self.workflow().is_none()
+        if matches!(
+            action,
+            Topic::Shift | Topic::Speed | Topic::Copy | Topic::Ai
+        ) && self.workflow().is_none()
         {
             return div().child(soft("Saving unavailable"));
         }
         let label = match action {
             Topic::Unconfirmed | Topic::Look => "Look",
-            Topic::Shift | Topic::Speed | Topic::Copy if fixes.is_none() => "Check again",
-            Topic::Shift | Topic::Speed if all => "Fix all",
-            Topic::Shift | Topic::Speed => "Fix",
+            Topic::Shift | Topic::Speed | Topic::Copy | Topic::Ai if fixes.is_none() => {
+                "Check again"
+            }
+            Topic::Shift | Topic::Speed | Topic::Ai if all => "Fix all",
+            Topic::Shift | Topic::Speed | Topic::Ai => "Fix",
             Topic::Copy if all => "Copy all",
             Topic::Copy => "Copy",
             Topic::Only(..) => "Leave as is",
-            Topic::Ask(_) => "Yes",
-            Topic::Missing(_) | Topic::Blocked(_) => "Check again",
+            Topic::Ask { .. } => "Yes",
+            Topic::Missing { .. } | Topic::Blocked(_) => "Check again",
         };
         let strong = |button: Stateful<Div>| {
             let button = button.text_color(rgb(INK));
@@ -180,18 +185,17 @@ impl Library {
                         view.show(Some(Panel::Title(first)), window, cx);
                     }))
             }
-            (Topic::Shift | Topic::Speed | Topic::Copy, Some(fixes)) => {
-                self.folder_action(button, cx, move |view, _, cx| {
+            (Topic::Shift | Topic::Speed | Topic::Copy | Topic::Ai, Some(fixes)) => self
+                .folder_action(button, cx, move |view, _, cx| {
                     view.publish(fixes.clone(), cx)
-                })
-            }
+                }),
             (Topic::Only(..), _) => {
                 let questions = self.questions(&cases);
                 self.action(button, cx, move |view, _, cx| {
                     view.leave(questions.clone(), cx)
                 })
             }
-            (Topic::Ask(_), _) => {
+            (Topic::Ask { .. }, _) => {
                 let no = strong(quiet(SharedString::from(format!("no-{topic:?}")), "No"));
                 return row
                     .child(self.answer(button, &cases, true, cx))

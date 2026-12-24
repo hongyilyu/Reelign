@@ -5,8 +5,8 @@ mod view;
 
 use gpui::{Context, Pixels, Task, Window};
 use reelign_app::{
-    Command, Doubt, EditionState, Fix, Inspection, Needs, Problem, Publication, Question, Save,
-    SavePreference, SaveState, Target, Verdict,
+    Command, Doubt, EditionState, Fix, Inspection, Needs, Outcome, Problem, Publication, Question,
+    Save, SavePreference, SaveState, Target, Verdict,
 };
 
 use super::{
@@ -30,6 +30,7 @@ pub(super) struct Evidence {
     about: Subject,
     /// Check the evidence came from. `None` while one was still running.
     checked: Option<i64>,
+    result: Option<Outcome>,
     state: Loaded,
     /// File picked by the user when several fit.
     picked: Option<usize>,
@@ -181,6 +182,7 @@ impl Library {
         let finished = matches!(edition.state, EditionState::Checked | EditionState::Blocked);
         let checked = finished.then_some(edition.generation);
         let readable = edition.has_preview;
+        let result = about.1.and_then(|target| edition.outcome(target)).cloned();
         if self
             .evidence
             .as_ref()
@@ -210,13 +212,19 @@ impl Library {
         } else {
             Loaded::Nothing
         };
+        // AI timing can finish with another language meanwhile. That changes nothing here.
+        let same = |e: &Evidence| e.about == about && e.result == result && result.is_some();
+        let (picked, shift, adjusting) = (self.evidence.take())
+            .filter(same)
+            .map_or((None, 0, false), |e| (e.picked, e.shift, e.adjusting));
         self.evidence = Some(Evidence {
             about,
             checked,
+            result,
             state,
-            picked: None,
-            shift: 0,
-            adjusting: false,
+            picked,
+            shift,
+            adjusting,
             drag: None,
         });
     }

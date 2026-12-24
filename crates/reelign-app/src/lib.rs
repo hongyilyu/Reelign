@@ -2,6 +2,7 @@
 
 #![deny(missing_docs)]
 
+mod ai;
 mod catalog;
 mod comparison;
 mod discovery;
@@ -30,12 +31,14 @@ use tokio::{
 };
 
 pub use catalog::{
-    Approval, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line,
-    Needs, Outcome, Preview, Problem, Proposal, Publication, Question, Save, SaveState, Series,
-    Shared, Target, Verdict,
+    AiTiming, Approval, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection,
+    Item, Line, Needs, Outcome, Preview, Problem, Proposal, Publication, Question, Save, SaveState,
+    Series, Shared, Target, Untimed, Verdict,
 };
 pub use comparison::{Assessment, Candidate, Comparison, Evidence, Origin};
-pub use reelign_core::{Alignment, Cue, EditionState, Fit, LibraryRoot, ReviewReason};
+pub use reelign_core::{
+    Alignment, Cue, EditionState, Fit, LibraryRoot, ReviewReason, without_tags,
+};
 pub use services::{
     PAUSE_BEFORE_CHANGING_SOURCES, ProviderKey, ProviderKeys, SavePreference, SettingsSnapshot,
     SourceChoices, WorkflowSettings,
@@ -53,6 +56,14 @@ pub fn parse_check_limit(value: &str) -> Result<NonZeroU16, Error> {
     value.parse().map_err(|_| {
         Error::Invalid("Laravel’s queue cannot accept more than 65,535 simultaneous checks.")
     })
+}
+
+/// Parse how many films AI timing may work on at once.
+pub fn parse_film_limit(value: &str) -> Result<NonZeroU16, Error> {
+    const MOST: u16 = 16;
+    (value.trim().parse().ok())
+        .filter(|films: &NonZeroU16| films.get() <= MOST)
+        .ok_or(Error::Invalid("Enter a whole number from 1 to 16."))
 }
 
 /// Failures delivered to the desktop without discarding the last good snapshot.
@@ -190,10 +201,14 @@ fn try_launch_guard(worker_lock: &std::path::Path) -> io::Result<Option<File>> {
     try_lock(worker_file(&worker_lock.with_file_name("launch.lock"))?)
 }
 
-/// Run Laravel only for `queue:work`. All other launches continue to GPUI.
+/// Run Laravel for `queue:work` or the speech model for AI timing. All other launches continue to GPUI.
 pub fn worker_mode() -> Result<Option<ExitCode>, Error> {
-    if std::env::args_os().nth(1).as_deref() != Some("queue:work".as_ref()) {
-        return Ok(None);
+    match std::env::args_os().nth(1) {
+        Some(mode) if mode == "queue:work" => {}
+        Some(mode) if mode == ai::speech::COMMAND => {
+            return ai::speech::run(std::env::args_os().skip(2)).map(Some);
+        }
+        _ => return Ok(None),
     }
     let dir = data_dir()?;
     create_data_dir(&dir)?;
@@ -251,7 +266,7 @@ impl Request {
 }
 
 fn respond(reply: oneshot::Sender<Snapshot>, result: Snapshot, wake: &Notify) {
-    if result.as_ref().is_ok_and(|catalog| catalog.active) {
+    if result.as_ref().is_ok_and(|catalog| catalog.checking) {
         wake.notify_one();
     }
     let _ = reply.send(result);
@@ -298,6 +313,7 @@ impl Backend {
         runtime.spawn(async move {
             let folders = Arc::new(Mutex::new(dir.join("folders.lock")));
             let worker_lock = dir.join("worker.lock");
+            let data = dir.clone();
             let app = match boot(dir).await {
                 Ok(app) => app,
                 Err(err) => {
@@ -308,7 +324,19 @@ impl Backend {
                 }
             };
             let wake = Arc::new(Notify::new());
+            let ai_wake = Arc::new(Notify::new());
             if let Some(exe) = executable {
+                let lane = catalog::Lane {
+                    dir: data,
+                    exe: exe.clone(),
+                    openai: ai::luna::address(),
+                    model: ai::model::sources(),
+                };
+                tokio::spawn(catalog::supervise_ai(
+                    app.clone(),
+                    Arc::new(lane),
+                    ai_wake.clone(),
+                ));
                 tokio::spawn(catalog::supervise(
                     app.clone(),
                     exe,
@@ -337,6 +365,7 @@ impl Backend {
                     Request::Execute(command, reply) => {
                         let result = app.scope(async || catalog::execute(command).await).await;
                         respond(reply, result, &wake);
+                        ai_wake.notify_one();
                     }
                     Request::Inspect(id, reply) => {
                         let result = app.scope(async || catalog::inspect(id).await).await;
@@ -392,6 +421,13 @@ impl Backend {
     /// Videos seen so far by the folder scan in progress.
     pub fn videos_found(&self) -> usize {
         catalog::scan::FOUND.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Received and total bytes of the speech model for AI timing, until it is complete.
+    pub fn model_download(&self) -> Option<(u64, u64)> {
+        let sources = ai::model::sources();
+        let folder = ai::model::folder(&self.video_sources.dir);
+        (!ai::model::installed(&folder, &sources)).then(|| ai::model::progress(&sources))
     }
 
     /// Read the saved count unchanged, even if this queue version cannot run it.
@@ -481,6 +517,20 @@ mod tests {
         backend.send(Command::Forget(catalog.roots[0].id))?;
         assert_eq!(fs::read(original)?, b"original");
         Ok(())
+    }
+
+    #[test]
+    fn a_film_limit_is_a_small_whole_number() {
+        for (text, films) in [
+            ("1", Some(1)),
+            (" 16 ", Some(16)),
+            ("0", None),
+            ("17", None),
+        ] {
+            let parsed = parse_film_limit(text).ok().map(NonZeroU16::get);
+            assert_eq!(parsed, films, "{text}");
+        }
+        assert!(parse_film_limit("").is_err() && parse_film_limit("1.5").is_err());
     }
 
     #[test]

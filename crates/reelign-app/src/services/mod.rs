@@ -1,15 +1,15 @@
 //! Optional sources. A successful lookup with no tracks and an incomplete lookup
 //! have different retry and catalog semantics.
 pub(crate) mod config;
-mod http;
+pub(crate) mod http;
 pub(crate) mod plex;
 mod providers;
 mod settings;
-pub(crate) use settings::refresh_enabled;
 pub use settings::{
     PAUSE_BEFORE_CHANGING_SOURCES, ProviderKey, ProviderKeys, SavePreference, SettingsSnapshot,
     SourceChoices, WorkflowSettings,
 };
+pub(crate) use settings::{ai_films, openai_key, refresh_enabled};
 #[cfg(test)]
 mod tests;
 

@@ -11,9 +11,10 @@ Use the directory containing `reelign.sqlite`. On Linux this is `$XDG_DATA_HOME/
 | File | Contents |
 | --- | --- |
 | `sources.json` | Enabled services, library search, languages and optional Plex mappings |
-| `workflow.json` | Optional `destination` (`beside_video`, `alternate`, `replace` or `export`), `prepare` and `refresh`. Both switches default to off. |
+| `workflow.json` | Optional `destination` (`beside_video`, `alternate`, `replace` or `export`), the switches `prepare`, `refresh` and `ai`, which default to off, and `ai_films`, the number of films timed at once |
 | `opensubtitles.key` | [OpenSubtitles API key](https://ai.opensubtitles.com/api-docs) |
 | `subdl.key` | [SubDL API key](https://subdl.com/api-doc/) |
+| `openai.key` | [OpenAI API key](https://platform.openai.com/api-keys) for [AI timing](#ai-timing) |
 | `plex.token` | [Plex token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/) for the user whose selection you want to check |
 
 For example, this configuration enables both providers and reads the selected Plex subtitle. It leaves Plex on-demand search off.
@@ -35,13 +36,13 @@ For example, this configuration enables both providers and reads the selected Pl
 }
 ```
 
-Replace the example host, directories and numeric Plex library section IDs. Set `local` to the resolved path of the mounted folder. Library scans resolve folder aliases before matching paths. Use an HTTPS server origin with a trusted certificate. Plain HTTP is allowed only on `127.0.0.1` and `[::1]`. Leave passwords and tokens out of the URL. Omit any service you don't use. To disable all network discovery, remove the settings file and restart.
+Replace the example host, directories and numeric Plex library section IDs. Set `local` to the resolved path of the mounted folder. Library scans resolve folder aliases before matching paths. Use an HTTPS server origin with a trusted certificate. Plain HTTP is allowed only on `127.0.0.1` and `[::1]`. Leave passwords and tokens out of the URL. Omit any service you don't use. To disable all network discovery, remove the settings file and restart. [AI timing](#ai-timing) has its own switch in `workflow.json`.
 
 On the single-video screen, **Search sources** uses the languages in `sources.json` if supplied. Otherwise it uses the library languages, or English if you haven't picked any. Use up to 12 lowercase two-letter codes or `zh-cn` and `zh-tw` for Chinese variants. The library’s **Search online** button uses the language of that particular request. Provider support varies. Language labels are search hints. Verify the script and dialogue in the preview. The Plex selection can be checked without a language list.
 
 ## Library checks
 
-Leave `library` off to keep ordinary checks local. Turn it on to include configured services in regular checks, including checks resumed on restart. A large batch can use many provider requests. Test one mapped video first. **Check again** includes completed titles. Pause the check and wait for the worker to finish before changing sources. Save your changes, then resume. Restart after editing files by hand. Changing service settings affects new searches and retries. You can still save text from a completed check if the files, target and edition are unchanged. A malformed `sources.json` leaves saving preferences available. If Reelign cannot read `workflow.json`, fix the file and reopen Settings before saving a subtitle.
+Leave `library` off to keep ordinary checks local. Turn it on to include configured services in regular checks, including checks resumed on restart. A large batch can use many provider requests. Test one mapped video first. **Check again** includes completed titles. Pause the check and wait for the worker to finish before changing sources. Save your changes, then resume. Restart after editing files by hand. Changing service settings affects new searches and retries. You can still save text from a completed check if the files, target and edition are unchanged. A malformed `sources.json` leaves saving preferences available. If Reelign cannot read `workflow.json`, fix the file and reopen Settings before saving a subtitle. [AI timing](#ai-timing) has its own switch and sends text to OpenAI while it is on, even with `library` off.
 
 For a missing track, or if only another form of Chinese was found, **Search online** starts one library check for that video and language. It uses the catalog title, season and episode, including information from folders, and leaves your search preference unchanged. A fresh search checks the requested language and the current Plex selection again. Earlier downloads for other targets can stay in the comparison if the edition, settings and files still match. Pause and resume keep the request. A changed source configuration stops it. A failed search affects only that language, and subtitles that another source found can be used. Use **Retry online** to repeat it with your current settings or **Check again** to return to regular checks. With online library checks off, **Check again** does not repeat the search and drops downloads you have not saved, so the language stays unchecked. A completed one-time search offers the same review, save and undo actions as any library check.
 
@@ -55,9 +56,22 @@ The library searches for the languages picked in the app. Each Chinese variant u
 - **OpenSubtitles** receives a title, language, media type and, when known, year or season and episode. The title comes from the mapped Plex item, the catalog title or the video filename. The [OpenSubtitles API](https://blog.opensubtitles.com/opensubtitles/how-to-build-a-movie-subtitle-finder-cli-with-python-and-the-opensubtitles-api) uses a file ID to request a temporary download URL. Reelign uses the API key without signing in to a user account.
 - **SubDL** receives the same lookup fields. Its [search API](https://subdl.com/api-doc/) takes the API key in the query. Reelign downloads a ZIP without the key and reads a single matching text file in memory. It skips full-season packs and rejects ambiguous archives.
 
-Reelign requests at most one download per enabled provider and language in a search. These requests can consume quota. No video, audio, subtitle text or directory path is uploaded to a subtitle provider. The client ignores system proxies and refuses redirects. Each response and expanded subtitle is limited to 4 MiB. A comparison allows up to 16 MiB of successful downloads in addition to the local input budget.
+Reelign requests at most one download per enabled provider and language in a search. These requests can consume quota. No video, audio, subtitle text or directory path is uploaded to a subtitle provider. OpenAI is not one of them. [AI timing](#ai-timing) lists what it receives. For these searches and for OpenAI, the client ignores system proxies and refuses redirects. Each response and expanded subtitle is limited to 4 MiB. A comparison allows up to 16 MiB of successful downloads in addition to the local input budget.
 
 Inspect a result to check its original timestamps and text. An equivalent local subtitle with the same language keeps its path and gains the provider attribution. A shifted embedded track cannot replace a writable download. **Retry sources** keeps successful results, including completed searches with no match. If audio decoding fails, retry in the same comparison to reuse downloaded text. After resolving duplicate items or selections on the Plex server, retry to refresh the match. An unavailable service, expired stream, rate limit or malformed response leaves the affected search incomplete. Reelign shows a rate limit’s retry time in GMT. It pauses requests to that service in the current worker or single-video session for up to 24 hours. A failed search also retains the retry time across worker restarts. Restart after changing keys or mappings outside Settings. In single-video mode closing the comparison discards its downloads.
+
+## AI timing
+
+[AI timing](README.md#let-ai-time-what-a-check-cant) uses two services. Both stay unused until you turn it on.
+
+- **OpenAI** receives the words recognized in the film, the lines of a subtitle that a check could not time, and their numbers and times. Requests go to `https://api.openai.com/v1/responses` for the model `gpt-6-luna`. OpenAI never receives the audio, the video, the title, a file name or a path. To find out whether OpenAI answers your key, Reelign first sends a fixed example with one phrase and one line. It does so once per launch if titles are waiting, after you change the key and after you select **Try again**. While AI timing is stopped, for whatever reason, a new launch does not ask on its own.
+- **Hugging Face** serves the speech model as two files from fixed revisions. Reelign verifies the published SHA-256 checksum before it installs a file. An interrupted download continues later. Hugging Face redirects it to its own storage, so this download follows redirects and has no 4 MiB limit. The model stays in the `models` folder beside the database.
+
+Speech recognition runs on your computer. The recognized words stay in the local catalog until you remove the folder from the library.
+
+Reelign asks OpenAI not to store the answers. OpenAI can still keep requests and answers for up to 30 days [to detect abuse](https://developers.openai.com/api/docs/guides/your-data). It does not train on API data unless you allow that in your OpenAI account. Your key pays for each request. A subtitle for a feature film usually costs one to four US cents. To limit your spending, create the key in an OpenAI project with a budget.
+
+You can replace the key during a check. To remove it, turn off AI timing and delete `openai.key`.
 
 ## Plex search and selection
 

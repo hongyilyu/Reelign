@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, Role, SharedString, Stateful, Toggled, Window, div, list,
     prelude::*, px, rgb,
 };
-use reelign_app::Item;
+use reelign_app::{AiTiming, Item};
 
 use super::{
     Library, Panel,
@@ -72,7 +72,8 @@ impl Library {
         let active = |row: &&&Row| {
             row.items().any(|i| {
                 let mark = mark(&self.shelf.catalog.items[i]);
-                mark.needs_user() || mark == Mark::Checking
+                mark.needs_user()
+                    || matches!(mark, Mark::Checking | Mark::Timing(AiTiming::Running))
             })
         };
         if kind == Kind::Film {
@@ -207,9 +208,10 @@ impl Library {
                 }),
             Entry::Films(films) => {
                 let count = self.shelf.tally(films.iter().copied());
-                let label = match count.waiting {
-                    0 => format!("{} settled", number(count.fine + count.skipped)),
-                    n => format!("{} to check", number(n)),
+                let label = match (count.waiting, count.timing) {
+                    (0, 0) => format!("{} settled", number(count.fine + count.skipped)),
+                    (0, n) => format!("{} waiting for AI", number(n)),
+                    (n, _) => format!("{} to check", number(n)),
                 };
                 let folds = films.len() > FOLD_FILMS;
                 let folded = folds && !self.unfolded.contains(&Kind::Film);
@@ -413,8 +415,10 @@ impl Library {
             Mark::Fine | Mark::Skipped => square.bg(rgb(LINE)),
             Mark::Decide => square.bg(rgb(TODO)),
             Mark::Stuck => square.border_2().border_color(rgb(TODO)),
-            Mark::Checking => square.border_2().border_color(rgb(INK)),
-            Mark::Waiting => square.border_1().border_color(rgb(OUTLINE)),
+            Mark::Checking | Mark::Timing(AiTiming::Running) => {
+                square.border_2().border_color(rgb(INK))
+            }
+            Mark::Waiting | Mark::Timing(_) => square.border_1().border_color(rgb(OUTLINE)),
             Mark::Gone => square.border_1().border_dashed().border_color(rgb(OUTLINE)),
         };
         div()

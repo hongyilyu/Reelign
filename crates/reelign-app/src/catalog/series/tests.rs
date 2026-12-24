@@ -33,6 +33,7 @@ fn library(paths: &[&str]) -> Vec<Item> {
                     left: vec![],
                     needs: Default::default(),
                     skipped: false,
+                    ai: None,
                 }],
             }
         })

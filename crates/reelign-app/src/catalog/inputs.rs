@@ -62,6 +62,15 @@ pub(super) fn current(path: &Path) -> io::Result<Inputs> {
     collect(path, Arc::new(Sidecars::read(parent)))
 }
 
+impl Inputs {
+    /// Path, size and modification time of the video alone.
+    pub fn video_stamp(&self) -> &[u8] {
+        let mut rest = self.stamp.as_slice();
+        take_file(&mut rest);
+        &self.stamp[..self.stamp.len() - rest.len()]
+    }
+}
+
 type FileStamp = [[u8; 8]; 3];
 
 // Each entry starts with a null-terminated Unix path followed by fixed-size metadata.

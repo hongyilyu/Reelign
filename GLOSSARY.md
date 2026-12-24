@@ -30,6 +30,10 @@ A specific video file for an item. Two files can represent the same cut and stil
 
 The timing evidence for an edition and selected audio track, derived from speech activity in the video.
 
+### Transcript
+
+The words recognized in an edition’s audio, split into phrases with their start times. It is evidence for timing, not a subtitle.
+
 ## Subtitles
 
 ### Target
@@ -54,7 +58,7 @@ A timed subtitle entry with a start, an end and text. A cue may contain several 
 
 ### Timing map
 
-A rule that converts a candidate's cue times to the edition's timeline. It may change at verified edit points.
+A rule that converts a candidate's cue times to the edition's timeline. It may change at verified edit points. AI timing instead gives every cue a time of its own.
 
 ### Sidecar
 
@@ -66,13 +70,21 @@ A subtitle file stored alongside its video. An embedded track lives inside the v
 
 An assessment of one edition and one target against the selected reference. A result applies only while its inputs and rules remain current.
 
+### AI timing
+
+An optional second attempt at a target whose check found candidates but no timing. It matches cues to the phrases of the transcript.
+
+### Match
+
+The phrase in which a cue starts. Matches from the language model become times only if enough of them agree.
+
 ### Gap
 
-A part of a check that failed for one target, such as an unreadable file or an unfinished search. Without another candidate, the target could not be checked.
+A part of a check that failed for one target, such as an unreadable file, an unfinished search or an AI timing attempt that failed. Without another candidate, the target could not be checked.
 
 ### Review
 
-A decision reserved for a person because the proposed match, correction or destination is uncertain.
+A decision reserved for a person because the proposed match, correction or destination is uncertain. While AI timing is on, it tries uncertain timing first.
 
 ### Publication
 

@@ -9,9 +9,10 @@ mod srt;
 
 pub use ass::{AssError, parse_ass};
 pub use reelign_align::{
-    Alignment, Fit, ReviewReason, Section, SpeechFit, SpeechTrack, assess, compare, review_sections,
+    Alignment, Fit, Placement, ReviewReason, Section, SpeechFit, SpeechTrack, assess, compare,
+    place, review_sections,
 };
-pub use srt::{Cue, SrtError, parse_srt};
+pub use srt::{Cue, SrtError, parse_srt, without_tags};
 
 /// A folder chosen by the user. Its record survives a disconnected mount.
 #[derive(Clone, Debug, PartialEq, Eq)]

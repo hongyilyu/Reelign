@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{self, Write},
+    num::NonZeroU16,
     os::unix::fs::MetadataExt,
     path::Path,
 };
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::config::{self, Config, private_file, secret};
-use crate::{Backend, Error};
+use crate::{Backend, Command, Error};
 
 /// Preferred action to offer at review. No choice authorizes a write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +34,8 @@ pub enum SavePreference {
     Replace,
 }
 
-/// Saving and review preferences persisted in workflow.json.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Saving, review and AI timing preferences persisted in workflow.json.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkflowSettings {
     /// Preferred destination at review.
@@ -43,6 +44,22 @@ pub struct WorkflowSettings {
     pub prepare: bool,
     /// Request refresh of the verified Plex item after saving.
     pub refresh: bool,
+    /// Try AI timing when a check cannot fix the timing.
+    pub ai: bool,
+    /// Films AI timing works on at once.
+    pub ai_films: NonZeroU16,
+}
+
+impl Default for WorkflowSettings {
+    fn default() -> Self {
+        Self {
+            destination: SavePreference::default(),
+            prepare: false,
+            refresh: false,
+            ai: false,
+            ai_films: NonZeroU16::MIN,
+        }
+    }
 }
 
 /// Editable flags in sources.json. The desktop never receives the server URL or tokens.
@@ -63,6 +80,8 @@ pub struct ProviderKeys<T> {
     pub opensubtitles: T,
     /// The SubDL key.
     pub subdl: T,
+    /// The OpenAI key. It has no part in searches, so a check can go on while it changes.
+    pub openai: T,
 }
 
 /// Desktop settings and the source revision from which the editor started.
@@ -107,6 +126,7 @@ const WORKFLOW: &str = "workflow.json";
 const SOURCES: &str = "sources.json";
 const OPEN: &str = "opensubtitles.key";
 const SUBDL: &str = "subdl.key";
+const OPENAI: &str = "openai.key";
 
 fn preferences(dir: &Path) -> Result<WorkflowSettings, Error> {
     match config::object(&dir.join(WORKFLOW)) {
@@ -118,6 +138,16 @@ fn preferences(dir: &Path) -> Result<WorkflowSettings, Error> {
 
 pub(crate) fn refresh_enabled(dir: &Path) -> bool {
     preferences(dir).is_ok_and(|settings| settings.refresh)
+}
+
+/// How many films AI timing may work on at once, while it is on.
+pub(crate) fn ai_films(dir: &Path) -> Option<NonZeroU16> {
+    let settings = preferences(dir).ok()?;
+    settings.ai.then_some(settings.ai_films)
+}
+
+pub(crate) fn openai_key(dir: &Path) -> Option<SecretString> {
+    secret(dir, OPENAI).ok()
 }
 
 fn read(dir: &Path) -> Result<SettingsSnapshot, Error> {
@@ -135,6 +165,7 @@ fn read(dir: &Path) -> Result<SettingsSnapshot, Error> {
         keys: ProviderKeys {
             opensubtitles: secret(dir, OPEN).is_ok(),
             subdl: secret(dir, SUBDL).is_ok(),
+            openai: openai_key(dir).is_some(),
         },
         revision,
     };
@@ -225,6 +256,9 @@ fn write_settings(
     if let Some(key) = keys.subdl {
         stage(SUBDL, key.0.expose_secret().as_bytes())?;
     }
+    if let Some(key) = keys.openai {
+        stage(OPENAI, key.0.expose_secret().as_bytes())?;
+    }
     if saved.workflow != draft.workflow {
         stage(WORKFLOW, &serde_json::to_vec_pretty(&draft.workflow)?)?;
     }
@@ -267,13 +301,23 @@ impl Backend {
     }
 
     /// Persist a Settings edit if its original values are still current.
+    /// Turning AI timing on or giving it another key starts it.
     pub fn set_workflow_settings(
         &self,
         saved: SettingsSnapshot,
         draft: SettingsSnapshot,
         keys: ProviderKeys<Option<ProviderKey>>,
     ) -> impl Future<Output = Result<SettingsSnapshot, Error>> + use<> {
-        self.settings_operation(move |dir| save(dir, saved, draft, keys))
+        let start = draft.workflow.ai && (!saved.workflow.ai || keys.openai.is_some());
+        let start = start.then(|| self.execute(Command::StartAi));
+        let save = self.settings_operation(move |dir| save(dir, saved, draft, keys));
+        async move {
+            let settings = save.await?;
+            if let Some(start) = start {
+                start.await?;
+            }
+            Ok(settings)
+        }
     }
 
     fn settings_operation<F: FnOnce(&Path) -> Result<SettingsSnapshot, Error> + Send + 'static>(

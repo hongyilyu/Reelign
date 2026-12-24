@@ -28,3 +28,8 @@ sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
 chardetng = "1"
 whichlang = "0.1"
+whisper-rs = "0.16"
+
+# Without OpenMP, speech recognition slows to a crawl when anything else needs the processor.
+[target.'cfg(target_os = "linux")'.dependencies]
+whisper-rs = { version = "0.16", features = ["openmp"] }

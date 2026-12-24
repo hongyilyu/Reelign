@@ -5,9 +5,10 @@ mod files;
 mod proposal;
 use proposal::render;
 mod refresh;
+pub(super) use proposal::read_checked;
 pub(super) use refresh::{Plex, configured};
 mod source;
-pub(super) use files::{download_digest, sha256};
+pub(super) use files::{STALE, sha256};
 pub(crate) use source::Provenance;
 #[cfg(test)]
 mod tests;
@@ -20,9 +21,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use files::Directory;
 pub(super) use files::Revision;
 pub(crate) use files::marked;
+use files::{Directory, download_digest};
 use laravel::db;
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +50,8 @@ pub enum Proposal {
     Drift,
     /// A human-only section estimate.
     Sections,
+    /// Give every line the time of the words it was matched with.
+    Matched,
 }
 
 impl Proposal {

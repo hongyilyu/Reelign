@@ -361,6 +361,8 @@ async fn another_form_of_chinese_leaves_the_search_open() -> Result<(), Error> {
                 downloaded: false,
                 gaps: vec![],
                 guess: false,
+                untimed: vec![],
+                ai: false,
                 detail: String::new(),
             }])?;
             db::query!("UPDATE editions SET state='done', results={results} WHERE id={id}")

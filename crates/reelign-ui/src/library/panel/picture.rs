@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use gpui::{Div, Role, Stateful, div, prelude::*, px, relative, rgb};
-use reelign_app::{Line, Preview, Proposal};
+use reelign_app::{Line, Preview, Proposal, without_tags};
 
 use crate::theme::{INK, LINE, SOFT, WAVE};
 
@@ -191,25 +191,8 @@ fn clock(ms: i64) -> String {
 
 /// Dialogue without styling tags, on one line.
 fn plain(text: &str) -> String {
-    let mut rest = text;
-    let mut out = String::new();
-    while let Some(at) = rest.find(['<', '{']) {
-        let (before, tag) = rest.split_at(at);
-        out.push_str(before);
-        // "I <3 you" opens no tag.
-        let named =
-            tag[1..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '\\'));
-        let end = tag.find(if tag.starts_with('<') { '>' } else { '}' });
-        match end.filter(|_| named) {
-            Some(end) => rest = &tag[end + 1..],
-            None => {
-                out.push_str(&tag[..1]);
-                rest = &tag[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let words = without_tags(text);
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+mod ai;
 mod inputs;
 mod model;
 mod publication;
@@ -19,10 +20,11 @@ use laravel::db;
 use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
+pub(crate) use ai::{Lane, supervise as supervise_ai};
 use model::CheckedEdition;
 pub use model::{
-    Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line, Needs,
-    Outcome, Preview, Problem, Question, Verdict,
+    AiTiming, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line,
+    Needs, Outcome, Preview, Problem, Question, Untimed, Verdict,
 };
 pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
@@ -30,10 +32,12 @@ pub use series::{Series, Shared};
 pub use targets::Target;
 #[cfg(test)]
 pub(crate) use worker::run_pending;
-pub(crate) use worker::{managed_worker_count, prepare_worker, supervise};
+pub(crate) use worker::{
+    WorkerGroup, end_with_desktop, managed_worker_count, prepare_worker, supervise,
+};
 
 // Increment when the interpretation of stored results or cue timing changes.
-const CHECK_VERSION: i64 = 9;
+const CHECK_VERSION: i64 = 10;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
@@ -193,7 +197,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                 AND id NOT IN (SELECT id FROM skipped_editions)
                 AND ((state = 'done' AND EXISTS (SELECT 1 FROM json_each(results)
                     WHERE value ->> '$.target' = json_extract({request}, '$.target')
-                    AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gaps[0]' IS NOT NULL
+                    AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gaps[0]' IS NOT NULL OR ai = 'failed'
                         OR value ->> '$.verdict.Review.Only' IS NOT NULL)))
                 OR (state = 'blocked' AND json_extract(search_request, '$.target') = json_extract({request}, '$.target')))"
             ).update().await? == 0 {
@@ -286,12 +290,15 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             )
             .update()
             .await?;
+            ai::pause().await?;
         }
         Command::Resume => {
             db::query!("UPDATE editions SET state = 'queued' WHERE state = 'paused'")
                 .update()
                 .await?;
+            ai::resume().await?;
         }
+        Command::StartAi => ai::start().await?,
     }
     snapshot().await
 }
@@ -548,8 +555,18 @@ async fn snapshot() -> Snapshot {
         .await?
         .ok_or(Error::Invalid("No subtitle preferences found."))?;
     catalog.targets = serde_json::from_str(&targets)?;
+    let ai_on = crate::services::ai_films(&laravel::config().app.base_path).is_some();
+    catalog.ai_stopped = tx
+        .query("SELECT ai_stopped FROM preferences")
+        .scalar::<Option<String>>()
+        .await?
+        .flatten()
+        .filter(|_| ai_on)
+        .map(|stop| serde_json::from_str::<crate::ai::Outage>(&stop))
+        .transpose()?
+        .map(|outage| outage.to_string());
     let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, search_request, previews IS NOT NULL AS has_preview,
-        needs, generation, id IN (SELECT id FROM current_checks) AS current_check,
+        needs, generation, ai, ai_error, id IN (SELECT id FROM current_checks) AS current_check,
         id IN (SELECT id FROM skipped_editions) AS skipped
         FROM editions ORDER BY path").select().await?;
     let mut publications = publication::history(&mut tx).await?;
@@ -617,7 +634,7 @@ async fn snapshot() -> Snapshot {
         if unavailable || state != "done" {
             results.retain(|r| !matches!(r.verdict, Verdict::Missing | Verdict::Blocked));
         }
-        let edition = Edition {
+        let mut edition = Edition {
             id,
             unavailable,
             path: filename,
@@ -651,14 +668,25 @@ async fn snapshot() -> Snapshot {
                 .transpose()?
                 .unwrap_or_default(),
             skipped: row.try_get("skipped")?,
+            ai: None,
         };
+        if ai_on {
+            ai::describe(&mut edition, row.try_get("ai")?, row.try_get("ai_error")?);
+        }
         if edition.wanted() {
             use EditionState::{Checking, Paused, Queued};
-            catalog.active |= matches!(edition.state, Queued | Checking);
-            catalog.paused |= edition.state == Paused;
+            catalog.checking |= matches!(edition.state, Queued | Checking);
+            catalog.paused |= edition.state == Paused || edition.ai == Some(AiTiming::Paused);
+            match edition.ai {
+                Some(AiTiming::Waiting) => catalog.active |= catalog.ai_stopped.is_none(),
+                Some(AiTiming::Running) => catalog.active = true,
+                Some(AiTiming::Away) => catalog.away = true,
+                Some(AiTiming::Paused) | None => {}
+            }
         }
         item.editions.push(edition);
     }
+    catalog.active |= catalog.checking;
     catalog.items = items.into_values().collect();
     series::group(&mut catalog.items, &catalog.roots, &separate);
     Ok(catalog)

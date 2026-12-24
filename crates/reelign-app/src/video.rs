@@ -69,6 +69,11 @@ impl Video {
         label
     }
 
+    /// Container index of the selected audio stream.
+    pub(crate) fn stream(&self) -> u32 {
+        self.tracks[self.selected].index
+    }
+
     /// Whether the user can switch between different streams.
     pub fn multiple_tracks(&self) -> bool {
         self.tracks.len() > 1
@@ -403,7 +408,35 @@ impl Read for AudioPipe {
 }
 
 async fn decode(video: &Video) -> Result<SpeechTrack, String> {
-    let path = tokio::fs::canonicalize(&video.path)
+    read_audio(&video.path, video.stream(), "8000", detect).await
+}
+
+/// One audio stream at the rate and in the format the speech model expects.
+pub(crate) async fn samples(path: PathBuf, stream: u32) -> Result<Vec<f32>, String> {
+    read_audio(&path, stream, "16000", |pcm| {
+        const LIMIT: u64 = 12 * 3600 * 16_000 * 2;
+        let mut bytes = Vec::new();
+        pcm.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Cannot read decoded audio ({e})"))?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("Choose a video shorter than 12 hours.".into());
+        }
+        let samples = bytes.as_chunks::<2>().0.iter();
+        Ok(samples
+            .map(|&sample| f32::from(i16::from_le_bytes(sample)) / 32_768.)
+            .collect())
+    })
+    .await
+}
+
+async fn read_audio<T: Send + 'static>(
+    path: &std::path::Path,
+    stream: u32,
+    rate: &str,
+    consume: impl FnOnce(AudioPipe) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let path = tokio::fs::canonicalize(path)
         .await
         .map_err(|e| e.to_string())?;
     // Keep delays before the first audio packet and gaps between packets on
@@ -412,7 +445,7 @@ async fn decode(video: &Video) -> Result<SpeechTrack, String> {
         .args(["-nostdin", "-xerror", "-i"])
         .arg(path)
         .arg("-map")
-        .arg(format!("0:{}", video.tracks[video.selected].index))
+        .arg(format!("0:{stream}"))
         .args([
             "-vn",
             "-sn",
@@ -423,9 +456,9 @@ async fn decode(video: &Video) -> Result<SpeechTrack, String> {
             "-filter_threads",
             "1",
             "-af",
-            "aresample=8000:async=1:first_pts=0",
+            &format!("aresample={rate}:async=1:first_pts=0"),
             "-ar",
-            "8000",
+            rate,
             "-f",
             "s16le",
             "pipe:1",
@@ -439,13 +472,13 @@ async fn decode(video: &Video) -> Result<SpeechTrack, String> {
             .take()
             .ok_or("Could not open the audio stream.")?,
     );
-    let track = spawn_blocking(move || detect(pcm))
+    let result = spawn_blocking(move || consume(pcm))
         .await
         .map_err(|e| format!("Speech analysis stopped ({e})"))??;
     if !child.wait().await.map_err(|e| e.to_string())?.success() {
         return Err("Could not decode the selected audio. Try another track or video.".into());
     }
-    Ok(track)
+    Ok(result)
 }
 
 fn detect(pcm: impl Read) -> Result<SpeechTrack, String> {

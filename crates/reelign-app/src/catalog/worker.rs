@@ -18,11 +18,10 @@ use tokio::{
 };
 
 mod process;
-use process::WorkerGroup;
-pub(crate) use process::managed_worker_count;
+pub(crate) use process::{WorkerGroup, end_with_desktop, managed_worker_count};
 
 use super::{
-    Doubt, Gap, Line, Outcome, Preview, Target, Verdict, inputs, path,
+    Doubt, Gap, Line, Outcome, Preview, Target, Untimed, Verdict, inputs, path,
     publication::{Proposal, Provenance, Revision},
     targets::{self, Reading},
     verdict::{assign_languages, judge},
@@ -124,7 +123,7 @@ async fn start_worker(exe: &Path, worker_lock: &Path) -> std::io::Result<WorkerG
         .map_err(std::io::Error::other)?;
     // Check lock file access before spawning another process.
     crate::worker_file(worker_lock)?;
-    WorkerGroup::spawn(exe, count)
+    WorkerGroup::spawn(process::worker_command(exe, count))
 }
 
 async fn run_batch(exe: &Path, worker_lock: &Path) -> laravel::Result<Next> {
@@ -351,29 +350,29 @@ impl CheckEdition {
                         return Ok(());
                     }
                 };
-                let results = serde_json::to_string(&results).map_err(std::io::Error::other)?;
-                let has_download = previews.iter().any(Preview::downloaded);
-                let previews = (!previews.is_empty())
-                    .then(|| serde_json::to_vec(&previews))
+                let found = results;
+                let results = serde_json::to_string(&found).map_err(std::io::Error::other)?;
+                let files = previews;
+                let previews = (!files.is_empty())
+                    .then(|| serde_json::to_vec(&files))
                     .transpose()
                     .map_err(std::io::Error::other)?;
-                if has_download
-                    && let (Some(checked), Some(bytes), Some(lookup)) =
-                        (&mut revision, &previews, &source.lookup)
-                {
-                    checked.download_digest = Some(
-                        super::publication::download_digest(lookup, bytes, plex_edition.as_deref())
-                            .map_err(std::io::Error::other)?,
-                    );
+                if let (Some(checked), Some(json)) = (&mut revision, &previews) {
+                    let (lookup, item) = (source.lookup.as_ref(), plex_edition.as_deref());
+                    checked
+                        .pin_downloads(&files, json, lookup, item)
+                        .map_err(std::io::Error::other)?;
                 }
                 let revision = revision
                     .map(|r| serde_json::to_string(&r))
                     .transpose()
                     .map_err(std::io::Error::other)?;
+                let ai = super::ai::next_in_line(&found).await?;
                 db::query!(
                     "UPDATE editions SET state = 'done', error = NULL, revision = {revision}, fingerprint = {stamp},
                     audio = {audio}, speech = {speech}, plex_edition = {plex_edition}, results = {results}, previews = {previews},
-                    search_request = NULL, source_summary = {source_summary}, source_retry = {source_retry}
+                    search_request = NULL, source_summary = {source_summary}, source_retry = {source_retry},
+                    ai = {ai}, ai_error = NULL
                     WHERE id = {id} AND generation = {generation} AND state = 'checking'"
                 )
                 .update()
@@ -480,6 +479,12 @@ struct Source {
     stamp: Vec<u8>,
 }
 
+impl Source {
+    async fn read_inputs(&self) -> Result<(inputs::Inputs, Revision), String> {
+        read_inputs(self.root.clone(), self.video.clone(), &self.stamp).await
+    }
+}
+
 pub(super) struct Checked {
     plex_edition: Option<String>,
     audio: String,
@@ -497,9 +502,11 @@ pub(super) struct Report {
     pub(super) evidence: Result<Checked, String>,
 }
 
-async fn read_inputs(source: &Source) -> Result<(inputs::Inputs, Revision), String> {
-    let root = source.root.clone();
-    let path = source.video.clone();
+pub(super) async fn read_inputs(
+    root: PathBuf,
+    path: PathBuf,
+    stamp: &[u8],
+) -> Result<(inputs::Inputs, Revision), String> {
     let (current, revision) = tokio::task::spawn_blocking(move || {
         let current = inputs::current(&path)?;
         let revision = Revision::capture(&root, &path, &current)?;
@@ -508,7 +515,7 @@ async fn read_inputs(source: &Source) -> Result<(inputs::Inputs, Revision), Stri
     .await
     .map_err(|err| err.to_string())?
     .map_err(|err| format!("Cannot read media. Reconnect the folder or rescan ({err})."))?;
-    inputs::check_sources(&source.stamp, &current, inputs::VideoPolicy::RequireMatch)?;
+    inputs::check_sources(stamp, &current, inputs::VideoPolicy::RequireMatch)?;
     Ok((current, revision))
 }
 
@@ -522,7 +529,7 @@ async fn analyze(
     let timed_out = |_| "Library check timed out. Retry the check.".to_owned();
     let started = Instant::now();
     let (stamp, revision, video) = timeout(active_budget, async {
-        let (inputs, revision) = read_inputs(source).await?;
+        let (inputs, revision) = source.read_inputs().await?;
         let video = video::probe(source.video.clone(), inputs.candidates).await?;
         Ok::<_, String>((inputs.stamp, revision, video))
     })
@@ -609,7 +616,7 @@ async fn compare(
     })
     .await
     .map_err(|err| err.to_string())??;
-    if read_inputs(source).await?.1 != revision {
+    if source.read_inputs().await?.1 != revision {
         return Err("Video or subtitle files changed during the check. Retry the check.".into());
     }
     // Each file was compared or failed on its own, all from these input bytes.
@@ -617,7 +624,7 @@ async fn compare(
     Ok(report)
 }
 
-fn beside_video(video: &Path, subtitle: &Path) -> bool {
+pub(super) fn beside_video(video: &Path, subtitle: &Path) -> bool {
     let (Some(video_name), Some(name)) = (video.file_stem(), subtitle.file_stem()) else {
         return false;
     };
@@ -626,6 +633,15 @@ fn beside_video(video: &Path, subtitle: &Path) -> bool {
             .as_encoded_bytes()
             .strip_prefix(video_name.as_encoded_bytes())
             .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"."))
+}
+
+/// Better timing would make this file playable, or worth saving, for the right title.
+fn usable(file: &Preview, video: &Path, target: Target, identity: Option<&Lookup>) -> bool {
+    let Some(path) = file.origin.path() else {
+        return !file.downloaded() || file.supports_target(video, target);
+    };
+    identity.is_some_and(|lookup| Name::parse(path).matches_episode(lookup.episode))
+        && (beside_video(video, path) || file.supports_target(video, target))
 }
 
 /// `kept` lists the languages this check did not search for, each with what its last
@@ -703,7 +719,6 @@ pub(super) fn summarize(
         let cues = assessment.cues.iter();
         let reading = Reading::new(name_hint, cues.map(|cue| (&cue.timing, cue.text.as_str())));
         let language = reading.label();
-        readings.push(reading);
         let alignment = assessment.alignment();
         let timing = match alignment {
             Alignment::Unchanged => "No shift proposed".into(),
@@ -778,14 +793,16 @@ pub(super) fn summarize(
                 }
             })
             .collect::<Vec<_>>();
+        let incomplete =
+            (cues.iter()).any(|line| line.proposed.as_ref().is_none_or(|range| range.is_empty()));
+        let untimed = !forced
+            && assessment.script.is_none()
+            && (matches!(file.origin, Origin::Embedded(_))
+                || !matches!(origin, Provenance::Unknown))
+            && alignment != Alignment::Review(crate::ReviewReason::EpisodeMismatch)
+            && (incomplete || conflict.is_some() || matches!(alignment, Alignment::Review(_)));
         let proposal = match alignment {
-            _ if forced => Proposal::Inspect,
-            _ if cues
-                .iter()
-                .any(|line| line.proposed.as_ref().is_none_or(|range| range.is_empty())) =>
-            {
-                Proposal::Inspect
-            }
+            _ if forced || incomplete => Proposal::Inspect,
             Alignment::Unchanged if playable && conflict.is_none() => Proposal::InSync,
             // Styled scripts are read-only.
             _ if assessment.script.is_some() => Proposal::Inspect,
@@ -799,6 +816,7 @@ pub(super) fn summarize(
             Alignment::Review(_) if review.is_some() => Proposal::Sections,
             Alignment::Review(_) => Proposal::Inspect,
         };
+        readings.push(Reading { untimed, ..reading });
         previews.push(Preview {
             online: matches!(file.origin, Origin::Download(_)),
             proposal,
@@ -864,10 +882,20 @@ pub(super) fn summarize(
                     downloaded: false,
                     gaps,
                     guess: false,
+                    untimed: vec![],
+                    ai: false,
                     detail: detail.into(),
                 };
             };
             gaps.retain(|gap| !matches!(gap, Gap::Listing(_)));
+            let mut untimed: Vec<_> = (previews.iter().zip(&readings).enumerate())
+                .filter(|_| matches!(verdict, Verdict::Review(Doubt::Timing | Doubt::Cut)))
+                .filter(|(_, (file, reading))| {
+                    reading.untimed && usable(file, video, target, identity)
+                })
+                .filter_map(|(i, (_, reading))| Some((reading.rank(target)?, i)))
+                .collect();
+            untimed.sort_unstable();
             let selected = &previews[first];
             let name = selected
                 .origin
@@ -883,6 +911,13 @@ pub(super) fn summarize(
                 guess: guesses.contains(&first)
                     || verdict != Verdict::Review(Doubt::Script)
                         && readings[first].hint(target) == targets::Hint::Chinese,
+                untimed: (untimed.into_iter())
+                    .map(|(_, file)| Untimed {
+                        file,
+                        guess: guesses.contains(&file),
+                    })
+                    .collect(),
+                ai: false,
                 files,
                 name_taken: previews
                     .iter()

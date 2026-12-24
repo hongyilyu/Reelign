@@ -1,6 +1,10 @@
 use super::{Error, Preview, Proposal, Provenance, Target};
 use crate::catalog::targets::{Hint, local_name};
-use crate::{comparison::FILE_LIMIT, export::time, text::decode};
+use crate::{
+    comparison::FILE_LIMIT,
+    export::time,
+    text::{Format, decode},
+};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -120,10 +124,11 @@ impl Preview {
     }
 }
 
-pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
+/// Read the subtitle again. It must still hold the lines that were checked.
+pub(in crate::catalog) fn read_checked(file: &Preview) -> Result<(String, Format), Error> {
     let original = file.origin.original()?;
     let unreadable = || Error::Invalid("Cannot read the inspected source.");
-    let (source, _) = decode(&original).ok_or_else(unreadable)?;
+    let (source, format) = decode(&original).ok_or_else(unreadable)?;
     let cues = reelign_core::parse_srt(&source).map_err(|_| unreadable())?;
     if cues.len() != file.cues.len()
         || cues
@@ -133,9 +138,14 @@ pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
     {
         return Err(Error::Invalid("Source cues changed. Recheck the edition."));
     }
+    Ok((source.into_owned(), format))
+}
+
+pub(super) fn render(file: &Preview) -> Result<Vec<u8>, Error> {
+    let (source, _) = read_checked(file)?;
     let mut bytes = Vec::new();
     if matches!(file.proposal, Proposal::Unchanged | Proposal::Encoded) {
-        bytes = source.into_owned().into_bytes();
+        bytes = source.into_bytes();
     } else {
         for (index, cue) in file.cues.iter().enumerate() {
             let range = cue

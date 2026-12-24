@@ -11,7 +11,7 @@ use std::{
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, getpgrp, getpid, kill_process_group, waitid,
 };
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 const DESKTOP_COUNT: &str = "REELIGN_DESKTOP_CHECKS";
 
@@ -23,20 +23,22 @@ pub(super) fn worker_command(exe: &Path, count: NonZeroU16) -> Command {
     command
         .args(["queue:work", "--stop-when-empty", "--concurrency", &count])
         .env(DESKTOP_COUNT, count)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true);
+        .stdout(Stdio::null());
     command
 }
 
-// Only managed launches have a lifetime pipe. Its writer closes even when
-// a terminal signal or crash stops the desktop without running destructors.
 pub(crate) fn managed_worker_count() -> io::Result<Option<NonZeroU16>> {
     let Ok(value) = std::env::var(DESKTOP_COUNT) else {
         return Ok(None);
     };
     let count = value.parse().map_err(io::Error::other)?;
+    end_with_desktop()?;
+    Ok(Some(count))
+}
+
+// Only managed launches have a lifetime pipe. Its writer closes even when
+// a terminal signal or crash stops the desktop without running destructors.
+pub(crate) fn end_with_desktop() -> io::Result<()> {
     let group = getpid();
     if getpgrp() != group {
         return Err(io::Error::other("Expected a private desktop worker group"));
@@ -45,10 +47,10 @@ pub(crate) fn managed_worker_count() -> io::Result<Option<NonZeroU16>> {
         let _ = io::stdin().read_exact(&mut [0]);
         let _ = kill_process_group(group, Signal::KILL);
     })?;
-    Ok(Some(count))
+    Ok(())
 }
 
-pub(super) struct WorkerGroup {
+pub(crate) struct WorkerGroup {
     child: Child,
     group: Pid,
     // Child::wait closes stdin. Keep the lifetime writer with the supervisor.
@@ -56,8 +58,12 @@ pub(super) struct WorkerGroup {
 }
 
 impl WorkerGroup {
-    pub(super) fn spawn(exe: &Path, count: NonZeroU16) -> io::Result<Self> {
-        let mut child = worker_command(exe, count).spawn()?;
+    pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
         let group = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
@@ -78,7 +84,11 @@ impl WorkerGroup {
         i64::from(self.group.as_raw_pid())
     }
 
-    pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub(crate) fn stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub(crate) async fn wait(&mut self) -> io::Result<ExitStatus> {
         // Observe exit *before* reaping. Until then the group ID cannot be
         // reused, even if an external kill left media tools running.
         observe_exit(self.group).await?;
