@@ -447,8 +447,9 @@ impl Plan {
             }
         }
         let [usual, second] = paths;
-        let free = files::free(&self.root, &self.video, &usual);
-        Ok(if free { usual } else { second })
+        let taken = files::exists(&usual)
+            || files::check_video_name(&self.root, &self.video, &usual).is_err();
+        Ok(if taken { second } else { usual })
     }
 
     async fn intent(&self, save: Save, detail: Option<String>) -> Result<Record, Error> {
@@ -623,8 +624,12 @@ pub(super) async fn note_names(
     let noted = tokio::task::spawn_blocking(move || {
         let closed = video.parent().is_none_or(files::closed);
         for result in &mut results {
-            // Undo frees the name of an own copy. Until then the catalog knows about it.
-            let taken = |path| closed || !own.contains(&path) && !files::free(&root, &video, &path);
+            let taken = |path: PathBuf| {
+                closed
+                    // Undo frees the name of an own copy. Until then the catalog knows about it.
+                    || files::exists(&path) && !own.contains(&path)
+                    || files::check_video_name(&root, &video, &path).is_err()
+            };
             result.taken = result.target.copy_paths(&video).map(taken);
         }
         results
@@ -651,7 +656,7 @@ pub(super) async fn refresh_names(root_id: i64, root: &Path) -> Result<(), Error
         // A check that began meanwhile has another generation.
         db::query!(
             "UPDATE editions SET results = {results}
-            WHERE id = {id} AND generation = {generation} AND state = 'done'"
+            WHERE id = {id} AND generation = {generation}"
         )
         .update()
         .await?;

@@ -242,7 +242,7 @@ fn a_clear_text_counts_beside_a_file_with_the_language_in_its_name() -> Result<(
     };
     let late = || written("en.srt", Alignment::Offset(-900), ENGLISH_TALK);
     let group = |text| written("YYeTs.srt", LATE, text);
-    let fitting = written("YYeTs.srt", FITS, ENGLISH_TALK);
+    let fitting = || written("YYeTs.srt", FITS, ENGLISH_TALK);
     let earlier = Verdict::Fix(Change::Shift(-900));
     let doubt = Verdict::Review(Doubt::Timing);
     for (labeled, other, expected, files) in [
@@ -253,8 +253,16 @@ fn a_clear_text_counts_beside_a_file_with_the_language_in_its_name() -> Result<(
         (late(), group(ENGLISH_TALK), earlier, [0]),
         // Its text says more than a name without a language and a text that shows none.
         (written("srt", LATE, "Yes."), group(ENGLISH_TALK), FIX, [1]),
-        // A player shows the late one.
-        (late(), fitting, earlier, [0]),
+        // One that plays already needs nothing.
+        (
+            group(ENGLISH_TALK),
+            written("srt", FITS, "Yes."),
+            InSync,
+            [1],
+        ),
+        (group(ENGLISH_TALK), fitting(), InSync, [1]),
+        // But a player shows the one with the language in its name.
+        (late(), fitting(), earlier, [0]),
     ] {
         let checked = check(vec![labeled, other], &[English], Report::default())?;
         assert_eq!(verdicts(&checked), [expected]);

@@ -1,7 +1,7 @@
 //! The user's own file can have the name a player looks for. The copy then goes beside it.
 
 use super::*;
-use crate::{Catalog, Change, Outcome, Place, Verdict};
+use crate::{Catalog, Change, Doubt, Outcome, Place, Verdict};
 use std::os::unix::fs::PermissionsExt;
 
 impl Fixture {
@@ -21,12 +21,17 @@ impl Fixture {
         self.video.with_extension("reelign.en.srt")
     }
 
-    /// Store the result of a check, including which names are taken.
     async fn result(&self, proposal: Proposal) -> Result<Approval, Error> {
+        let fix = Verdict::Fix(Change::Shift(-1000));
+        self.verdict(proposal, fix).await
+    }
+
+    /// Store the result of a check, including which names are taken.
+    async fn verdict(&self, proposal: Proposal, verdict: Verdict) -> Result<Approval, Error> {
         let approval = self.approve(proposal).await?;
         let results = vec![Outcome {
             target: Target::English,
-            verdict: Verdict::Fix(Change::Shift(-1000)),
+            verdict,
             files: vec![0],
             taken: [false; 2],
             downloaded: false,
@@ -123,31 +128,51 @@ async fn a_copy_is_exported_if_both_names_are_taken_or_the_folder_is_closed() ->
 
 #[tokio::test]
 async fn a_second_video_with_the_same_name_is_noticed_before_saving() -> Result<(), Error> {
+    for verdict in [
+        Verdict::Fix(Change::Shift(-1000)),
+        Verdict::Review(Doubt::Choice),
+    ] {
+        let data = tempfile::tempdir()?;
+        let app = boot(data.path().into()).await?;
+        app.scope(async || {
+            let f = Fixture::new().await?;
+            let approval = f.verdict(Proposal::Offset, verdict).await?;
+            let own = Place::Usual(f.output.clone());
+            assert_eq!(f.state(&execute(Command::List).await?), (1, own.clone()));
+            // It can also come back, for example with its drive.
+            let twin = f.video.with_extension("mp4");
+            for (there, place) in [(true, Place::Exports), (false, own), (true, Place::Exports)] {
+                if there {
+                    fs::write(&twin, "another cut")?;
+                } else {
+                    fs::remove_file(&twin)?;
+                }
+                let catalog = execute(Command::Rescan(f.folder)).await?;
+                assert_eq!(f.state(&catalog), (1, place));
+                assert_eq!(execute(Command::Rescan(f.folder)).await?, catalog);
+            }
+            execute(save(approval)).await?;
+            assert!(!f.output.exists() && !f.second().exists());
+            Ok::<_, Error>(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn undo_does_not_bring_back_a_promise_that_a_second_video_broke() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let f = Fixture::new().await?;
-        f.result(Proposal::Offset).await?;
-        assert_eq!(
-            f.state(&execute(Command::List).await?),
-            (1, Place::Usual(f.output.clone()))
-        );
-        let approval = f.result(Proposal::Offset).await?;
-        // It can also come back, for example with its drive.
-        let twin = f.video.with_extension("mp4");
-        let own = Place::Usual(f.output.clone());
-        for (there, place) in [(true, Place::Exports), (false, own), (true, Place::Exports)] {
-            if there {
-                fs::write(&twin, "another cut")?;
-            } else {
-                fs::remove_file(&twin)?;
-            }
-            let catalog = execute(Command::Rescan(f.folder)).await?;
-            assert_eq!(f.state(&catalog), (1, place));
-            assert_eq!(execute(Command::Rescan(f.folder)).await?, catalog);
-        }
-        execute(save(approval)).await?;
-        assert!(!f.output.exists() && !f.second().exists());
+        let saved = execute(save(f.result(Proposal::Offset).await?)).await?;
+        let copy = saved.items[0].editions[0].publications[0].id;
+        fs::write(f.video.with_extension("mp4"), "another cut")?;
+        execute(Command::Rescan(f.folder)).await?;
+        let undone = execute(Command::Undo(vec![copy])).await?;
+        assert_eq!(f.state(&undone), (1, Place::Exports));
+        assert!(!f.output.exists());
         Ok(())
     })
     .await

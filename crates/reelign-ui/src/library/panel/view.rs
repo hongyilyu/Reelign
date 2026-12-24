@@ -280,9 +280,7 @@ impl Library {
                 "The file name doesn’t show the language. Read the lines first."
             };
             content = content.child(soft(doubt).mt_2());
-        } else if let Problem::Result(target, Verdict::Missing) = case.problem
-            && target.latin()
-        {
+        } else if matches!(case.problem, Problem::Result(_, Verdict::Missing)) {
             let other = |r: &&Outcome| r.guess && !r.target.chinese();
             let note = edition.results.iter().find(other).map(guess_note);
             content = content.children(note.map(|note| soft(note).mt_2()));
@@ -882,7 +880,7 @@ fn sentence_case(text: &str) -> String {
 
 fn guess_note(result: &Outcome) -> String {
     let language = result.target.label();
-    format!("The file for {language} could be in another of your languages.")
+    format!("The file for {language} may be in another language.")
 }
 
 fn file_name(edition: &Edition) -> String {

@@ -265,10 +265,9 @@ pub(super) fn check_video_name(
     Ok(())
 }
 
-/// Whether a new copy can have this name. A link or folder also takes a name.
-pub(super) fn free(root: &Path, video: &Path, output: &Path) -> bool {
-    fs::symlink_metadata(output).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        && check_video_name(root, video, output).is_ok()
+/// Whether anything has this name, such as a file, a link or a folder.
+pub(super) fn exists(path: &Path) -> bool {
+    !fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 /// Whether nothing can be written to this folder.
