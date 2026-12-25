@@ -212,6 +212,45 @@ fn rescanning_movies_keeps_unchanged_ids_and_separates_years() -> Result<(), Err
     Ok(())
 }
 
+#[tokio::test]
+async fn a_rescan_corrects_the_name_of_an_unchanged_file() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let shelf = media.path().join("Shelf");
+    fs::create_dir(&shelf)?;
+    fs::write(shelf.join("Valley.S01E01.mkv"), [])?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let run = catalog::execute;
+        let alone = run(Command::Add(vec![media.path().into()])).await?;
+        assert!(alone.items[0].ambiguous);
+        let id = alone.items[0].editions[0].id;
+        // A second show makes it clear that the folder is not the show.
+        fs::write(shelf.join("Harbor.S01E01.mkv"), [])?;
+        let rescan = async || run(Command::Rescan(alone.roots[0].id)).await.map(any_check);
+        let named = rescan().await?;
+        let valley = &named.items[1];
+        assert_eq!((valley.title.as_str(), valley.ambiguous), ("Valley", false));
+        assert_eq!(valley.editions[0].id, id);
+        for (title, season, episode, ambiguous) in [
+            ("Ridge", 1, 1, false),
+            ("Valley", 2, 1, false),
+            ("Valley", 1, 2, false),
+            ("Valley", 1, 1, true),
+        ] {
+            db::query!(
+                "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
+                ambiguous = {ambiguous} WHERE id = {id}"
+            )
+            .update()
+            .await?;
+            assert_eq!(rescan().await?, named);
+        }
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
 #[cfg(target_os = "linux")]
 mod supervised;
 
