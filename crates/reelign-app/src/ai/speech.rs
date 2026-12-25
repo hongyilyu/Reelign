@@ -78,16 +78,62 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, 
     let phrases = runtime
         .block_on(video::samples(path.into(), stream))
         .and_then(|audio| {
-            let words = listen(models.as_ref(), threads as i32, audio);
-            words.map_err(|error| format!("Cannot recognize the speech ({error})."))
+            let listen = |audio| {
+                let words = listen(models.as_ref(), threads as i32, audio);
+                words.map_err(|error| format!("Cannot recognize the speech ({error})."))
+            };
+            #[cfg(debug_assertions)]
+            if let Some(folder) = std::env::var_os("REELIGN_SPEECH") {
+                return kept(folder.as_ref(), audio, listen);
+            }
+            listen(audio)
         })
         .map(phrases);
     serde_json::to_writer(std::io::stdout(), &phrases)?;
     Ok(ExitCode::SUCCESS)
 }
 
+/// Tests of the app use the same few films in one new library after another. In a development
+/// build, `REELIGN_SPEECH` names a folder that keeps the words of each sound between libraries.
+#[cfg(any(test, debug_assertions))]
+fn kept(
+    folder: &Path,
+    audio: Vec<f32>,
+    listen: impl FnOnce(Vec<f32>) -> Result<Vec<Vec<Word>>, String>,
+) -> Result<Vec<Vec<Word>>, String> {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    // Everything that decides the words, so that a change to any of it listens again.
+    hash.update(include_str!("speech.rs"));
+    hash.update(include_str!("../voice.rs"));
+    hash.update(include_str!("../../../../Cargo.lock"));
+    for source in model::sources() {
+        hash.update(source.sha256);
+    }
+    for samples in audio.chunks(RATE) {
+        let bytes: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        hash.update(bytes);
+    }
+    let name: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let path = folder.join(name + ".json");
+    if let Some(words) = (std::fs::read(&path).ok()).and_then(|w| serde_json::from_slice(&w).ok()) {
+        return Ok(words);
+    }
+    let words = listen(audio)?;
+    let save = || {
+        std::fs::create_dir_all(folder)?;
+        // Several films can finish at once, and nobody may read half a file.
+        let file = tempfile::NamedTempFile::new_in(folder)?;
+        serde_json::to_writer(&file, &words)?;
+        file.persist(&path).map_err(|error| error.error)
+    };
+    save().map_err(|error| format!("Cannot write to REELIGN_SPEECH ({error})."))?;
+    Ok(words)
+}
+
 /// A recognized word with its start and end in seconds.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Word {
     start: f64,
     end: f64,

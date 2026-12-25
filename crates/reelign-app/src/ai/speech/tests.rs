@@ -83,6 +83,35 @@ fn times_return_to_their_place_in_the_film() {
     }
 }
 
+#[test]
+fn a_sound_is_recognized_once_for_all_test_libraries() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("speech");
+    let sound: Vec<_> = (0..2 * RATE).map(|i| (i as f32 / 50.).sin()).collect();
+    let mut other = sound.clone();
+    other[RATE + 7] += 0.001;
+    let said = |text: &str| Ok(vec![vec![word(1.03, 1.2, text)]]);
+    let text = |words: Vec<Vec<Word>>| words[0][0].text.clone();
+
+    // A failure is not kept.
+    assert!(kept(&folder, sound.clone(), |_| Err("no memory".into())).is_err());
+    assert_eq!(
+        text(kept(&folder, sound.clone(), |_| said(" Hello"))?),
+        " Hello"
+    );
+    let again = kept(&folder, sound.clone(), |_| Err("listened again".into()))?;
+    assert_eq!((again[0][0].start, again[0][0].end), (1.03, 1.2));
+    assert_eq!(text(again), " Hello");
+    assert_eq!(text(kept(&folder, other, |_| said(" Bye"))?), " Bye");
+
+    // A damaged file counts as missing.
+    for file in std::fs::read_dir(&folder)? {
+        std::fs::write(file?.path(), "[[{")?;
+    }
+    assert_eq!(text(kept(&folder, sound, |_| said(" Back"))?), " Back");
+    Ok(())
+}
+
 /// A stand-in for this program that never touches a model.
 fn program(dir: &Path, body: &str) -> std::io::Result<std::path::PathBuf> {
     let path = dir.join("reelign");
