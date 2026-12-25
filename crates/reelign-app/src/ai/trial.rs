@@ -91,7 +91,8 @@ async fn accepts_what_fits_and_refuses_the_rest() -> Result<()> {
                 text: cue.text,
             })
             .collect();
-        let found = luna.matches(&phrases, &lines).await?;
+        let mut known = luna::Answers::new();
+        let found = luna.matches(&phrases, &lines, &mut known).await?;
         let original: Vec<_> = lines.iter().map(|line| line.original.clone()).collect();
         let starts: Vec<_> = phrases.iter().map(|phrase| phrase.start).collect();
         let matched = 100 * found.phrases.iter().flatten().count() / lines.len();

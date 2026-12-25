@@ -162,7 +162,7 @@ impl Library {
         .ok_or(Error::Invalid("no such film"))?
         .try_get::<i64>("id")?;
         db::query!(
-            "INSERT OR REPLACE INTO transcripts (edition_id, key, phrases)
+            "INSERT OR IGNORE INTO transcripts (edition_id, key, phrases)
             VALUES ({id}, {key}, {phrases})"
         )
         .insert()
@@ -785,5 +785,37 @@ async fn a_download_is_retimed_or_copied_with_the_lines_that_were_checked() -> T
         };
         assert_eq!(fs::read_to_string(&copy.path)?, expected);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_check_only_asks_about_what_changed() -> Test {
+    let service = Service::start(|_, body| honest(body)).await?;
+    let mut library = Library::new(&service).await?;
+    let id = library.film("Harbor", 3_000).await?;
+    let video = library.media.path().join("Harbor.mkv");
+    let mut previews = library.previews(id).await?;
+    let catalog = library.send(Command::List).await?;
+    let checked = edition(&catalog, id).results.clone();
+
+    let catalog = library.finish().await?;
+    let results = edition(&catalog, id).results.clone();
+    let cues = library.previews(id).await?[0].cues.clone();
+    assert_eq!(results[0].verdict, Verdict::Fix(Change::Matched));
+    let asked = service.requests().len();
+    let app = library.app.clone();
+    app.scope(async || library.checked(&video, &previews, &checked).await)
+        .await?;
+    let catalog = library.finish().await?;
+    assert_eq!(edition(&catalog, id).results, results);
+    assert_eq!(library.previews(id).await?[0].cues, cues);
+    assert_eq!(service.requests().len(), asked);
+
+    previews[0].cues[7].text = "Another line.".into();
+    fs::write(video.with_extension("en.srt"), srt(&previews[0].cues))?;
+    app.scope(async || library.checked(&video, &previews, &checked).await)
+        .await?;
+    library.finish().await?;
+    assert_eq!(service.requests().len(), asked + 1);
     Ok(())
 }

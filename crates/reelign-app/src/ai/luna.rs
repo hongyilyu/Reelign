@@ -7,7 +7,8 @@ use reelign_core::without_tags;
 use reqwest::{Client, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{sync::Semaphore, task::JoinSet, time::sleep};
 
 use super::{Outage, Phrase};
@@ -39,6 +40,9 @@ pub(crate) struct Matches {
     /// Every stretch of lines got a usable answer.
     pub complete: bool,
 }
+
+/// Usable answers by the SHA-256 of their question.
+pub(crate) type Answers = BTreeMap<String, BTreeMap<usize, usize>>;
 
 #[derive(Clone)]
 pub(crate) struct Luna {
@@ -100,22 +104,41 @@ impl Luna {
         }
     }
 
-    pub async fn matches(&self, spoken: &[Phrase], lines: &[Line]) -> Result<Matches, Outage> {
+    /// Ask only what is not in `known`. Usable answers are added to it even if another part fails.
+    pub async fn matches(
+        &self,
+        spoken: &[Phrase],
+        lines: &[Line],
+        known: &mut Answers,
+    ) -> Result<Matches, Outage> {
         let mut found = Matches {
             phrases: vec![None; lines.len()],
             complete: true,
         };
         let gate = Arc::new(Semaphore::new(AT_ONCE));
         let mut asked = JoinSet::new();
+        let mut questions = vec![];
         for part in parts(spoken, lines) {
+            let digest = Sha256::digest(part.request().to_string());
+            let question: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            questions.push(question.clone());
+            if known.contains_key(&question) {
+                continue;
+            }
             let (luna, gate) = (self.clone(), gate.clone());
             asked.spawn(async move {
                 let _turn = gate.acquire_owned().await;
-                luna.answer(&part).await
+                (question, luna.answer(&part).await)
             });
         }
-        while let Some(answer) = asked.join_next().await {
-            match answer.map_err(|_| Outage::Offline)?? {
+        while let Some(asked) = asked.join_next().await {
+            let (question, answer) = asked.map_err(|_| Outage::Offline)?;
+            if let Some(answer) = answer? {
+                known.insert(question, answer);
+            }
+        }
+        for question in questions {
+            match known.get(&question) {
                 Some(answer) => {
                     for (line, phrase) in answer {
                         found.phrases[line - 1] = phrase.checked_sub(1);
@@ -151,31 +174,6 @@ impl Luna {
 
     /// `None` stands for an answer that cannot be used.
     async fn ask(&self, part: &Part) -> Result<Option<BTreeMap<usize, usize>>, Trouble> {
-        let number = json!({"type": "integer"});
-        let request = json!({
-            "model": MODEL,
-            "instructions": RULES,
-            "input": part.text,
-            "reasoning": {"effort": "low"},
-            "store": false,
-            "max_output_tokens": 30_000,
-            "text": {"format": {
-                "type": "json_schema",
-                "name": "matches",
-                "strict": true,
-                "schema": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["matches"],
-                    "properties": {"matches": {"type": "array", "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["line", "phrase"],
-                        "properties": {"line": number, "phrase": number},
-                    }}},
-                },
-            }},
-        });
         // Errors are never formatted. They could repeat the key or the text.
         let offline = |_| Trouble::Passing(Outage::Offline, None);
         let response = self
@@ -183,7 +181,7 @@ impl Luna {
             .post(self.url.clone())
             .timeout(Duration::from_secs(180))
             .bearer_auth(self.key.expose_secret())
-            .json(&request)
+            .json(&part.request())
             .send()
             .await
             .map_err(offline)?;
@@ -273,6 +271,34 @@ fn parts(spoken: &[Phrase], lines: &[Line]) -> Vec<Part> {
 }
 
 impl Part {
+    fn request(&self) -> Value {
+        let number = json!({"type": "integer"});
+        json!({
+            "model": MODEL,
+            "instructions": RULES,
+            "input": self.text,
+            "reasoning": {"effort": "low"},
+            "store": false,
+            "max_output_tokens": 30_000,
+            "text": {"format": {
+                "type": "json_schema",
+                "name": "matches",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["matches"],
+                    "properties": {"matches": {"type": "array", "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["line", "phrase"],
+                        "properties": {"line": number, "phrase": number},
+                    }}},
+                },
+            }},
+        })
+    }
+
     fn read(&self, body: &[u8]) -> Option<BTreeMap<usize, usize>> {
         #[derive(Deserialize)]
         struct Reply {
