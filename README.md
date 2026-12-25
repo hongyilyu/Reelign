@@ -39,8 +39,8 @@ The app needs a Mac with Apple silicon and macOS 13.3 or later.
 
 1. Install FFmpeg with [Homebrew](https://brew.sh/) by running `brew install ffmpeg`.
 2. Open the `.dmg` file and drag Reelign to **Applications**.
-3. Open Reelign. macOS refuses, because the app isn't notarized by Apple.
-4. Open **System Settings**, go to **Privacy & Security** and select **Open Anyway** next to the message about Reelign. You do this once for each download.
+3. Open Reelign. macOS shows **"Reelign" Not Opened**, because Apple hasn't checked the app. Select **Done**, not **Move to Trash**.
+4. In **System Settings**, go to **Privacy & Security**, scroll down to **Security** and select **Open Anyway**. macOS asks for this again after each new download.
 
 ## Run Reelign
 
