@@ -2,7 +2,7 @@
 //! line would start and stops where it would end. One pass over all lines finds the delay, the
 //! playback speed and every cut.
 
-use std::ops::Range;
+use std::{hint::select_unpredictable, ops::Range};
 
 use super::{
     Alignment, ReviewReason,
@@ -132,29 +132,27 @@ impl SpeechTrack {
             .collect();
         let cut = |from: usize| &price[DELAYS - from..][..DELAYS];
         let mut score = vec![0f32; DELAYS];
-        let mut since = vec![0; DELAYS];
+        // As wide as a score, so that the compiler can work on several delays at once.
+        let mut since = vec![0u32; DELAYS];
         // For each line, the best delay so far, its score and the first line that has it.
         let mut best: Vec<(usize, f32, usize)> = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
+        for (i, line) in (0..).zip(lines) {
             if let Some(&(from, top, _)) = best.last() {
                 let price = cut(from);
                 for delay in 0..DELAYS {
                     let moved = top - price[delay];
-                    if moved > score[delay] {
-                        score[delay] = moved;
-                        since[delay] = i;
-                    }
+                    let better = moved > score[delay];
+                    // With a branch, the compiler would take the delays one by one.
+                    score[delay] = select_unpredictable(better, moved, score[delay]);
+                    since[delay] = select_unpredictable(better, i, since[delay]);
                 }
             }
             let (starts, stops) = self.heard(line, speed);
-            let mut top = (0, f32::MIN);
             for delay in 0..DELAYS {
                 score[delay] += starts[delay] + stops[delay];
-                if score[delay] > top.1 {
-                    top = (delay, score[delay]);
-                }
             }
-            best.push((top.0, top.1, since[top.0]));
+            let (delay, top) = highest(&score);
+            best.push((delay, top, since[delay] as usize));
         }
         let mut delays = vec![0; lines.len()];
         let mut end = lines.len();
@@ -355,6 +353,24 @@ fn evidence(voice: &[f32], [pause, speech]: [Range<i64>; 2]) -> Vec<f32> {
             (MISS + (1. - MISS) * (f64::from(value) / usual) as f32).ln()
         })
         .collect()
+}
+
+/// The first delay with the highest score, and that score.
+fn highest(score: &[f32]) -> (usize, f32) {
+    let mut top = (0, f32::MIN);
+    for (i, group) in score.chunks(32).enumerate() {
+        // Few groups have a new highest score. `any` could stop early, so it would take the
+        // scores one by one. This compares several at once.
+        let higher = |any, &score: &f32| any | (score > top.1);
+        if group.iter().fold(false, higher) {
+            for (delay, &score) in (i * 32..).zip(group) {
+                if score > top.1 {
+                    top = (delay, score);
+                }
+            }
+        }
+    }
+    top
 }
 
 fn running_total(values: impl Iterator<Item = f32>) -> Vec<f64> {
