@@ -171,4 +171,23 @@ mod tests {
         assert!(check_sources(&old, &disconnected, VideoPolicy::RefreshUnchecked).is_err());
         Ok(())
     }
+
+    #[test]
+    fn a_copy_saved_by_this_app_does_not_stand_in_for_a_missing_subtitle() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let movie = root.path().join("Film.mkv");
+        let subtitle = root.path().join("Film.en.srt");
+        fs::write(&movie, [])?;
+        fs::write(&subtitle, [])?;
+        let old = current(&movie)?.stamp;
+        rustix::fs::setxattr(
+            &subtitle,
+            "user.reelign.publication",
+            &[b'a'; 32],
+            rustix::fs::XattrFlags::CREATE,
+        )?;
+        let replaced = current(&movie)?;
+        assert!(check_sources(&old, &replaced, VideoPolicy::RequireMatch).is_err());
+        Ok(())
+    }
 }
