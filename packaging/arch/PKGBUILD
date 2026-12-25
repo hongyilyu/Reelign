@@ -1,0 +1,31 @@
+# Builds the checkout this file is in. Run `makepkg -sif` in this folder.
+pkgname=reelign
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Find and synchronize subtitles for your movies and shows'
+arch=('x86_64')
+url='https://github.com/hongyilyu/Reelign'
+license=('LicenseRef-none') # No license has been chosen yet.
+depends=('ffmpeg' 'fontconfig' 'glibc' 'hicolor-icon-theme' 'libgcc' 'libgomp' 'libstdc++' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal'
+         'libglvnd' 'vulkan-driver' 'vulkan-icd-loader' 'wayland') # Opened when the app starts, so not visible with ldd.
+makedepends=('cargo' 'clang' 'cmake')
+# Rust cannot link C++ objects built with GCC's LTO.
+options=('!lto' '!debug')
+
+pkgver() {
+  sed -n 's/^version = "\(.*\)"$/\1/p' "$startdir/../../Cargo.toml"
+}
+
+build() {
+  cd "$startdir/../.."
+  # A separate folder, because an earlier build may use this computer's processor options.
+  cargo build --release --locked --config packaging/portable.toml --target-dir "$srcdir/target" -p reelign-ui
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "$srcdir/target/release/reelign" -t "$pkgdir/usr/bin"
+  install -Dm644 packaging/reelign.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 packaging/reelign.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+  install -Dm644 SOURCES.md crates/reelign-ui/fonts/OFL.txt -t "$pkgdir/usr/share/licenses/$pkgname"
+}

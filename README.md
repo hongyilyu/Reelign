@@ -6,9 +6,45 @@
 
 Reelign is a desktop application in development for finding and synchronizing existing subtitles across a movie and TV library.
 
+## Download Reelign
+
+GitHub builds every change to `master`. Open the newest [successful build](../../actions/workflows/build.yml?query=branch%3Amaster+event%3Apush+is%3Asuccess) and download the file for your computer under **Artifacts**. You need a GitHub account for the download, and GitHub deletes the files after 90 days.
+
+Reelign needs [FFmpeg](https://ffmpeg.org/) to read videos. The Linux builds need an x86-64 processor with AVX2. Intel has included it since 2013 and AMD since 2015, except in some low-cost models.
+
+### Arch Linux
+
+This also installs FFmpeg and everything else that Reelign needs. If pacman asks for a Vulkan driver, choose the one for your graphics card.
+
+```sh
+sudo pacman -U reelign-*-x86_64.pkg.tar.zst
+```
+
+To build the package yourself, clone the repository and run `makepkg -sif` in `packaging/arch`.
+
+### Other Linux distributions
+
+The AppImage needs Ubuntu 24.04, Debian 13, Fedora 40 or anything newer. Install FFmpeg with your package manager. Then allow the file to run and start it.
+
+```sh
+chmod +x Reelign-*-x86_64.AppImage
+./Reelign-*-x86_64.AppImage
+```
+
+If it reports a problem with FUSE, add `--appimage-extract-and-run`.
+
+### macOS
+
+The app needs a Mac with Apple silicon and macOS 13.3 or later.
+
+1. Install FFmpeg with [Homebrew](https://brew.sh/) by running `brew install ffmpeg`.
+2. Open the `.dmg` file and drag Reelign to **Applications**.
+3. Open Reelign. macOS refuses, because Apple hasn't checked the app. Close the message, but don't select **Move to Trash**.
+4. In **System Settings**, go to **Privacy & Security**, scroll down to **Security** and select **Open Anyway**. macOS asks for this again after each new download.
+
 ## Run Reelign
 
-Use stable Rust with Cargo and a native build toolchain, including CMake, a C++ compiler and Clang for the speech recognition library. Install FFmpeg with both `ffmpeg` and `ffprobe` on your PATH. The desktop targets macOS and Linux. On Linux, use a Wayland or X11 session with a working desktop file picker.
+To build Reelign yourself, use stable Rust with Cargo and a native build toolchain, including CMake, a C++ compiler and Clang for the speech recognition library. Install FFmpeg with both `ffmpeg` and `ffprobe` on your PATH. The desktop targets macOS and Linux. On Linux, use a Wayland or X11 session with a working desktop file picker.
 
 ```sh
 cargo run --locked -p reelign-ui

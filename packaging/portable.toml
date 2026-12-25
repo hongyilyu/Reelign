@@ -1,0 +1,13 @@
+# For builds that run on other computers: `cargo build --config packaging/portable.toml`.
+# Use a new `--target-dir`, because Cargo keeps an earlier whisper.cpp when only these options change.
+# By default, whisper.cpp uses everything the building computer's processor has. Under makepkg, which
+# sets SOURCE_DATE_EPOCH, it uses no AVX at all and becomes very slow.
+# The x86 options do nothing on Apple silicon.
+[env]
+GGML_NATIVE = "OFF"
+GGML_SSE42 = "ON"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_BMI2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
