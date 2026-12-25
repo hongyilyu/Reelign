@@ -8,19 +8,19 @@ Reelign is a desktop application in development for finding and synchronizing ex
 
 ## Download Reelign
 
-GitHub builds every change to `master`. Open the newest [successful build](../../actions/workflows/build.yml?query=branch%3Amaster+is%3Asuccess) and download the file for your computer under **Artifacts**. You need a GitHub account for the download, and GitHub deletes the files after 90 days.
+GitHub builds every change to `master`. Open the newest [successful build](../../actions/workflows/build.yml?query=branch%3Amaster+event%3Apush+is%3Asuccess) and download the file for your computer under **Artifacts**. You need a GitHub account for the download, and GitHub deletes the files after 90 days.
 
 Reelign needs [FFmpeg](https://ffmpeg.org/) to read videos. The Linux builds need an x86-64 processor with AVX2. Intel has included it since 2013 and AMD since 2015, except in some low-cost models.
 
 ### Arch Linux
 
-This also installs FFmpeg and everything else that Reelign needs.
+This also installs FFmpeg and everything else that Reelign needs. If pacman asks for a Vulkan driver, choose the one for your graphics card.
 
 ```sh
 sudo pacman -U reelign-*-x86_64.pkg.tar.zst
 ```
 
-To build the package yourself, clone the repository and run `makepkg -si` in `packaging/arch`.
+To build the package yourself, clone the repository and run `makepkg -sif` in `packaging/arch`.
 
 ### Other Linux distributions
 
@@ -39,7 +39,7 @@ The app needs a Mac with Apple silicon and macOS 13.3 or later.
 
 1. Install FFmpeg with [Homebrew](https://brew.sh/) by running `brew install ffmpeg`.
 2. Open the `.dmg` file and drag Reelign to **Applications**.
-3. Open Reelign. macOS shows **"Reelign" Not Opened**, because Apple hasn't checked the app. Select **Done**, not **Move to Trash**.
+3. Open Reelign. macOS refuses, because Apple hasn't checked the app. Close the message, but don't select **Move to Trash**.
 4. In **System Settings**, go to **Privacy & Security**, scroll down to **Security** and select **Open Anyway**. macOS asks for this again after each new download.
 
 ## Run Reelign

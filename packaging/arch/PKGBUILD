@@ -1,4 +1,4 @@
-# Builds the checkout this file is in. Run `makepkg -si` in this folder.
+# Builds the checkout this file is in. Run `makepkg -sif` in this folder.
 pkgname=reelign
 pkgver=0.1.0
 pkgrel=1

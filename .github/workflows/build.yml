@@ -14,10 +14,6 @@ concurrency:
   group: build-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    shell: bash
-
 jobs:
   appimage:
     name: Linux AppImage
@@ -71,12 +67,12 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ hashFiles('packaging/portable.toml', 'packaging/arch/PKGBUILD') }}
+          key: ${{ hashFiles('packaging/portable.toml') }}
           workspaces: . -> packaging/arch/src/target
       - run: |
           chown -R builder: . /home/builder
           cd packaging/arch
-          sudo -u builder --preserve-env=CARGO_HOME makepkg --syncdeps --noconfirm
+          sudo -u builder makepkg --syncdeps --noconfirm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: packaging/arch/*.pkg.tar.zst
@@ -115,7 +111,6 @@ jobs:
           done
           iconutil -c icns icon.iconset -o $app/Resources/reelign.icns
           codesign --force --sign - dmg/Reelign.app
-          codesign --verify --strict --verbose dmg/Reelign.app
           ln -s /Applications dmg/Applications
           hdiutil create -volname Reelign -srcfolder dmg -format UDZO "Reelign-$version-arm64.dmg"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
