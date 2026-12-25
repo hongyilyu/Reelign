@@ -583,8 +583,7 @@ async fn compare(
         .flat_map(|target| target.languages())
         .map(|s| s.to_string())
         .collect();
-    let unchanged = stamp == source.stamp;
-    let retry = source.retry.as_deref().filter(|_| unchanged);
+    let retry = source.retry.as_deref();
     let inputs =
         serde_json::to_vec(&(&revision, &source.lookup, targets)).map_err(|e| e.to_string())?;
     let search = search

@@ -9,7 +9,7 @@ use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use super::{Failure, Lookup, Outcome, Remote, Track, http};
+use super::{Attempt, Failure, Lookup, Outcome, Remote, Source, Track, held, http};
 use crate::{
     comparison::FILE_LIMIT,
     discovery::{Name, supported},
@@ -73,6 +73,7 @@ impl Providers {
         client: &Client,
         lookup: &Lookup,
         language: &str,
+        earlier: &[Attempt],
     ) -> Remote<Outcome> {
         let key = self
             .open
@@ -134,6 +135,10 @@ impl Providers {
         let Some((_, file_id)) = chosen else {
             return Ok(Outcome::Empty);
         };
+        let id = file_id.to_string();
+        if let Some(text) = held(earlier, Source::OpenSubtitles, language, &id) {
+            return Ok(text);
+        }
         // A used-up day stops downloads only. A search still tells which titles have no match.
         let until = self.open_quota.load(Ordering::Relaxed);
         if until > http::now() {
@@ -166,10 +171,16 @@ impl Providers {
             return Err(Failure::InvalidResponse);
         }
         let bytes = http::download(client.get(link)).await?;
-        Track::read(&download.file_name, file_id.to_string(), language, bytes)
+        Track::read(&download.file_name, id, language, bytes)
     }
 
-    pub async fn subdl(&self, client: &Client, lookup: &Lookup, language: &str) -> Remote<Outcome> {
+    pub async fn subdl(
+        &self,
+        client: &Client,
+        lookup: &Lookup,
+        language: &str,
+        earlier: &[Attempt],
+    ) -> Remote<Outcome> {
         let key = self
             .subdl
             .as_ref()
@@ -238,6 +249,9 @@ impl Providers {
                     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 })
                 .ok_or(Failure::InvalidResponse)?;
+            if let Some(text) = held(earlier, Source::SubDl, language, id) {
+                return Ok(text);
+            }
             let url = self
                 .subdl_download
                 .join(&entry.url)

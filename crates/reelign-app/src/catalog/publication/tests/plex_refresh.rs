@@ -71,7 +71,7 @@ impl Server {
         original["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0]["Stream"] = json!([]);
         let report = server
             .script(
-                client.discover(&f.video, None, &BTreeSet::new(), Report::default()),
+                client.discover(&f.video, None, &BTreeSet::new(), Report::default(), &[]),
                 &[
                     (section, "200 OK", original.clone()),
                     (ITEM, "200 OK", original),

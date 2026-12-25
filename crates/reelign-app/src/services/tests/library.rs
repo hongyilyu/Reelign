@@ -777,6 +777,62 @@ async fn one_line_out_of_step_does_not_keep_a_file_from_its_fix() -> Test {
     .await
 }
 
+#[tokio::test]
+#[ignore = "requires FFmpeg, Python 3 and eSpeak NG"]
+async fn a_new_language_keeps_the_fix_that_was_found_when_no_downloads_are_left() -> Test {
+    use crate::catalog::run_pending;
+    let data = tempfile::tempdir()?;
+    let root = data.path();
+    let (media, _) = spoken_episode(root).await?;
+    let late = fs::read(root.join("late.srt"))?;
+    let server = Server::serve(|url| {
+        vec![
+            open_hit(),
+            ok(json!({"link":format!("{url}ticket"), "file_name":"Show.S02E04.en.srt"})),
+            response("200 OK", &late),
+            open_hit(),
+            open_file("fr", 43),
+            response("406 Not Acceptable", ""),
+        ]
+    })
+    .await?;
+    let sources = Arc::new(LibrarySources {
+        automatic: true,
+        sources: Ok(Some(server.sources(json!({"opensubtitles":true}))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    });
+    let app = boot(root.join("reelign"))
+        .await
+        .map_err(crate::Error::from)?;
+    app.scope(async || {
+        let list = execute(Command::Add(vec![media])).await?;
+        let id = list.items[0].editions[0].id;
+        for targets in [vec![Target::English], vec![Target::English, Target::French]] {
+            execute(Command::Targets(targets)).await?;
+            execute(Command::Check {
+                editions: vec![id],
+                recheck: false,
+            })
+            .await?;
+            run_pending(sources.clone()).await?;
+            let list = execute(Command::List).await?;
+            let english = &list.items[0].editions[0].results[0];
+            assert_eq!(
+                about(english.verdict),
+                Verdict::Fix(crate::Change::Shift(-2700))
+            );
+            assert!(english.downloaded && english.gaps.is_empty());
+        }
+        let list = execute(Command::List).await?;
+        let french = &list.items[0].editions[0].results[1];
+        assert!(matches!(french.gaps[..], [Gap::Search(_)]));
+        assert_eq!(server.requests().len(), 6);
+        Ok(())
+    })
+    .await
+}
+
 #[test]
 fn downloads_in_older_encodings_keep_their_characters() -> Test {
     let line = "你說什麼？我們還沒準備好，他們都在外面等你。";
@@ -852,8 +908,8 @@ async fn equivalent_and_conflicting_provider_languages_preserve_the_local_fix() 
     ];
     let server = Server::serve(|url| {
         let mut responses = vec![];
-        for suffix in suffixes {
-            responses.push(open_hit());
+        for (id, suffix) in (42..).zip(suffixes) {
+            responses.push(open_file("en", id));
             responses.push(ok(json!({
                 "link": format!("{url}ticket"),
                 "file_name": format!("Show.S02E04.{suffix}.srt"),
