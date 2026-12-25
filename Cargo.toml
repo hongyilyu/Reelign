@@ -25,3 +25,13 @@ opt-level = 3
 
 [profile.dev.package."*"]
 debug = false
+
+# These read every subtitle file, to find its encoding and language.
+[profile.dev.package.chardetng]
+opt-level = 3
+
+[profile.dev.package.encoding_rs]
+opt-level = 3
+
+[profile.dev.package.whichlang]
+opt-level = 3
