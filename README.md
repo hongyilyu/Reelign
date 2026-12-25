@@ -199,6 +199,12 @@ REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib
 REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib supervised_worker -- --ignored
 ```
 
+To click through the real app on Linux without a screen, use [dev/drive.py](dev/drive.py). It opens the app on a virtual display with a copy of your videos and its own settings, so your library stays untouched. Each command returns once the window has come to rest. Its first lines list the commands and what to install.
+
+```sh
+dev/drive.py start demo --media /path/to/videos
+```
+
 The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed. This manual command defaults to one check. Add `--concurrency COUNT` to specify a different count.
 
 ## What Reelign will do
