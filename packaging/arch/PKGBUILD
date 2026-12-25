@@ -4,8 +4,10 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Find and synchronize subtitles for your movies and shows'
 arch=('x86_64')
+url='https://github.com/hongyilyu/Reelign'
 license=('LicenseRef-none') # No license has been chosen yet.
-depends=('ffmpeg' 'fontconfig' 'gcc-libs' 'glibc' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'vulkan-driver' 'vulkan-icd-loader' 'wayland' 'xdg-desktop-portal')
+depends=('ffmpeg' 'fontconfig' 'glibc' 'hicolor-icon-theme' 'libgcc' 'libgomp' 'libstdc++' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'xdg-desktop-portal'
+         'libglvnd' 'vulkan-driver' 'vulkan-icd-loader' 'wayland') # Opened when the app starts, so not visible with ldd.
 makedepends=('cargo' 'clang' 'cmake')
 # Rust cannot link C++ objects built with GCC's LTO.
 options=('!lto' '!debug')
