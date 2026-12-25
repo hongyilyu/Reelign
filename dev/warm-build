@@ -1,21 +1,21 @@
 #!/bin/bash
 # Give a new checkout its compiled dependencies. Run it once, before the first cargo command.
-# They are compiled once for each Cargo.lock and Rust version, then copied from ~/.cache/reelign-builds.
+# They are compiled once for each Cargo.lock, Cargo.toml and Rust version, then copied from
+# ~/.cache/reelign-builds. This works on Linux only, macOS has no flock.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 target=${CARGO_TARGET_DIR:-target}
-if [ -e "$target/debug" ]; then
-    echo "$target already holds a build, nothing to do"
-    exit
-fi
-
 stores=${XDG_CACHE_HOME:-$HOME/.cache}/reelign-builds
 key=$({ rustc -vV; cat Cargo.lock Cargo.toml crates/*/Cargo.toml; } | sha256sum | cut -c1-16)
 store=$stores/$key
 mkdir -p "$stores"
 # Several checkouts often start at the same time. The first one compiles, the others wait for it.
-exec 9> "$stores/$key.lock"
+exec 9> "$store.lock"
 flock 9
+if [ -e "$target/debug" ]; then
+    echo "$target already holds a build, nothing to do"
+    exit
+fi
 if [ ! -d "$store" ]; then
     command -v cmake > /dev/null || { echo "cmake is missing, whisper.cpp needs it" >&2; exit 1; }
     rm -rf "$store.part"
@@ -23,12 +23,16 @@ if [ ! -d "$store" ]; then
     cargo test --locked --workspace --no-run
     cargo clippy --locked --workspace --all-targets --all-features
     # Cargo can't tell two checkouts apart. Reelign's own crates must never come from another one.
-    cargo clean --locked -p reelign-align -p reelign-core -p reelign-app -p reelign-ui
+    cargo clean --locked --workspace
     rm -rf "$store.part/debug/incremental"
     mv "$store.part" "$store"
 fi
 touch "$store"
 mkdir -p "$target"
-cp -a --reflink=auto "$store/." "$target/"
-find "$stores" -mindepth 1 -maxdepth 1 -mtime +14 -exec rm -rf {} +
+# An interrupted copy must not look like a finished one.
+rm -rf "$target/debug.part"
+cp -a --reflink=auto "$store/debug" "$target/debug.part"
+mv -T "$target/debug.part" "$target/debug"
+# A store that is locked is in use.
+find "$stores" -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec flock -n {}.lock rm -rf {} \;
 echo "$target is ready"

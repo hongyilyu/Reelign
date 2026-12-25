@@ -13,9 +13,10 @@ resolutions and changes introduced while squashing.
 
 # Working in this repository
 
-- Run `dev/warm-build` once in a new checkout, before the first cargo command.
-  It copies compiled dependencies instead of building all 600 again. Keep
-  checkouts on the disk that holds your home folder, so the copy takes no space.
+- On Linux, run `dev/warm-build` once in a new checkout, before the first cargo
+  command. It copies compiled dependencies instead of building all 600 again.
+  Keep checkouts on the disk that holds your home folder. On XFS and Btrfs the
+  copy then takes almost no space.
 - Never point two checkouts at the same `CARGO_TARGET_DIR`. Cargo can't tell
   them apart and may test the code of the other one without saying so.
 - Test with `--workspace`, or select both `-p reelign-app -p reelign-ui`.
