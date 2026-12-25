@@ -29,6 +29,7 @@ if [ ! -d "$store" ]; then
 fi
 touch "$store"
 mkdir -p "$target"
+cp "$store/CACHEDIR.TAG" "$target/"
 # An interrupted copy must not look like a finished one.
 rm -rf "$target/debug.part"
 cp -a --reflink=auto "$store/debug" "$target/debug.part"
