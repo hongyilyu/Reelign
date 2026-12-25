@@ -16,7 +16,7 @@ The [worker regression](crates/reelign-app/src/services/tests/library.rs) also n
 
 ## Synthetic timing
 
-The [synthetic films](crates/reelign-app/src/catalog/publication/tests/evaluation.rs) have known times. Each of three films goes through a check, a save and an undo as a separate file in sync, with a uniform delay and with a speed change. The test parses the saved SRT and requires the original text and both edges of every line within 100 ms of the known times. A playable track in sync must be left alone. Another test fits films with a long silence or a few edited lines. None of this measures real-world precision.
+The [synthetic films](crates/reelign-app/src/catalog/publication/tests/evaluation.rs) have known times. Each of three films goes through a check, a save and an undo as a separate file in sync, with a uniform delay and with a speed change. The test parses the saved SRT and requires the original text and both edges of every line within 100 ms of the known times. A playable track that already fits must count as in sync. Another test fits films with a long silence or a few edited lines. None of this measures real-world precision.
 
 An earlier pilot decided about unattended saves on such films. It also required a guide, a second timeline with known times. Its rule existed only in the tests and never in the app, so it was removed. The Git history of that file and of this document has the rule and its results.
 
