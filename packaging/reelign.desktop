@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Reelign
+Comment=Subtitles that fit your cut
+Exec=reelign
+Icon=reelign
+Categories=AudioVideo;Video;
+StartupWMClass=reelign

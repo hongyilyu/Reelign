@@ -1,2 +1,5 @@
 /target/
 .DS_Store
+/packaging/arch/pkg/
+/packaging/arch/src/
+*.pkg.tar.zst

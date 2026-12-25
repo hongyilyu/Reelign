@@ -1,0 +1,11 @@
+# For builds that run on other computers: `cargo build --config packaging/portable.toml`.
+# whisper.cpp otherwise targets the processor it is built on, or a very old one under makepkg.
+# The x86 options do nothing on Apple silicon.
+[env]
+GGML_NATIVE = "OFF"
+GGML_SSE42 = "ON"
+GGML_AVX = "ON"
+GGML_AVX2 = "ON"
+GGML_BMI2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
