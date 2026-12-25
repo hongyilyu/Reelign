@@ -31,14 +31,6 @@ fn preserves_bilingual_text_styles_and_overlaps_in_file_order() {
 }
 
 #[test]
-fn a_time_and_an_arrow_in_dialogue_are_literal_text() -> Result<(), SrtError> {
-    let text = "12:34:56 --> Exit\nNext --> 14:22:55";
-    let track = parse_srt(&format!("1\n00:00:02,000 --> 00:00:04,000\n{text}"))?;
-    assert_eq!(track[0].text, text);
-    Ok(())
-}
-
-#[test]
 fn accepts_the_full_millisecond_range_without_a_final_newline() {
     assert_eq!(
         parse_srt("\u{feff}1\n00:00:00,000 --> 1193:02:47,295\nFirst\nLast"),

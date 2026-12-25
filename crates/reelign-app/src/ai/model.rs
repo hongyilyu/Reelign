@@ -61,6 +61,11 @@ pub(crate) fn installed(folder: &Path, sources: &[Source]) -> bool {
 }
 
 pub(crate) async fn install(folder: &Path, sources: &[Source]) -> Result<(), Outage> {
+    install_with(folder, sources, Duration::from_secs(2)).await
+}
+
+/// `pause` is the wait before another attempt.
+async fn install_with(folder: &Path, sources: &[Source], pause: Duration) -> Result<(), Outage> {
     struct Done;
     impl Drop for Done {
         fn drop(&mut self) {
@@ -78,7 +83,7 @@ pub(crate) async fn install(folder: &Path, sources: &[Source]) -> Result<(), Out
                     return Err(Outage::Model);
                 }
                 attempt += 1;
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(pause).await;
             }
         }
         before += source.size;

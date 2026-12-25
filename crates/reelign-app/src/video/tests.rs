@@ -203,8 +203,9 @@ fn embedded_mov_text_and_webvtt_keep_milliseconds_and_line_breaks()
                     "source.srt"
                 ])
                 .args([
-                    "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:a", "aac", "-c:s",
-                    codec, file
+                    // AAC would start the audio before zero in the MKV, which moves every other time.
+                    "-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg4", "-c:a", "flac",
+                    "-strict", "-2", "-c:s", codec, file
                 ])
                 .status()?
                 .success()

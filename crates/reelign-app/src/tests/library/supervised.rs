@@ -144,7 +144,9 @@ if [ -f "$XDG_DATA_HOME/old" ]; then
         fi
     done < "$XDG_DATA_HOME/old"
 fi
-echo "$REELIGN_DESKTOP_CHECKS" > "$XDG_DATA_HOME/probes/$$"
+# Appear only with the content, because the test reads each probe as soon as it sees it.
+echo "$REELIGN_DESKTOP_CHECKS" > "$XDG_DATA_HOME/probe.$$"
+mv "$XDG_DATA_HOME/probe.$$" "$XDG_DATA_HOME/probes/$$"
 exec sleep 15"#,
     )?;
 

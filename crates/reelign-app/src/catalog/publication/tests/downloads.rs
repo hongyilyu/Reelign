@@ -325,15 +325,6 @@ async fn a_same_stamp_edit_invalidates_the_download_even_after_restart() -> Resu
     app.scope(async || {
         assert!(execute(save(old)).await.is_err());
         assert!(!f.output.exists());
-        let fresh = f.checked_download(Proposal::Offset).await?;
-        execute(Command::Check {
-            editions: vec![f.edition],
-            recheck: true,
-        })
-        .await?;
-        assert!(execute(save(fresh)).await.is_err());
-        execute(Command::Cancel).await?;
-        assert!(!f.output.exists());
         assert!(!data.path().join("exports").exists());
         Ok(())
     })

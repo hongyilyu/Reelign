@@ -58,7 +58,7 @@ async fn starts_over_if_the_server_cannot_continue_or_the_start_is_damaged() -> 
     let dir = tempfile::tempdir()?;
     let service = Service::start(|head, _| resumable(head)).await?;
     std::fs::write(dir.path().join("model.bin.part"), b"something else")?;
-    install(dir.path(), &[source(&service)]).await?;
+    install_with(dir.path(), &[source(&service)], Duration::ZERO).await?;
     assert_eq!(std::fs::read(dir.path().join("model.bin"))?, MODEL);
     assert_eq!(service.requests().len(), 2);
     Ok(())
@@ -70,12 +70,12 @@ async fn a_wrong_file_is_never_installed() -> Test {
     let other = vec![b'x'; MODEL.len()];
     let service = Service::start(move |_, _| reply("200 OK", &other)).await?;
     let model = [source(&service)];
-    let result = install(dir.path(), &model).await;
+    let result = install_with(dir.path(), &model, Duration::ZERO).await;
     assert_eq!(result, Err(Outage::Model));
     assert!(!installed(dir.path(), &model));
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
     let missing = Service::start(|_, _| reply("404 Not Found", "")).await?;
-    let result = install(dir.path(), &[source(&missing)]).await;
+    let result = install_with(dir.path(), &[source(&missing)], Duration::ZERO).await;
     assert_eq!(result, Err(Outage::Model));
     assert!(!dir.path().join("model.bin").exists());
     Ok(())

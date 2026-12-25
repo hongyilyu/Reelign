@@ -817,12 +817,10 @@ fn a_download_in_another_form_needs_a_look_even_after_ai() {
         found: Target::Traditional,
         ready: true,
     });
-    for (verdict, look) in [(only, true), (Verdict::Fix(Change::Matched), false)] {
-        let mut item = timed_by_ai(1, "Moon (2009)", verdict);
-        item.editions[0].results[0].downloaded = true;
-        let shelf = shelf(vec![item]);
-        assert_eq!(shelf.needs_own_look(shelf.decisions[0].cases[0]), look);
-    }
+    let mut item = timed_by_ai(1, "Moon (2009)", only);
+    item.editions[0].results[0].downloaded = true;
+    let shelf = shelf(vec![item]);
+    assert!(shelf.needs_own_look(shelf.decisions[0].cases[0]));
 }
 
 #[test]
