@@ -241,8 +241,9 @@ impl Providers {
             {
                 continue;
             }
-            let id = entry
-                .url
+            // SubDL can add the API key to its links. Downloads go out without it.
+            let link = entry.url.split('?').next().unwrap_or_default();
+            let id = link
                 .strip_prefix("/subtitle/")
                 .and_then(|s| s.strip_suffix(".zip"))
                 .filter(|s| {
@@ -254,7 +255,7 @@ impl Providers {
             }
             let url = self
                 .subdl_download
-                .join(&entry.url)
+                .join(link)
                 .map_err(|_| Failure::InvalidResponse)?;
             let bytes = http::download(client.get(url)).await?;
             let lookup = lookup.clone();
