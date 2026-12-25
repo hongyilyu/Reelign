@@ -90,25 +90,34 @@ fn a_sound_is_recognized_once_for_all_test_libraries() -> Result<(), Box<dyn std
     let sound: Vec<_> = (0..2 * RATE).map(|i| (i as f32 / 50.).sin()).collect();
     let mut other = sound.clone();
     other[RATE + 7] += 0.001;
-    let said = |text: &str| Ok(vec![vec![word(1.03, 1.2, text)]]);
-    let text = |words: Vec<Vec<Word>>| words[0][0].text.clone();
+    let said = |text: &str| {
+        let (start, text) = (1_030, text.into());
+        vec![Phrase { start, text }]
+    };
 
     // A failure is not kept.
     assert!(kept(&folder, sound.clone(), |_| Err("no memory".into())).is_err());
-    assert_eq!(
-        text(kept(&folder, sound.clone(), |_| said(" Hello"))?),
-        " Hello"
-    );
+    let first = kept(&folder, sound.clone(), |_| Ok(said("Hello")))?;
+    assert_eq!(first, said("Hello"));
     let again = kept(&folder, sound.clone(), |_| Err("listened again".into()))?;
-    assert_eq!((again[0][0].start, again[0][0].end), (1.03, 1.2));
-    assert_eq!(text(again), " Hello");
-    assert_eq!(text(kept(&folder, other, |_| said(" Bye"))?), " Bye");
+    assert_eq!(again, said("Hello"));
+    assert_eq!(kept(&folder, other, |_| Ok(said("Bye")))?, said("Bye"));
 
     // A damaged file counts as missing.
     for file in std::fs::read_dir(&folder)? {
         std::fs::write(file?.path(), "[[{")?;
     }
-    assert_eq!(text(kept(&folder, sound, |_| said(" Back"))?), " Back");
+    assert_eq!(kept(&folder, sound, |_| Ok(said("Back")))?, said("Back"));
+
+    // A wrong folder is noticed before listening.
+    let file = dir.path().join("file");
+    std::fs::write(&file, "")?;
+    let mut listened = false;
+    let failed = kept(&file, vec![], |_| {
+        listened = true;
+        Ok(vec![])
+    });
+    assert!(failed.is_err() && !listened);
     Ok(())
 }
 

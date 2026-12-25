@@ -79,7 +79,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, 
         .block_on(video::samples(path.into(), stream))
         .and_then(|audio| {
             let listen = |audio| {
-                let words = listen(models.as_ref(), threads as i32, audio);
+                let words = listen(models.as_ref(), threads as i32, audio).map(phrases);
                 words.map_err(|error| format!("Cannot recognize the speech ({error})."))
             };
             #[cfg(debug_assertions)]
@@ -87,53 +87,57 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<ExitCode, 
                 return kept(folder.as_ref(), audio, listen);
             }
             listen(audio)
-        })
-        .map(phrases);
+        });
     serde_json::to_writer(std::io::stdout(), &phrases)?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Tests of the app use the same few films in one new library after another. In a development
-/// build, `REELIGN_SPEECH` names a folder that keeps the words of each sound between libraries.
+/// build, `REELIGN_SPEECH` names a folder that keeps the phrases of each sound between libraries.
+/// It doesn't keep words, because their times can change in the last digit on the way through JSON,
+/// and that can split them into other phrases.
 #[cfg(any(test, debug_assertions))]
 fn kept(
     folder: &Path,
     audio: Vec<f32>,
-    listen: impl FnOnce(Vec<f32>) -> Result<Vec<Vec<Word>>, String>,
-) -> Result<Vec<Vec<Word>>, String> {
+    listen: impl FnOnce(Vec<f32>) -> Result<Vec<Phrase>, String>,
+) -> Result<Vec<Phrase>, String> {
     use sha2::{Digest, Sha256};
 
     let mut hash = Sha256::new();
-    // Everything that decides the words, so that a change to any of it listens again.
+    // Everything that decides the phrases, so that a change to any of it listens again.
     hash.update(include_str!("speech.rs"));
     hash.update(include_str!("../voice.rs"));
+    hash.update(voice::MODEL);
+    hash.update(include_str!("../../Cargo.toml"));
     hash.update(include_str!("../../../../Cargo.lock"));
     for source in model::sources() {
         hash.update(source.sha256);
     }
-    for samples in audio.chunks(RATE) {
-        let bytes: Vec<_> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-        hash.update(bytes);
+    for sample in &audio {
+        hash.update(sample.to_le_bytes());
     }
     let name: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
     let path = folder.join(name + ".json");
-    if let Some(words) = (std::fs::read(&path).ok()).and_then(|w| serde_json::from_slice(&w).ok()) {
-        return Ok(words);
+    if let Some(kept) = (std::fs::read(&path).ok()).and_then(|k| serde_json::from_slice(&k).ok()) {
+        return Ok(kept);
     }
-    let words = listen(audio)?;
+    let failed = |error| format!("Cannot write to REELIGN_SPEECH ({error}).");
+    // Notice a wrong folder before listening for minutes.
+    std::fs::create_dir_all(folder).map_err(failed)?;
+    let phrases = listen(audio)?;
     let save = || {
-        std::fs::create_dir_all(folder)?;
         // Several films can finish at once, and nobody may read half a file.
         let file = tempfile::NamedTempFile::new_in(folder)?;
-        serde_json::to_writer(&file, &words)?;
+        serde_json::to_writer(&file, &phrases)?;
         file.persist(&path).map_err(|error| error.error)
     };
-    save().map_err(|error| format!("Cannot write to REELIGN_SPEECH ({error})."))?;
-    Ok(words)
+    save().map_err(failed)?;
+    Ok(phrases)
 }
 
 /// A recognized word with its start and end in seconds.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 struct Word {
     start: f64,
     end: f64,

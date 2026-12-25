@@ -181,7 +181,7 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 To click through the app, use the development build, `target/debug/reelign`. The slow parts, speech recognition and the comparison of times, are optimized in it too. It has two settings for tests that a release build doesn't have:
 
 - `REELIGN_OPENAI_URL=http://127.0.0.1:PORT` sends the questions of AI timing to a stand-in on this computer.
-- `REELIGN_SPEECH=FOLDER` keeps recognized speech in that folder. Another test library with the same films then gets the words at once instead of after minutes. Any change to the recognition, its model or `Cargo.lock` listens again. Leave it unset to test recognition itself, pausing or quitting, and for one short run in every final app check.
+- `REELIGN_SPEECH=FOLDER` keeps recognized speech in that folder. Another test library with the same films then has it within seconds instead of minutes. After any change to the recognition, its models or its dependencies, the app listens again. Leave it unset when you test recognition itself, pausing or quitting, and for one short film in every final app check.
 
 The optional [AI timing trial](crates/reelign-app/src/ai/trial.rs) runs speech recognition, matching and placement on real films and compares the result with times found independently. It needs the speech model, an OpenAI key and your own films. Its first lines describe the folder.
 
