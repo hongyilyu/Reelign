@@ -162,11 +162,13 @@ AI timing only moves lines. It never changes, translates or adds text. It accept
 
 ### Development checks
 
+In a new checkout, run `dev/warm-build` first. The first run on a computer compiles the dependencies and keeps them in `~/.cache/reelign-builds`. After that, every other checkout gets a copy within seconds and compiles only Reelign itself. It needs a new store after a change to `Cargo.lock` or the Rust version, and removes stores that nobody used for two weeks.
+
 The [speech tests](crates/reelign-align/tests/speech.rs) cover delays, speeds, cuts, silence and dialogue that repeats. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video in a temporary folder, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. The same command tests styled embedded tracks and retries against local service doubles with temporary video and catalog files.
 
 ```sh
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored --nocapture --skip ai::trial
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib -- --ignored --nocapture --skip ai::trial
 ```
 
 The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/accuracy.rs). Independent editions still need separate evaluation.
@@ -182,7 +184,7 @@ The optional [AI timing trial](crates/reelign-app/src/ai/trial.rs) runs speech r
 
 ```sh
 cargo build --locked --release -p reelign-ui
-REELIGN_TRIAL=/path/to/trial REELIGN_BIN="$PWD/target/release/reelign" cargo test --locked --release -p reelign-app --lib ai::trial -- --ignored --nocapture
+REELIGN_TRIAL=/path/to/trial REELIGN_BIN="$PWD/target/release/reelign" cargo test --locked --release -p reelign-app -p reelign-ui --lib ai::trial -- --ignored --nocapture
 ```
 
 To compare the five synthetic subtitle-only tracks with [FFsubsync](https://github.com/smacke/ffsubsync) and [ALASS](https://github.com/kaegi/alass), install `ffsubsync` and `alass-cli` on your PATH and run the optional test below. The [benchmark](crates/reelign-app/tests/baselines.rs) uses temporary SRT files and reports median, 95th-percentile and maximum error across all 144 entry boundaries per track. Neither tool is needed to run Reelign.
@@ -195,8 +197,8 @@ The [Linux source tests](crates/reelign-app/src/services/tests/library.rs) use t
 
 ```sh
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib interrupted_worker -- --ignored
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib supervised_worker -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib interrupted_worker -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib supervised_worker -- --ignored
 ```
 
 The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed. This manual command defaults to one check. Add `--concurrency COUNT` to specify a different count.
