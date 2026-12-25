@@ -1,4 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-<rect x="104" y="104" width="816" height="816" rx="184" fill="#232824" stroke="#3b423d" stroke-width="8"/>
-<path d="M430 300 L430 548 L642 424 Z" fill="#b9c0bb" stroke="#b9c0bb" stroke-width="56" stroke-linejoin="round"/><rect x="292" y="668" width="440" height="48" rx="24" fill="#f7f8f6"/><rect x="382" y="752" width="260" height="48" rx="24" fill="#f7f8f6"/>
+  <!-- A cut film frame. The faint subtitle starts too early, the blue one starts at the cut. -->
+  <rect x="104" y="104" width="816" height="816" rx="184" fill="#232824" stroke="#3b423d" stroke-width="8"/>
+  <g fill="#8b968f">
+    <rect x="208" y="146" width="86" height="54" rx="17"/>
+    <rect x="382" y="146" width="86" height="54" rx="17"/>
+    <rect x="556" y="146" width="86" height="54" rx="17"/>
+    <rect x="730" y="146" width="86" height="54" rx="17"/>
+    <rect x="208" y="824" width="86" height="54" rx="17"/>
+    <rect x="382" y="824" width="86" height="54" rx="17"/>
+    <rect x="556" y="824" width="86" height="54" rx="17"/>
+    <rect x="730" y="824" width="86" height="54" rx="17"/>
+  </g>
+  <path d="M547 248H832A44 44 0 0 1 876 292V732A44 44 0 0 1 832 776H357Z" fill="#eef1ef"/>
+  <path d="M192 248H547L357 776H192A44 44 0 0 1 148 732V292A44 44 0 0 1 192 248Z" fill="#4a564e"/>
+  <rect x="271" y="506" width="382" height="84" rx="42" fill="#939e97"/>
+  <path d="M415 608H774A42 42 0 0 1 774 692H385Z" fill="#2f6fb3"/>
+  <path d="M515.4 247H579.4L388.6 777H324.6Z" fill="#232824"/>
 </svg>
