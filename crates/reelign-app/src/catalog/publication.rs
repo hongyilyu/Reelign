@@ -8,7 +8,7 @@ mod refresh;
 pub(super) use proposal::read_checked;
 pub(super) use refresh::{Plex, configured};
 mod source;
-pub(super) use files::{STALE, sha256};
+pub(super) use files::{STALE, Videos, sha256};
 pub(crate) use source::Provenance;
 #[cfg(test)]
 mod tests;
@@ -601,6 +601,7 @@ pub(super) async fn note_names(
     root: PathBuf,
     video: PathBuf,
     mut results: Vec<super::Outcome>,
+    videos: &mut Videos,
 ) -> Result<Vec<super::Outcome>, Error> {
     let mut own = vec![];
     for row in db::query!(
@@ -612,6 +613,7 @@ pub(super) async fn note_names(
     {
         own.push(path(row.try_get("destination")?));
     }
+    let mut listed = std::mem::take(videos);
     let noted = tokio::task::spawn_blocking(move || {
         let closed = video.parent().is_none_or(files::closed);
         for result in &mut results {
@@ -619,17 +621,20 @@ pub(super) async fn note_names(
                 closed
                     // Undo frees the name of an own copy. Until then the catalog knows about it.
                     || files::exists(&path) && !own.contains(&path)
-                    || files::check_video_name(&root, &video, &path).is_err()
+                    || listed.check(&root, &video, &path).is_err()
             };
             result.taken = result.target.copy_paths(&video).map(taken);
         }
-        results
+        (results, listed)
     });
-    Ok(noted.await.map_err(io::Error::other)?)
+    let (results, listed) = noted.await.map_err(io::Error::other)?;
+    *videos = listed;
+    Ok(results)
 }
 
 /// A promised name can be gone by the time of a scan. A second video may claim it now.
 pub(super) async fn refresh_names(root_id: i64, root: &Path) -> Result<(), Error> {
+    let mut videos = Videos::default();
     for row in db::query!(
         "SELECT id, path, generation, results FROM editions
         WHERE root_id = {root_id} AND unavailable = 0 AND state = 'done'
@@ -641,9 +646,13 @@ pub(super) async fn refresh_names(root_id: i64, root: &Path) -> Result<(), Error
     {
         let (id, generation) = (row.try_get("id")?, row.try_get::<i64>("generation")?);
         let video = path(row.try_get("path")?);
-        let results = serde_json::from_str(&row.try_get::<String>("results")?)?;
-        let results = note_names(id, root.to_owned(), video, results).await?;
+        let stored = row.try_get::<String>("results")?;
+        let results = serde_json::from_str(&stored)?;
+        let results = note_names(id, root.to_owned(), video, results, &mut videos).await?;
         let results = serde_json::to_string(&results)?;
+        if results == stored {
+            continue;
+        }
         // A check that began meanwhile has another generation.
         db::query!(
             "UPDATE editions SET results = {results}

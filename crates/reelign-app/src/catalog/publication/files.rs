@@ -1,11 +1,12 @@
 //! Pin the directory while writing. A digest alone cannot establish ownership.
 
 use std::{
+    collections::{HashMap, hash_map::Entry},
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use rustix::fs::{
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{Preview, Record, inputs};
-use crate::comparison::FILE_LIMIT;
+use crate::{catalog::scan::is_video, comparison::FILE_LIMIT, discovery::Name};
 
 pub(in crate::catalog) const STALE: &str = "The files changed since the last check. Look for new videos in Settings, then check this title again.";
 pub(super) const CHANGED: &str =
@@ -221,12 +222,62 @@ fn mount_id(dir: &File) -> io::Result<u64> {
     Ok(statx(dir, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?.stx_mnt_id)
 }
 
+/// The videos in a folder, read one by one.
+fn videos(folder: &Path) -> io::Result<impl Iterator<Item = io::Result<(PathBuf, Name)>>> {
+    Ok(fs::read_dir(folder)?.filter_map(|entry| match entry {
+        Ok(entry) => {
+            let path = entry.path();
+            is_video(&path).then(|| Ok((path.clone(), Name::parse(&path))))
+        }
+        Err(error) => Some(Err(error)),
+    }))
+}
+
+/// Whether another video could claim the name of a subtitle. Reads the folders as they are now.
 pub(super) fn check_video_name(
     root: &Path,
     video: &Path,
     output: &Path,
 ) -> Result<(), crate::Error> {
-    use crate::discovery::{Name, subtitle_folder};
+    check_name(root, video, output, |folder, claims| {
+        for found in videos(folder)? {
+            if claims(&found?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// The videos of each folder listed so far, for notes about many titles in a row.
+#[derive(Default)]
+pub(in crate::catalog) struct Videos(HashMap<PathBuf, Vec<(PathBuf, Name)>>);
+
+impl Videos {
+    /// Like `check_video_name`, but reads each folder only once. A failed read is not kept.
+    pub(super) fn check(
+        &mut self,
+        root: &Path,
+        video: &Path,
+        output: &Path,
+    ) -> Result<(), crate::Error> {
+        check_name(root, video, output, |folder, claims| {
+            let listed = match self.0.entry(folder.to_owned()) {
+                Entry::Occupied(listed) => listed.into_mut(),
+                Entry::Vacant(new) => new.insert(videos(folder)?.collect::<io::Result<_>>()?),
+            };
+            Ok(listed.iter().any(claims))
+        })
+    }
+}
+
+fn check_name(
+    root: &Path,
+    video: &Path,
+    output: &Path,
+    mut claimed: impl FnMut(&Path, &dyn Fn(&(PathBuf, Name)) -> bool) -> io::Result<bool>,
+) -> Result<(), crate::Error> {
+    use crate::discovery::subtitle_folder;
     let parent = video
         .parent()
         .ok_or(crate::Error::Invalid("Missing video folder."))?;
@@ -240,6 +291,9 @@ pub(super) fn check_video_name(
         .parent()
         .filter(|dir| subtitle_folder(destination) && *dir != parent);
     let other = (destination != parent).then_some(destination);
+    let claims = |(path, name): &(PathBuf, Name)| {
+        path != video && name.could_claim(&video_name, &output_name)
+    };
     for folder in std::iter::once(parent).chain(other).chain(above) {
         if !folder.starts_with(root) {
             return Err(io::Error::new(
@@ -248,18 +302,12 @@ pub(super) fn check_video_name(
             )
             .into());
         }
-        for entry in fs::read_dir(folder)? {
-            let path = entry?.path();
-            if path == video || !crate::catalog::scan::is_video(&path) {
-                continue;
-            }
-            if Name::parse(&path).could_claim(&video_name, &output_name) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "Another video can use this subtitle name.",
-                )
-                .into());
-            }
+        if claimed(folder, &claims)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Another video can use this subtitle name.",
+            )
+            .into());
         }
     }
     Ok(())
