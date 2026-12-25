@@ -295,10 +295,11 @@ class Window:
         data = (32, [delete, X.CurrentTime, 0, 0, 0])
         self.window.send_event(event.ClientMessage(window=self.window, client_type=protocols, data=data))
         self.display.sync()
-        with contextlib.suppress(subprocess.TimeoutExpired):
+        try:
             self.app.wait(15)
-            self.close()
-        return "error: The window is still open after 15 seconds."
+        except subprocess.TimeoutExpired:
+            return "error: The window is still open after 15 seconds."
+        self.close()
 
     def kill(self):
         self.app.kill()
@@ -351,14 +352,14 @@ def working(run, goal):
     return bool(query(run, f"{wanted} AND state = 'done' AND (ai = 'running' OR {waiting})"))
 
 
-def until(run, goal, minutes="10"):
+def until(run, goal="", minutes="10"):
     if goal not in ("checked", "done"):
         sys.exit("Say: until checked, or: until done")
     start, worked, late = time.monotonic(), False, False
     # A click may not have reached the catalog yet, so look for a second before believing that there is no work.
     while (busy := working(run, goal)) or not worked and time.monotonic() - start < 1:
         worked = worked or busy
-        if not (run / "socket").exists():
+        if not is_open(run):
             sys.exit(f"The app has ended. See {run / 'app.log'}")
         if late := time.monotonic() - start > float(minutes) * 60:
             break
@@ -409,13 +410,20 @@ def connect(run):
     return link
 
 
+def is_open(run):
+    """Whether the driver answers. One that was killed leaves its socket behind."""
+    with contextlib.suppress(OSError), connect(run):
+        return True
+    return False
+
+
 def ask(run, *command):
     try:
         with connect(run) as link:
             link.sendall(json.dumps(command).encode() + b"\n")
             return link.makefile().read()
     except socket.timeout:
-        sys.exit(f"No answer within {PATIENCE} seconds. To give up on this window: pkill -f 'serve {run}'")
+        sys.exit(f"No answer within {PATIENCE} seconds. To give up on this window: pkill -f '[s]erve {run} '")
     except OSError:
         sys.exit(f"{run.name} is not open. If it was, {run / 'app.log'} may say why it ended.")
 
@@ -437,7 +445,7 @@ def start(args):
     if not re.fullmatch(r"[\w-]+", options.name):
         sys.exit("A name can only have letters, digits, - and _.")
     run = RUNS / options.name
-    with contextlib.suppress(OSError), connect(run):
+    if is_open(run):
         sys.exit(f"{options.name} is already open.")
     new = not (run / "media").exists()
     if new and not (options.media and options.media.is_dir()):
@@ -448,8 +456,8 @@ def start(args):
         subprocess.run(["cp", "-rLT", "--reflink=auto", options.media, run / "copy"], check=True)
         (run / "copy").rename(run / "media")
 
-    ready, log = run / "socket", run / "app.log"
-    ready.unlink(missing_ok=True)
+    log = run / "app.log"
+    (run / "socket").unlink(missing_ok=True)
     choices = json.dumps([options.size, options.languages, options.checks])
     command = [sys.executable, __file__, "serve", run, options.exe, choices]
     with open(log, "ab") as out:
@@ -457,7 +465,7 @@ def start(args):
             command, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True
         )
     end = time.monotonic() + 3 * PATIENCE  # Opening takes several steps, and a busy computer is slow at each.
-    while not ready.exists():
+    while not is_open(run):
         late = time.monotonic() > end
         if late:
             server.terminate()
@@ -467,7 +475,7 @@ def start(args):
             end_of_log = log.read_text(errors="replace")[-1000:]
             sys.exit(f"The app did not open{within}. The end of {log}:\n{end_of_log}")
         time.sleep(0.03)
-    print(f"{options.name} is open.")
+    print(f"{options.name} is open" + ("." if new else " again, with the videos and settings it had."))
 
 
 def main():
