@@ -273,6 +273,12 @@ fn respond(reply: oneshot::Sender<Snapshot>, result: Snapshot, wake: &Notify) {
     let _ = reply.send(result);
 }
 
+// No film starts while checks run. Anything else a refresh would tell AI timing
+// can wait for its own look every 5 seconds.
+fn wakes_ai(refresh: bool, result: &Snapshot) -> bool {
+    !(refresh && result.as_ref().is_ok_and(|catalog| catalog.checking))
+}
+
 // Serialize folder changes across processes without holding a database
 // transaction during directory traversal.
 async fn update_folders(lock: Arc<Mutex<PathBuf>>, command: Command) -> Snapshot {
@@ -364,9 +370,12 @@ impl Backend {
                         });
                     }
                     Request::Execute(command, reply) => {
+                        let refresh = matches!(command, Command::List);
                         let result = app.scope(async || catalog::execute(command).await).await;
+                        if wakes_ai(refresh, &result) {
+                            ai_wake.notify_one();
+                        }
                         respond(reply, result, &wake);
-                        ai_wake.notify_one();
                     }
                     Request::Inspect(id, reply) => {
                         let result = app.scope(async || catalog::inspect(id).await).await;
@@ -518,6 +527,21 @@ mod tests {
         backend.send(Command::Forget(catalog.roots[0].id))?;
         assert_eq!(fs::read(original)?, b"original");
         Ok(())
+    }
+
+    #[test]
+    fn a_refresh_leaves_ai_timing_alone_only_while_checks_run() {
+        let wakes = |refresh, checking| {
+            let catalog = Catalog {
+                checking,
+                ..Catalog::default()
+            };
+            wakes_ai(refresh, &Ok(catalog))
+        };
+        assert!(!wakes(true, true));
+        assert!(wakes(true, false));
+        // Turning AI timing on.
+        assert!(wakes(false, true));
     }
 
     #[test]
