@@ -661,7 +661,7 @@ pub(super) async fn release_deleted(root: i64) -> Result<(), Error> {
     for row in db::query!(
         "SELECT p.id, p.destination FROM publications p JOIN editions e ON e.id = p.edition_id
         WHERE e.root_id = {root} AND e.unavailable = 0 AND p.state = 'saved'
-        AND NOT EXISTS (SELECT 1 FROM publications w WHERE w.previous = p.id AND w.state = 'writing')"
+        AND p.id NOT IN (SELECT previous FROM publications WHERE state = 'writing' AND previous IS NOT NULL)"
     )
     .select()
     .await?
