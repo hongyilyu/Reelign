@@ -297,7 +297,15 @@ async fn rebuilding_the_queue_is_idempotent_and_crashes_are_scoped() -> Result<(
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let first = queue_pair(media.path()).await?;
+        // Without a claim, nothing may try to update the titles. Even an update that finds none
+        // holds the write lock while it looks. With this trigger, each one fails.
+        db::query!(
+            "CREATE TRIGGER no_update BEFORE UPDATE ON editions BEGIN SELECT * FROM nowhere; END"
+        )
+        .statement()
+        .await?;
         prepare_worker(None).await?;
+        db::query!("DROP TRIGGER no_update").statement().await?;
         db::query!("UPDATE editions SET state = 'checking' WHERE id = {first}")
             .update()
             .await?;

@@ -543,6 +543,33 @@ async fn a_film_that_ended_without_a_result_waits_again_and_the_others_go_on() -
 }
 
 #[tokio::test]
+async fn a_film_paused_while_others_are_put_back_stays_paused() -> Test {
+    let service = Service::start(|_, body| honest(body)).await?;
+    let mut library = Library::new(&service).await?;
+    let first = library.film("Harbor", 3_000).await?;
+    let second = library.film("Moon", 3_000).await?;
+    let app = library.app.clone();
+    app.scope(async || {
+        db::query!("UPDATE editions SET ai = 'running'")
+            .update()
+            .await?;
+        // The pause comes after the look for ended films, between the two updates.
+        db::query!(
+            "CREATE TRIGGER pause AFTER UPDATE OF ai ON editions WHEN NEW.ai = 'waiting'
+            BEGIN UPDATE editions SET ai = 'paused' WHERE ai = 'running'; END"
+        )
+        .statement()
+        .await?;
+        library.films.put_back().await
+    })
+    .await?;
+    let catalog = library.send(Command::List).await?;
+    assert_eq!(edition(&catalog, first).ai, Some(AiTiming::Waiting));
+    assert_eq!(edition(&catalog, second).ai, Some(AiTiming::Paused));
+    Ok(())
+}
+
+#[tokio::test]
 async fn pausing_or_turning_it_off_drops_the_work_and_keeps_the_place() -> Test {
     let service = Service::start(|_, body| stalled(body)).await?;
     let mut library = Library::new(&service).await?;
@@ -719,6 +746,34 @@ async fn films_on_a_missing_drive_keep_their_place() -> Test {
     fs::rename(&elsewhere, &video)?;
     let catalog = library.finish().await?;
     assert_eq!(verdict(&catalog, id), Verdict::Fix(Change::Matched));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_result_that_comes_after_a_scan_missed_the_video_is_not_stored() -> Test {
+    let service = Service::start(|_, body| honest(body)).await?;
+    let library = Library::new(&service).await?;
+    let id = library.film("Harbor", 3_000).await?;
+    let video = library.media.path().join("Harbor.mkv");
+    let revision = Revision::capture(library.media.path(), &video, &inputs::current(&video)?)?;
+    let scan = async || {
+        db::query!(
+            "UPDATE editions SET ai = 'running', unavailable = 1, revision = NULL WHERE id = {id}"
+        )
+        .update()
+        .await?;
+        execute(Command::List).await
+    };
+    let missed = library.app.scope(scan).await?;
+    let film = Film {
+        id,
+        generation: edition(&missed, id).generation,
+        video,
+        targets: vec![],
+    };
+    let late = async || store(&film, &[], b"[]", &revision, None).await;
+    assert!(library.app.scope(late).await.is_ok());
+    assert_eq!(library.send(Command::List).await?, missed);
     Ok(())
 }
 
