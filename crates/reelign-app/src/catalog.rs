@@ -14,9 +14,10 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     sync::atomic::Ordering,
+    time::Duration,
 };
 
-use laravel::db;
+use laravel::{Application, db};
 use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
@@ -120,11 +121,26 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             reconcile(root.path).await?;
         }
         Command::Forget(id) => {
+            // Deleting a title reads all of it, and others wait for that. So read it before.
+            db::query!(
+                "SELECT max(previews), max(source_retry), max(speech) FROM editions
+                WHERE root_id = {id}"
+            )
+            .select()
+            .await?;
             db::query!("DELETE FROM library_roots WHERE id = {id}")
                 .delete()
                 .await?;
         }
         Command::RemoveUnavailable(ids) => {
+            let titles = serde_json::to_string(&ids)?;
+            // As above.
+            db::query!(
+                "SELECT max(previews), max(source_retry), max(speech) FROM editions
+                WHERE id IN (SELECT value FROM json_each({titles}))"
+            )
+            .select()
+            .await?;
             let mut tx = db::begin().await?;
             for id in ids {
                 db::query!(
@@ -297,6 +313,53 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
         Command::StartAi => ai::start().await?,
     }
     snapshot().await
+}
+
+/// Give back the space of removed titles, also of those that an earlier run of the app left.
+pub(crate) async fn clear_removed(app: Application) {
+    loop {
+        if let Err(error) = app.scope(delete_removed).await {
+            eprintln!("Cannot delete what was heard in removed titles: {error}");
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// To delete a row, SQLite reads all of it. For what was heard in a large folder, a slow disk needs
+/// much longer than the 5 seconds that others wait for a write to end. So the titles go first, and
+/// this follows here, a few titles at a time and read before the write. More titles can go in
+/// between, so the write keeps to the list that was read.
+pub(super) async fn delete_removed() -> laravel::Result<()> {
+    while let Some(titles) = db::query!(
+        "SELECT json_group_array(id) FROM (SELECT id FROM removed_titles LIMIT 100)
+        HAVING count(*) > 0"
+    )
+    .scalar::<String>()
+    .await?
+    {
+        db::query!(
+            "SELECT max(film) FROM heard
+            WHERE edition_id IN (SELECT value FROM json_each({titles}))"
+        )
+        .select()
+        .await?;
+        let mut tx = db::begin().await?;
+        db::query!(
+            tx,
+            "DELETE FROM heard
+            WHERE edition_id IN (SELECT value FROM json_each({titles}))"
+        )
+        .delete()
+        .await?;
+        db::query!(
+            tx,
+            "DELETE FROM removed_titles WHERE id IN (SELECT value FROM json_each({titles}))"
+        )
+        .delete()
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 // Keep going after a failure. Every job is an independent file operation, and

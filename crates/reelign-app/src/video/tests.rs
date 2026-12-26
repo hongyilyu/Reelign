@@ -205,6 +205,7 @@ fn embedded_mov_text_and_webvtt_keep_milliseconds_and_line_breaks()
         );
         let video = rt.block_on(backend.open_video(root.join(file)))?;
         assert_eq!(video.found_count(), 1);
+        assert_eq!(video.sound_ms(), Some(2000));
         let batch = rt.block_on(backend.sync_video(video, vec![]))?;
         let [track] = batch.candidates.as_slice() else {
             panic!("expected one embedded {codec} track")

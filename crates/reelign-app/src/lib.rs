@@ -351,6 +351,7 @@ impl Backend {
                     worker_lock,
                     wake.clone(),
                 ));
+                tokio::spawn(catalog::clear_removed(app.clone()));
             }
             while let Some(request) = inbox.recv().await {
                 match request {

@@ -27,7 +27,7 @@ use crate::{
 };
 mod heard;
 pub(super) mod subtitles;
-pub(super) use heard::{Heard, LastHeard};
+pub(super) use heard::{Heard, LastHeard, Memory};
 
 /// A local video and the audio stream to use as its timing source.
 #[derive(Clone, Debug)]
@@ -78,6 +78,19 @@ impl Video {
         self.tracks[self.selected].index
     }
 
+    /// How long the selected stream is, as far as the container tells. The whole file can be much
+    /// longer, for example if its subtitles belong to a longer version.
+    fn sound_ms(&self) -> Option<i64> {
+        let stream = &self.tracks[self.selected];
+        // If FFprobe does not know the length of a stream, it can name the length of the file.
+        let length = stream.tags.duration.as_ref().or(stream.duration.as_ref());
+        // Seconds, or hours, minutes and seconds.
+        let seconds = length?
+            .split(':')
+            .try_fold(0., |sum, part| Some(sum * 60. + part.parse::<f64>().ok()?));
+        seconds.map(|seconds: f64| (seconds * 1000.) as i64)
+    }
+
     /// Whether the user can switch between different streams.
     pub fn multiple_tracks(&self) -> bool {
         self.tracks.len() > 1
@@ -108,6 +121,7 @@ struct Stream {
     index: u32,
     codec_type: String,
     codec_name: Option<String>,
+    duration: Option<String>,
     #[serde(default)]
     tags: Tags,
     #[serde(default)]
@@ -118,6 +132,9 @@ struct Stream {
 struct Tags {
     language: Option<String>,
     title: Option<String>,
+    /// Matroska tells the length of a stream here, if at all.
+    #[serde(rename = "DURATION")]
+    duration: Option<String>,
 }
 
 impl Tags {
@@ -160,7 +177,7 @@ impl Backend {
         video: Video,
         paths: Vec<PathBuf>,
     ) -> impl Future<Output = Result<Comparison, String>> + use<> {
-        self.background(analyze(video, paths, self.heard.clone()))
+        self.background(analyze(video, paths, Memory::Last(self.heard.clone())))
     }
 
     /// Compare additional local files without repeating network searches.
@@ -248,7 +265,7 @@ impl Backend {
                 Ok(None) => {}
             }
             if batch.candidates.is_empty() {
-                match analyze_if_needed(video, &report, last).await {
+                match analyze_if_needed(video, &report, Memory::Last(last)).await {
                     Ok(analyzed) => batch = analyzed,
                     Err(error) => {
                         batch.analysis_error = Some(error);
@@ -282,16 +299,16 @@ impl Backend {
 pub(crate) async fn analyze_if_needed(
     video: Video,
     search: &crate::services::Report,
-    last: LastHeard,
+    memory: Memory,
 ) -> Result<Comparison, String> {
     if video.found_count() == 0 && !search.downloaded() {
         return Ok(Comparison::empty(video.path));
     }
     let paths = video.nearby().to_vec();
-    analyze(video, paths, last).await
+    analyze(video, paths, memory).await
 }
 
-async fn analyze(video: Video, paths: Vec<PathBuf>, last: LastHeard) -> Result<Comparison, String> {
+async fn analyze(video: Video, paths: Vec<PathBuf>, memory: Memory) -> Result<Comparison, String> {
     let metadata = tokio::fs::metadata(&video.path)
         .await
         .map_err(|err| err.to_string())?;
@@ -299,7 +316,7 @@ async fn analyze(video: Video, paths: Vec<PathBuf>, last: LastHeard) -> Result<C
         return Err("Choose a local video file.".into());
     }
     let id = (metadata.dev(), metadata.ino());
-    let heard = last.hear(&video, &metadata).await?;
+    let heard = memory.hear(&video, &metadata).await?;
     // Blocking tasks cannot be aborted once started. Stop between files.
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
@@ -335,7 +352,7 @@ pub(crate) async fn probe(path: PathBuf, nearby: Vec<PathBuf>) -> Result<Video, 
     let mut cmd = media_command("ffprobe");
     cmd.args([
         "-show_entries",
-        "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default,attached_pic,forced:format=format_name,duration,start_time",
+        "stream=index,codec_type,codec_name,duration:stream_tags=language,title,DURATION:stream_disposition=default,attached_pic,forced:format=format_name,duration,start_time",
         "-of", "json", "-i",
     ]).arg(file);
     let output = timeout(Duration::from_secs(30), cmd.output())

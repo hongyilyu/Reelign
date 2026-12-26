@@ -386,18 +386,28 @@ async fn a_cut_in_generated_dialogue_becomes_a_fix_in_the_library()
         stamp: inputs.stamp,
         video,
     };
-    let report = super::analyze(
-        &CheckEdition {
-            id: 1,
-            generation: 1,
-        },
-        &source,
-        &[Target::English],
-        &super::LibrarySources::load(root),
-        super::CHECK_TIME,
-    )
-    .await?
-    .ok_or("unexpected deferral")?;
+    let app = boot(root.join("catalog")).await.map_err(Error::from)?;
+    let report = app
+        .scope(async || {
+            let library = execute(Command::Add(vec![root.into()])).await?;
+            let mut editions = library.items.iter().flat_map(|item| &item.editions);
+            let edition = editions.find(|edition| edition.path == source.video);
+            let id = edition.ok_or("missing edition")?.id;
+            let report = super::analyze(
+                &CheckEdition { id, generation: 1 },
+                &source,
+                &[Target::English],
+                &super::LibrarySources::load(root),
+                super::CHECK_TIME,
+            )
+            .await?;
+            // The next check does not have to listen again.
+            let heard = db::query!("SELECT edition_id FROM heard").scalar::<i64>();
+            assert_eq!(heard.await.map_err(Error::from)?, Some(id));
+            Ok::<_, Box<dyn std::error::Error>>(report)
+        })
+        .await?
+        .ok_or("unexpected deferral")?;
     let evidence = report.evidence?;
     let results = &evidence.results;
     assert_eq!(results[0].verdict, Verdict::Fix(crate::Change::Matched));
@@ -946,6 +956,62 @@ async fn waiting_longer_than_the_active_budget_still_allows_comparison()
         sent?;
         assert!(report?.is_some());
         Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn more_checks_than_connections_do_not_block_each_other() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let film = data.path().join("film.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(["-f", "lavfi", "-i", "color=s=16x16:r=1:d=2"])
+        .args(["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=2"])
+        .args(["-c:v", "mpeg4", "-c:a", "aac"])
+        .arg(&film)
+        .status()?;
+    assert!(status.success());
+    for episode in 10..26 {
+        let file = |end| media.path().join(format!("Harbor.S01E{episode}.{end}"));
+        fs::copy(&film, file("mp4"))?;
+        let line = "1\n00:00:00,500 --> 00:00:01,500\nHello\n";
+        fs::write(file("en.srt"), line)?;
+    }
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let added = execute(Command::Add(vec![media.path().into()])).await?;
+        let editions = added.items.iter().map(|item| item.editions[0].id);
+        execute(Command::Check {
+            editions: editions.collect(),
+            recheck: false,
+        })
+        .await?;
+        // On a slow disk, storing takes longer than the pause between two looks for a cancellation.
+        db::query!(
+            "CREATE TRIGGER slow BEFORE INSERT ON heard BEGIN SELECT count(*) FROM (
+                WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1000000)
+                SELECT x FROM n); END"
+        )
+        .statement()
+        .await?;
+        let sources = std::sync::Arc::new(super::LibrarySources::load(data.path()));
+        let requests = pending_requests().await?;
+        assert_eq!(requests.len(), 16);
+        let checks: Vec<_> = requests
+            .into_iter()
+            .map(|request| laravel::task::spawn(request.handle(sources.clone().into())))
+            .collect();
+        for check in checks {
+            check.await.map_err(std::io::Error::other)??;
+        }
+        for item in execute(Command::List).await?.items {
+            assert_eq!(item.editions[0].error, None);
+            assert_eq!(item.editions[0].state, EditionState::Checked);
+        }
+        Ok(())
     })
     .await
 }

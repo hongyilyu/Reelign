@@ -16,6 +16,14 @@ pub(crate) struct Embedded {
     pub guides: Vec<Guide>,
 }
 
+impl Embedded {
+    /// The text tracks that were read to the end, by their number in the film.
+    pub fn complete(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        let files = self.files.iter();
+        files.filter_map(|(track, _, text)| Some((*track, text.as_deref().ok()?)))
+    }
+}
+
 impl Stream {
     pub(super) fn text_track(&self) -> bool {
         matches!(

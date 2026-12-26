@@ -330,6 +330,12 @@ async fn a_partial_search_keeps_distinct_languages_even_for_identical_text() -> 
     Ok(())
 }
 
+/// As after an update that listens in another way. Without this, a later check needs no decoder.
+async fn listen_again() -> Result<(), crate::Error> {
+    laravel::db::query!("DELETE FROM heard").delete().await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires REELIGN_BIN pointing at a Linux desktop build plus FFmpeg"]
 async fn a_failed_decode_keeps_finished_searches_for_the_retry() -> Test {
@@ -403,6 +409,7 @@ async fn a_failed_decode_keeps_finished_searches_for_the_retry() -> Test {
             root.join("TV/Show.S02E04.fr.srt"),
             SRT.replace("Here", "Ici"),
         )?;
+        listen_again().await?;
         execute(queue(true)).await?;
         assert!(worker(root)?.env("PATH", &path).status().await?.success());
         let retry = execute(Command::List).await?;
@@ -481,6 +488,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
             let path = std::env::join_paths(std::iter::once(root.to_owned()).chain(
                 std::env::split_paths(&std::env::var_os("PATH").ok_or("missing PATH")?),
             ))?;
+            listen_again().await?;
             let mut stamp = None;
             for decode in [false, true] {
                 execute(queue()).await?;
