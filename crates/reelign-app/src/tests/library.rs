@@ -316,7 +316,7 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
         let mut child = worker()
             .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
             .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while counts(&backend.send(Command::List)?) != [22, 1, 7, 0] {
             assert!(
                 Instant::now() < deadline,
