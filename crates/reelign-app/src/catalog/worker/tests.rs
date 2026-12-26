@@ -4,7 +4,10 @@ use super::{
     CheckEdition, LaunchFailure, LibrarySources, Target, block_claims, block_launch, db,
     pending_requests, prepare_worker, run_pending, summarize,
 };
-use crate::{Command, Doubt, EditionState, Error, Preview, Verdict, boot, catalog::execute};
+use crate::{
+    Command, Doubt, EditionState, Error, Preview, Verdict, boot,
+    catalog::{execute, keep_previews},
+};
 
 mod chinese;
 mod partial;
@@ -416,8 +419,11 @@ async fn boot_invalidates_outdated_evidence_and_keeps_pending_requests() -> Resu
     app.scope(async || {
         let list = execute(Command::Add(vec![media.path().into()])).await?;
         let first = list.items[0].editions[0].id;
-        db::query!("UPDATE editions SET state = CASE WHEN id = {first} THEN 'done' ELSE 'checking' END, audio = 'old', previews = X'5B5D'")
+        db::query!("UPDATE editions SET state = CASE WHEN id = {first} THEN 'done' ELSE 'checking' END, audio = 'old'")
             .update().await?;
+        for item in &list.items {
+            keep_previews(item.editions[0].id, b"[]").await?;
+        }
         db::query!("UPDATE preferences SET check_version = 0").update().await?;
         Ok::<_, Error>(())
     }).await?;
@@ -670,7 +676,8 @@ async fn version_two_previews_remain_inspectable_with_the_share_offline() -> Res
     let id = app.scope(async || {
         let id = queue_pair(media.path()).await?;
         let previous = serde_json::to_vec(&[&preview])?;
-        db::query!("UPDATE editions SET state = 'done', previews = {previous}, audio = 'first', results = '[]' WHERE id = {id}").update().await?;
+        db::query!("UPDATE editions SET state = 'done', audio = 'first', results = '[]' WHERE id = {id}").update().await?;
+        keep_previews(id, &previous).await?;
         db::query!("UPDATE preferences SET check_version = 2").update().await?;
         Ok::<_,Error>(id)
     }).await?;
@@ -698,10 +705,7 @@ async fn a_preview_with_a_proposal_from_an_older_version_goes() -> Result<(), Er
             format!(r#"[{{"source":"A.srt","detail":"","proposal":{proposal},"cues":[]}}]"#)
         };
         for (proposal, stays) in [(r#""Offset""#, true), (r#"{"Conflict":28}"#, false)] {
-            let previews = old(proposal).into_bytes();
-            db::query!("UPDATE editions SET previews = {previews} WHERE id = {id}")
-                .update()
-                .await?;
+            keep_previews(id, old(proposal).as_bytes()).await?;
             db::query!("UPDATE preferences SET check_version = 11")
                 .update()
                 .await?;
@@ -710,6 +714,35 @@ async fn a_preview_with_a_proposal_from_an_older_version_goes() -> Result<(), Er
             let list = execute(Command::List).await?;
             assert_eq!(list.items[0].editions[0].has_preview, stays);
         }
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_stored_search_counts_until_a_single_search_or_an_update() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let id = queue_pair(media.path()).await?;
+        let counts = async || {
+            db::query!("SELECT has_source_retry FROM editions WHERE id = {id}")
+                .scalar::<i64>()
+                .await
+        };
+        for (request, stays) in [(None, 1), (Some("{}"), 0)] {
+            db::query!("UPDATE editions SET state = 'blocked', search_request = {request}, has_source_retry = 1 WHERE id = {id}")
+                .update()
+                .await?;
+            let editions = vec![id];
+            execute(Command::Check { editions, recheck: true }).await?;
+            assert_eq!(counts().await?, Some(stays));
+        }
+        db::query!("UPDATE editions SET has_source_retry = 1").update().await?;
+        db::query!("UPDATE preferences SET check_version = 1000").update().await?;
+        crate::catalog::refresh_version().await?;
+        assert_eq!(counts().await?, Some(0));
         Ok::<_, Error>(())
     })
     .await

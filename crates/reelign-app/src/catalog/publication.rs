@@ -331,8 +331,9 @@ impl Plan {
             index,
         } = approval;
         let row = db::query!(
-            "SELECT e.path, e.revision, e.previews, e.plex_edition, r.path AS root, d.title, d.season, d.episode
+            "SELECT e.path, e.revision, v.previews, e.plex_edition, r.path AS root, d.title, d.season, d.episode
             FROM current_checks e JOIN editions d ON d.id=e.id JOIN library_roots r ON r.id=e.root_id
+            JOIN evidence v ON v.edition_id=e.id
             WHERE e.id={id} AND e.generation={generation}"
         )
         .select_one()
@@ -755,7 +756,8 @@ async fn install(plan: &Plan, record: &mut Record) -> Result<(), Error> {
         "UPDATE editions SET generation=generation WHERE id={edition}
         AND EXISTS (SELECT 1 FROM current_checks WHERE id={edition}
                     AND generation={generation} AND revision={revision})
-        RETURNING title,season,episode,plex_edition,CASE WHEN {downloaded} THEN previews END AS previews"
+        RETURNING title,season,episode,plex_edition,CASE WHEN {downloaded} THEN
+            (SELECT previews FROM evidence WHERE edition_id=editions.id) END AS previews"
     )
     .update_returning()
     .await?

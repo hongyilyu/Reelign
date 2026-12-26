@@ -9,7 +9,7 @@ use crate::export::time;
 use super::*;
 use crate::{
     Command, EditionState, Line, boot,
-    catalog::{execute, inspect},
+    catalog::{execute, inspect, keep_previews},
 };
 use std::{fs::File, os::unix::fs::PermissionsExt};
 
@@ -94,8 +94,9 @@ impl Fixture {
             revision.download_digest = Some(download_digest(&lookup, &previews, None)?);
         }
         let revision = serde_json::to_string(&revision)?;
-        db::query!("UPDATE editions SET state='done',generation=generation+1,revision={revision},previews={previews} WHERE id={id}")
+        db::query!("UPDATE editions SET state='done',generation=generation+1,revision={revision} WHERE id={id}")
             .update().await?;
+        keep_previews(id, &previews).await?;
         Ok(inspect(id).await?.files)
     }
 

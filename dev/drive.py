@@ -342,7 +342,7 @@ def table(run):
 
 def working(run, goal):
     """Whether anything goes on by itself. Paused, blocked and missing titles wait for the user."""
-    wanted = "SELECT 1 FROM editions WHERE unavailable = 0 AND id NOT IN (SELECT id FROM skipped_editions)"
+    wanted = "SELECT 1 FROM editions WHERE unavailable = 0 AND id NOT IN (SELECT id FROM skipped_titles)"
     if query(run, f"{wanted} AND state IN ('queued', 'checking')"):
         return True
     if goal == "checked" or not uses_ai(run):

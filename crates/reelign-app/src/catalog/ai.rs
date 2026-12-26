@@ -73,7 +73,7 @@ pub(super) async fn next_in_line(results: &[Outcome]) -> laravel::Result<Option<
     }
     let paused = db::query!(
         "SELECT 1 FROM editions WHERE ai = 'paused' AND id IN (SELECT id FROM current_checks)
-        AND id NOT IN (SELECT id FROM skipped_editions) LIMIT 1"
+        AND id NOT IN (SELECT id FROM skipped_titles) LIMIT 1"
     );
     let paused = paused.scalar::<i64>().await?.is_some();
     Ok(Some(if paused { "paused" } else { "waiting" }))
@@ -452,7 +452,7 @@ impl Lane {
             let claim = db::query!(
                 "SELECT 1 FROM current_checks c JOIN editions e ON e.id = c.id
                 WHERE e.id = {id} AND e.generation = {generation} AND e.ai = 'running'
-                AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})"
+                AND NOT EXISTS (SELECT 1 FROM skipped_titles WHERE id = {id})"
             );
             match claim.scalar::<i64>().await {
                 Ok(Some(_)) if ai_films(&self.dir).is_some() => {}
@@ -465,8 +465,9 @@ impl Lane {
     async fn time(&self, film: &Film, at_once: usize) -> Result<(), Trouble> {
         let Film { id, generation, .. } = *film;
         let row = db::query!(
-            "SELECT e.fingerprint, e.title, e.season, e.episode, e.results, e.previews,
+            "SELECT e.fingerprint, e.title, e.season, e.episode, e.results, v.previews,
             e.plex_edition, r.path AS root FROM editions e JOIN library_roots r ON r.id = e.root_id
+            JOIN evidence v ON v.edition_id = e.id
             WHERE e.id = {id} AND e.generation = {generation} AND e.ai = 'running'"
         )
         .select_one()
@@ -655,7 +656,7 @@ async fn store(
     // A new generation keeps an open panel or an old approval from saving unseen times.
     let stored = db::query!(
         tx,
-        "UPDATE editions SET results = {results}, previews = {previews},
+        "UPDATE editions SET results = {results},
         revision = {revision}, generation = generation + 1, ai = {ai}, ai_error = {error}
         WHERE id = {id} AND generation = {generation} AND ai = 'running'
         AND EXISTS (SELECT 1 FROM current_checks WHERE id = {id})"
@@ -663,6 +664,12 @@ async fn store(
     .update()
     .await?;
     if stored == 1 {
+        db::query!(
+            tx,
+            "UPDATE evidence SET previews = {previews} WHERE edition_id = {id}"
+        )
+        .update()
+        .await?;
         db::query!(
             tx,
             "UPDATE left_as_is SET generation = generation + 1

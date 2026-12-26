@@ -349,6 +349,7 @@ impl Backend {
                 (
                     catalog::supervise_ai(app.clone(), Arc::new(lane), ai_wake.clone()),
                     catalog::supervise(app.clone(), exe, worker_lock, wake.clone()),
+                    catalog::clear_removed(app.clone()),
                 )
             });
             while let Some(request) = inbox.recv().await {
@@ -393,9 +394,10 @@ impl Backend {
                 }
                 // The window reads its library first. A slow disk takes many times as long if AI
                 // timing and the worker read it at the same time.
-                if let Some((lane, checks)) = supervisors.take() {
+                if let Some((lane, checks, removed)) = supervisors.take() {
                     tokio::spawn(lane);
                     tokio::spawn(checks);
+                    tokio::spawn(removed);
                 }
             }
         });
@@ -479,6 +481,7 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     mod library;
+    mod migration;
     pub(crate) mod spoken;
 
     use super::*;

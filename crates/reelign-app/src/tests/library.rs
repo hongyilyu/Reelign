@@ -228,6 +228,10 @@ async fn a_rescan_corrects_the_name_of_an_unchanged_file() -> Result<(), Error> 
         // A second show makes it clear that the folder is not the show.
         fs::write(shelf.join("Harbor.S01E01.mkv"), [])?;
         let rescan = async || run(Command::Rescan(alone.roots[0].id)).await.map(any_check);
+        let kept = async || {
+            let searches = db::query!("SELECT 1 FROM editions WHERE has_source_retry");
+            searches.scalar::<i64>().await.map(|row| row.is_some())
+        };
         let named = rescan().await?;
         let valley = &named.items[1];
         assert_eq!((valley.title.as_str(), valley.ambiguous), ("Valley", false));
@@ -240,12 +244,21 @@ async fn a_rescan_corrects_the_name_of_an_unchanged_file() -> Result<(), Error> 
         ] {
             db::query!(
                 "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
-                ambiguous = {ambiguous} WHERE id = {id}"
+                ambiguous = {ambiguous}, has_preview = 1, has_source_retry = 1 WHERE id = {id}"
             )
             .update()
             .await?;
+            // What was found under the old name goes.
             assert_eq!(rescan().await?, named);
+            assert!(!kept().await?);
         }
+        // A new subtitle file says nothing about the last search.
+        db::query!("UPDATE editions SET has_source_retry = 1 WHERE id = {id}")
+            .update()
+            .await?;
+        fs::write(shelf.join("Valley.S01E01.en.srt"), SRT)?;
+        rescan().await?;
+        assert!(kept().await?);
         Ok::<_, Error>(())
     })
     .await
@@ -827,9 +840,10 @@ async fn disconnected_subtitles_and_replacement_videos_keep_evidence_until_remov
                 text: "Stored line".into(),
             }],
         }])?;
-        db::query!("UPDATE editions SET state = 'done', previews = {evidence} WHERE id = {id}")
+        db::query!("UPDATE editions SET state = 'done' WHERE id = {id}")
             .update()
             .await?;
+        catalog::keep_previews(id, &evidence).await?;
         let original = run(Command::List).await?;
         let held = media.path().join("detached");
         fs::rename(&subs, &held)?;
@@ -885,18 +899,20 @@ async fn the_library_is_read_while_another_program_writes() -> Result<(), Error>
     .await
 }
 
-/// These texts are most of the database. Loading them made every refresh of a large library slow.
+/// These texts are most of the database. Loading or writing them made every step below slow in a
+/// large library.
 #[tokio::test]
-async fn the_library_is_read_without_the_texts_of_its_subtitles() -> Result<(), Error> {
+async fn the_library_is_read_and_changed_without_the_texts_of_its_subtitles() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let media = tempfile::tempdir()?;
     fs::write(media.path().join("Film.mp4"), [])?;
     let start = || boot(data.path().into());
     let app = start().await?;
     app.scope(async || {
-        catalog::execute(Command::Add(vec![media.path().into()])).await?;
-        let text = vec![b'x'; 40_000];
-        db::query!("UPDATE editions SET previews = {text}")
+        let library = catalog::execute(Command::Add(vec![media.path().into()])).await?;
+        catalog::keep_previews(library.items[0].editions[0].id, &[b'x'; 40_000]).await?;
+        // The next start is the first after an update that changes the checks.
+        db::query!("UPDATE preferences SET check_version = 1000")
             .update()
             .await?;
         db::query!("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -924,10 +940,136 @@ async fn the_library_is_read_without_the_texts_of_its_subtitles() -> Result<(), 
         let library = catalog::execute(Command::List).await?;
         let film = &library.items[0].editions[0];
         assert!(film.has_preview);
-        catalog::execute(Command::Rescan(film.root_id)).await?;
+        let nothing = Needs {
+            nothing: true,
+            ..Needs::default()
+        };
+        for change in [
+            Command::Rescan(film.root_id),
+            Command::Targets(vec![Target::French]),
+            queue(&library),
+            Command::Cancel,
+            Command::Resume,
+            Command::Need(vec![(film.id, nothing)]),
+        ] {
+            let library = catalog::execute(change).await?;
+            assert!(library.items[0].editions[0].has_preview);
+        }
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn texts_of_removed_titles_are_read_before_they_are_deleted_in_parts() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    for film in 0..151 {
+        fs::write(media.path().join(format!("Film {film}.mp4")), [])?;
+    }
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let library = catalog::execute(Command::Add(vec![media.path().into()])).await?;
+        let mut films: Vec<_> = library.items.iter().map(|i| i.editions[0].id).collect();
+        for &id in &films {
+            catalog::keep_previews(id, b"[]").await?;
+        }
+        db::query!("UPDATE editions SET unavailable = 1")
+            .update()
+            .await?;
+        let kept = films.pop();
+        catalog::execute(Command::RemoveUnavailable(films)).await?;
+        let (step, mut steps) = mpsc::unbounded_channel();
+        db::listen(move |query| {
+            let _ = step.send(match query.sql.split_whitespace().next() {
+                Some("SELECT") if query.sql.contains("evidence") => "read",
+                Some("DELETE") if query.sql.contains("evidence") => "delete",
+                Some("BEGIN") => "lock",
+                Some("COMMIT") => "unlock",
+                _ => return,
+            });
+        });
+        catalog::delete_removed_texts().await?;
+        let taken: Vec<_> = std::iter::from_fn(|| steps.try_recv().ok()).collect();
+        assert_eq!(taken, ["read", "lock", "delete", "unlock"].repeat(2));
+        let left = db::query!("SELECT edition_id FROM evidence").scalar::<i64>();
+        assert_eq!(left.await?, kept);
+        Ok(())
+    })
+    .await
+}
+
+/// The user removes one more folder while the texts of the first one are being deleted.
+#[tokio::test]
+async fn texts_of_titles_removed_in_the_meantime_are_not_deleted_unread() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        for sql in [
+            "INSERT INTO evidence (edition_id) VALUES (1), (2)",
+            "INSERT INTO removed_titles (id) VALUES (2)",
+            "CREATE TRIGGER unread BEFORE DELETE ON removed_titles
+                WHEN OLD.id = 2 AND NOT EXISTS (SELECT 1 FROM evidence WHERE edition_id = 1)
+                BEGIN SELECT RAISE(ABORT, 'Nobody has read the texts of title 1.'); END",
+        ] {
+            db::connection("sqlite")?.query(sql).statement().await?;
+        }
+        let mut removal = db::begin().await?;
+        db::query!(removal, "INSERT INTO removed_titles (id) VALUES (1)")
+            .insert()
+            .await?;
+        let (step, mut read) = mpsc::unbounded_channel();
+        db::listen(move |query| {
+            if query.sql.contains("evidence") {
+                let _ = step.send(());
+            }
+        });
+        let meantime = async {
+            read.recv().await;
+            removal.commit().await
+        };
+        tokio::try_join!(catalog::delete_removed_texts(), meantime)?;
+        let left = db::query!("SELECT edition_id FROM evidence").scalar::<i64>();
+        assert_eq!(left.await?, None);
+        Ok(())
+    })
+    .await
+}
+
+/// The app was closed before it got to them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_deletes_the_texts_that_an_earlier_run_left() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    let texts = async || {
+        app.scope(async || {
+            db::query!("SELECT count(*) FROM evidence")
+                .scalar::<i64>()
+                .await
+        })
+        .await
+    };
+    app.scope(async || {
+        db::query!("INSERT INTO evidence (edition_id) VALUES (7)")
+            .insert()
+            .await?;
+        db::query!("INSERT INTO removed_titles (id) VALUES (7)")
+            .insert()
+            .await
+    })
+    .await?;
+    let backend = Backend::launch(data.path().into(), Some("no-worker".into()))?;
+    backend.execute(Command::List).await?;
+    let started = std::time::Instant::now();
+    while texts().await? != Some(0) {
+        assert!(
+            started.elapsed().as_secs() < 60,
+            "the texts are still there"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::task::block_in_place(|| drop(backend));
+    Ok(())
 }
 
 #[test]

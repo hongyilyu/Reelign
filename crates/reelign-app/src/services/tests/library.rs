@@ -137,11 +137,12 @@ async fn library_retries_only_failed_lookups_across_worker_restarts() -> Test {
         assert_eq!(preview[0].cues[0].original, 100..1200);
         assert_eq!(preview[0].cues[0].text, "<i>Here</i>");
         assert_eq!(inspect(film).await?.files, local);
-        let retry = laravel::db::query!("SELECT source_retry FROM editions WHERE id = {tv}")
-            .scalar::<Vec<u8>>()
-            .await
-            .map_err(crate::Error::from)?
-            .ok_or("retry missing")?;
+        let retry =
+            laravel::db::query!("SELECT source_retry FROM evidence WHERE edition_id = {tv}")
+                .scalar::<Vec<u8>>()
+                .await
+                .map_err(crate::Error::from)?
+                .ok_or("retry missing")?;
         assert!(!String::from_utf8(retry)?.contains("private-test-token"));
         execute(again()).await?;
         assert!(worker(root)?.status().await?.success());
@@ -382,7 +383,7 @@ async fn a_failed_decode_keeps_finished_searches_for_the_retry() -> Test {
         assert_eq!(server.requests().len(), 4);
         let unchecked = laravel::db::query!(
             "SELECT 1 FROM editions WHERE id = {id}
-            AND results IS NULL AND audio IS NULL AND previews IS NULL AND source_retry IS NOT NULL"
+            AND results IS NULL AND audio IS NULL AND NOT has_preview AND has_source_retry"
         )
         .scalar::<i64>()
         .await
@@ -413,6 +414,65 @@ async fn a_failed_decode_keeps_finished_searches_for_the_retry() -> Test {
         assert!(worker(root)?.status().await?.success());
         assert_eq!(inspect(id).await?.files.len(), 2);
         assert_eq!(server.requests().len(), 14);
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires REELIGN_BIN pointing at a Linux desktop build plus FFmpeg"]
+async fn a_check_that_lost_its_claim_leaves_the_stored_texts() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fixture(root).await?;
+    let search = || {
+        let nothing = ok(json!({"MediaContainer":{"size":0}}));
+        [selected(), selected(), response("200 OK", SRT), nothing]
+    };
+    let server = Server::serve(|_| [search(), search(), search()].concat()).await?;
+    let app = boot(root.join("reelign"))
+        .await
+        .map_err(crate::Error::from)?;
+    configure(root, &server.url, true)?;
+    let shim = root.join("ffmpeg");
+    fs::write(&shim, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o700))?;
+    let path = std::env::var_os("PATH").ok_or("missing PATH")?;
+    let broken = std::iter::once(root.to_path_buf()).chain(std::env::split_paths(&path));
+    let broken = std::env::join_paths(broken)?;
+    app.scope(async || {
+        let catalog = execute(Command::Add(vec![root.join("TV")])).await?;
+        let check = || Command::Check {
+            editions: vec![catalog.items[0].editions[0].id],
+            recheck: true,
+        };
+        let stored = async || {
+            laravel::db::query!("SELECT hex(previews) || hex(source_retry) FROM evidence")
+                .scalar::<String>()
+                .await
+                .map_err(crate::Error::from)
+        };
+        execute(check()).await?;
+        assert!(worker(root)?.status().await?.success());
+        let before = stored().await?;
+        assert!(before.is_some());
+        // Nothing a check reports counts any more, as if another request had come first.
+        laravel::db::query!(
+            "CREATE TRIGGER outdated BEFORE UPDATE OF state ON editions
+            WHEN NEW.state IN ('done', 'blocked') BEGIN SELECT RAISE(IGNORE); END"
+        )
+        .statement()
+        .await
+        .map_err(crate::Error::from)?;
+        let more = SRT.replace("Here", "Ici");
+        fs::write(root.join("TV/Show.S02E04.fr.srt"), more)?;
+        execute(check()).await?;
+        // The second one also fails to decode the video.
+        for (path, requests) in [(path, 8), (broken, 12)] {
+            assert!(worker(root)?.env("PATH", path).status().await?.success());
+            assert_eq!(server.requests().len(), requests);
+            assert_eq!(stored().await?, before);
+        }
         Ok::<_, Box<dyn Error>>(())
     })
     .await
@@ -811,6 +871,77 @@ async fn a_new_language_keeps_the_fix_that_was_found_when_no_downloads_are_left(
         let french = &list.items[0].editions[0].results[1];
         assert!(matches!(french.gaps[..], [Gap::Search(_)]));
         assert_eq!(server.requests().len(), 6);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires FFmpeg, Python 3 and eSpeak NG"]
+async fn a_stored_download_is_used_again_until_an_update_changes_the_checks() -> Test {
+    use crate::catalog::{refresh_version, run_pending};
+    let data = tempfile::tempdir()?;
+    let root = data.path();
+    let (media, _) = spoken_episode(root)?;
+    let late = fs::read(root.join("late.srt"))?;
+    let server = Server::serve(|url| {
+        let file = || {
+            let ticket = json!({"link":format!("{url}ticket"), "file_name":"Show.S02E04.en.srt"});
+            [ok(ticket), response("200 OK", &late)]
+        };
+        let [first, again] = [file(), file()];
+        let mut replies = vec![open_hit()];
+        replies.extend(first);
+        replies.extend([open_hit(), open_hit()]);
+        replies.extend(again);
+        replies
+    })
+    .await?;
+    let sources = Arc::new(LibrarySources {
+        automatic: true,
+        sources: Ok(Some(server.sources(json!({"opensubtitles":true}))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    });
+    let app = boot(root.join("reelign"))
+        .await
+        .map_err(crate::Error::from)?;
+    app.scope(async || {
+        let list = execute(Command::Add(vec![media])).await?;
+        let id = list.items[0].editions[0].id;
+        let check = || Command::Check {
+            editions: vec![id],
+            recheck: true,
+        };
+        for (update, requests) in [(false, 3), (false, 4), (true, 7)] {
+            if update {
+                laravel::db::query!("UPDATE preferences SET check_version = 1000")
+                    .update()
+                    .await
+                    .map_err(crate::Error::from)?;
+                refresh_version().await.map_err(crate::Error::from)?;
+            }
+            execute(check()).await?;
+            run_pending(sources.clone()).await?;
+            let list = execute(Command::List).await?;
+            assert!(list.items[0].editions[0].results[0].downloaded);
+            assert_eq!(server.requests().len(), requests);
+            assert!(!inspect(id).await?.speech.is_empty());
+        }
+        // A check that finds nothing leaves nothing to open or to use again.
+        execute(check()).await?;
+        run_pending(Arc::new(LibrarySources {
+            automatic: false,
+            sources: Ok(None),
+            revision: Default::default(),
+            discovery: Default::default(),
+        }))
+        .await?;
+        assert!(inspect(id).await.is_err());
+        let kept =
+            laravel::db::query!("SELECT 1 FROM editions WHERE has_preview OR has_source_retry");
+        let kept = kept.scalar::<i64>().await.map_err(crate::Error::from)?;
+        assert!(kept.is_none());
         Ok(())
     })
     .await
