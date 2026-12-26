@@ -10,6 +10,8 @@ use std::{
     io::{self, Read},
     process::Command,
     sync::atomic::Ordering::Relaxed,
+    thread,
+    time::Duration,
 };
 
 #[test]
@@ -45,11 +47,44 @@ fn minutes_heard_at_once_have_the_values_of_one_after_the_other() -> Result<(), 
         detector.detect_speech(&minute).map_err(|e| e.to_string())?;
         minutes.push(detector.probabilities().to_vec());
     }
-    assert_eq!(listen(&sound[..])?, minutes.concat());
+    // First only this film, then as many others as there are cores.
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    for (others, at_once) in [(0, listeners(cores, 1)), (cores, 1)] {
+        FILMS.fetch_add(others, Relaxed);
+        let (heard, threads) = count_threads(|| listen(&sound[..]))?;
+        FILMS.fetch_sub(others, Relaxed);
+        assert_eq!(heard?, minutes.concat());
+        if cfg!(target_os = "linux") {
+            // One more thread reads, and the detectors start none of their own.
+            assert_eq!(threads, 1 + at_once);
+        }
+    }
     // Otherwise a wrong order would go unnoticed.
     minutes.dedup();
     assert_eq!(minutes.len(), 5);
     Ok(())
+}
+
+/// The result of the work, and how many threads did it at once. On Linux they all have the name of
+/// the first one.
+fn count_threads<T: Send>(work: impl FnOnce() -> T + Send) -> Result<(T, usize), String> {
+    thread::scope(|scope| {
+        let work = thread::Builder::new()
+            .name("counted".into())
+            .spawn_scoped(scope, work)
+            .map_err(|e| e.to_string())?;
+        let mut counts = vec![];
+        while !work.is_finished() {
+            let threads = fs::read_dir("/proc/self/task").into_iter().flatten();
+            let names = threads.flat_map(|t| fs::read_to_string(t.ok()?.path().join("comm")).ok());
+            counts.push(names.filter(|name| name == "counted\n").count());
+            thread::sleep(Duration::from_millis(1));
+        }
+        counts.sort_unstable();
+        // Not the highest, because a thread that has ended is still listed for a moment.
+        let count = counts[counts.len() * 9 / 10];
+        Ok((work.join().map_err(|_| "The work failed.")?, count))
+    })
 }
 
 #[test]
