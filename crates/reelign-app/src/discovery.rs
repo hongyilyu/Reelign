@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use crate::catalog::{
@@ -237,9 +238,23 @@ pub(super) fn subtitle_folder(path: &Path) -> bool {
     })
 }
 
+struct Sidecar {
+    path: PathBuf,
+    name: Name,
+    ours: OnceLock<bool>,
+}
+
+impl Sidecar {
+    /// Whether this app saved the file. On a network share each question is a trip of its own,
+    /// so ask once and only about a file that matters.
+    fn ours(&self) -> bool {
+        *self.ours.get_or_init(|| crate::catalog::marked(&self.path))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Sidecars {
-    paths: Vec<(PathBuf, Name)>,
+    files: Vec<Sidecar>,
     videos: Vec<Name>,
     pub error: Option<std::io::Error>,
 }
@@ -279,28 +294,32 @@ impl Sidecars {
                 }
                 if kind.is_dir() && dir == parent && subtitle_folder(&file) {
                     folders.push(file);
-                } else if kind.is_file() && supported(&file) && !crate::catalog::marked(&file) {
-                    let name = Name::parse(&file);
-                    list.paths.push((file, name));
+                } else if kind.is_file() && supported(&file) {
+                    list.files.push(Sidecar {
+                        name: Name::parse(&file),
+                        path: file,
+                        ours: OnceLock::new(),
+                    });
                 } else if kind.is_file() && dir == parent && is_video(&file) {
                     list.videos.push(Name::parse(&file));
                 }
             }
         }
-        list.paths.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        list.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         list
     }
 
     pub fn contains(&self, path: &Path) -> bool {
-        self.paths
-            .binary_search_by(|(p, _)| p.as_path().cmp(path))
-            .is_ok()
+        self.files
+            .binary_search_by(|file| file.path.as_path().cmp(path))
+            .is_ok_and(|i| !self.files[i].ours())
     }
 
     pub fn matching(&self, video: &Path) -> Vec<PathBuf> {
         let name = Name::parse(video);
         let mut found = Vec::new();
-        for (path, candidate) in &self.paths {
+        for file in &self.files {
+            let candidate = &file.name;
             // Of several videos whose names it starts with, the longest has it.
             let another = || {
                 let mut longer = self
@@ -313,8 +332,9 @@ impl Sidecars {
                 && !candidate.stem.ends_with(".reviewed")
                 && (name.matches_sidecar(candidate)
                     || name.matches_release(candidate) && !another())
+                && !file.ours()
             {
-                found.push(path.clone());
+                found.push(file.path.clone());
             }
         }
         found
