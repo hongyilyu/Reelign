@@ -162,11 +162,13 @@ fn application(dir: PathBuf, mode: Mode) -> laravel::Result<Application> {
             );
         })
         .with_migrations(migrations())
-        .booted(move |_| async move {
+        .booted(move |app| async move {
             db::migrate().await?;
             catalog::refresh_version().await?;
             if let Mode::Worker { expected_count } = mode {
-                catalog::prepare_worker(expected_count).await?;
+                let titles = catalog::prepare_worker(expected_count).await?;
+                let sources = app.resolve::<services::LibrarySources>().await?;
+                sources.start_batch(titles);
             }
             Ok::<(), laravel::Error>(())
         })

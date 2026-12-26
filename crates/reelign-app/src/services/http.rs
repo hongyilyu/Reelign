@@ -4,7 +4,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, header};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 
-use super::{Failure, Remote};
+use super::{Cooldown, Failure, Remote};
 use crate::comparison::FILE_LIMIT;
 
 pub(crate) fn client() -> Remote<Client> {
@@ -63,24 +63,32 @@ pub(super) fn retry_time(until: u64) -> String {
     httpdate::fmt_http_date(time)
 }
 
-pub(super) async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Remote<T> {
-    let body = read(request.header(header::ACCEPT, "application/json"), false).await?;
+pub(super) async fn json<T: DeserializeOwned>(
+    cooldown: &Cooldown,
+    request: RequestBuilder,
+) -> Remote<T> {
+    let request = request.header(header::ACCEPT, "application/json");
+    let body = read(cooldown, request, false).await?;
     serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)
 }
 
-pub(super) async fn ticket<T: DeserializeOwned>(request: RequestBuilder) -> Remote<T> {
-    let body = read(request.header(header::ACCEPT, "application/json"), true).await?;
+pub(super) async fn ticket<T: DeserializeOwned>(
+    cooldown: &Cooldown,
+    request: RequestBuilder,
+) -> Remote<T> {
+    let request = request.header(header::ACCEPT, "application/json");
+    let body = read(cooldown, request, true).await?;
     serde_json::from_slice(&body).map_err(|_| Failure::InvalidResponse)
 }
 
-pub(super) async fn download(request: RequestBuilder) -> Remote<Vec<u8>> {
-    read(request, true).await
+pub(super) async fn download(cooldown: &Cooldown, request: RequestBuilder) -> Remote<Vec<u8>> {
+    read(cooldown, request, true).await
 }
 
 // Never format transport errors, response bodies or URLs. SubDL authenticates its query
 // and OpenSubtitles returns a signed link.
-async fn read(request: RequestBuilder, download: bool) -> Remote<Vec<u8>> {
-    let response = request.send().await.map_err(|_| Failure::Unavailable)?;
+async fn read(cooldown: &Cooldown, request: RequestBuilder, download: bool) -> Remote<Vec<u8>> {
+    let response = cooldown.send(request).await?;
     match response.status() {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Failure::Access),

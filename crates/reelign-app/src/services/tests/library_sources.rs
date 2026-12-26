@@ -63,6 +63,9 @@ fn manual_search_uses_the_requested_languages_and_retries_only_failures() -> Tes
     search(defaults, None, &["it"])?;
     let first = search(defaults, None, &["it"])?;
     assert!(first.retryable());
+    if let Ok(Some(sources)) = backend.video_sources.current().1.as_ref() {
+        silence::pause(&sources.providers.cooldowns[0], Instant::now());
+    }
     let retry = search(defaults, Some(Arc::new(first)), &["it"])?;
     assert!(!retry.retryable());
     Ok(())

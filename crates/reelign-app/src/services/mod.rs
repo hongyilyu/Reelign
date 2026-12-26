@@ -13,15 +13,16 @@ pub(crate) use settings::{ai_films, openai_key, refresh_enabled};
 #[cfg(test)]
 mod tests;
 
-use reqwest::{Client, Url};
+use reqwest::{Client, RequestBuilder, Response, Url};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -398,21 +399,75 @@ impl Report {
     }
 }
 
+/// A request that fails sooner was refused, not lost.
+const LOST: Duration = Duration::from_secs(1);
+/// The longest time without a new try to reach a silent service.
+const PAUSE: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
-struct Cooldown(AtomicU64);
+struct Cooldown {
+    throttled: AtomicU64,
+    silence: Mutex<Silence>,
+}
+
+/// Counts titles, because one title can lose several requests.
+#[derive(Default)]
+struct Silence {
+    /// Titles in a row that got no answer, without the current one.
+    before: u32,
+    /// The same with the current one.
+    lost: u32,
+    last: Option<Instant>,
+    /// Titles that did not ask since then.
+    skipped: u32,
+}
 
 impl Cooldown {
+    async fn send(&self, request: RequestBuilder) -> Remote<Response> {
+        let start = Instant::now();
+        let response = request.send().await;
+        let mut silence = self.silence();
+        if response.is_err() && start.elapsed() >= LOST {
+            silence.lost = silence.before + 1;
+            silence.last = Some(Instant::now());
+            silence.skipped = 0;
+        } else {
+            *silence = Silence::default();
+        }
+        response.map_err(|_| Failure::Unavailable)
+    }
+
+    fn silence(&self) -> MutexGuard<'_, Silence> {
+        self.silence.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn end_pause(&self) {
+        *self.silence() = Silence::default();
+    }
+
+    /// Whether the next title can ask. A silent service would cost every title of a library the
+    /// whole time limit, so after two such titles in a row the next ones go without it. Each
+    /// further one doubles their number, so that a short outage does not fail a whole library.
     fn check(&self) -> Remote<()> {
-        let until = self.0.load(Ordering::Relaxed);
+        let until = self.throttled.load(Ordering::Relaxed);
         if until > http::now() {
             return Err(Failure::Throttled(until));
         }
+        let mut silence = self.silence();
+        if silence.lost > 1
+            && silence.skipped < 2u32.saturating_pow(silence.lost)
+            && silence.last.is_some_and(|time| time.elapsed() < PAUSE)
+        {
+            silence.skipped += 1;
+            return Err(Failure::Unavailable);
+        }
+        silence.before = silence.lost;
         Ok(())
     }
 
     fn observe(&self, outcome: &Remote<Outcome>) {
         if let Err(Failure::Throttled(until)) = outcome {
-            self.0.fetch_max(*until, Ordering::Relaxed);
+            self.throttled.fetch_max(*until, Ordering::Relaxed);
         }
     }
 }
@@ -468,6 +523,9 @@ pub(crate) struct LibrarySources {
     discovery: tokio::sync::Mutex<()>,
 }
 
+/// The user may have asked for each title of a batch this small, so all of them get requests.
+const ASKED_ONE_BY_ONE: usize = 10;
+
 impl LibrarySources {
     pub fn load(dir: &Path) -> Self {
         let revision = config::revision(dir);
@@ -483,6 +541,13 @@ impl LibrarySources {
             sources: sources.map(|opt| opt.map(|s| s.guard(dir, revision))),
             revision,
             discovery: Default::default(),
+        }
+    }
+
+    pub fn start_batch(&self, titles: usize) {
+        if let Ok(Some(sources)) = &self.sources {
+            let one_by_one = titles <= ASKED_ONE_BY_ONE;
+            sources.always_ask.store(one_by_one, Ordering::Relaxed);
         }
     }
 
@@ -515,8 +580,12 @@ impl LibrarySources {
         match &self.sources {
             Ok(Some(sources)) if self.covers(path) => {
                 if let Some(lookup) = lookup {
+                    let permit = self.discovery.lock().await;
+                    if request.is_some() || sources.always_ask.load(Ordering::Relaxed) {
+                        sources.end_pauses();
+                    }
                     return Search::Online {
-                        _permit: self.discovery.lock().await,
+                        _permit: permit,
                         sources,
                         path,
                         lookup,
@@ -593,8 +662,9 @@ pub(crate) struct Sources {
     pub languages: BTreeSet<String>,
     plex: Option<Remote<PlexClient>>,
     providers: Providers,
-    cooldowns: [Cooldown; 2],
     settings: Option<(PathBuf, config::Revision)>,
+    /// Whether titles ask even after a service was silent.
+    always_ask: AtomicBool,
 }
 
 impl Sources {
@@ -624,6 +694,7 @@ impl Sources {
             subdl_api: parse("https://api.subdl.com/api/v1/subtitles")?,
             subdl_download: parse("https://dl.subdl.com/")?,
             open_quota: Default::default(),
+            cooldowns: Default::default(),
         };
         Ok(Some(Self {
             client: http::client()?,
@@ -632,8 +703,8 @@ impl Sources {
                 .plex
                 .map(|settings| PlexClient::new(settings, secret(dir, "plex.token")?)),
             providers,
-            cooldowns: Default::default(),
             settings: None,
+            always_ask: Default::default(),
         }))
     }
 
@@ -657,6 +728,15 @@ impl Sources {
             Ok(plex) => plex.covers(path),
             Err(_) => true,
         })
+    }
+
+    /// A search that the user asks for always gets its requests.
+    pub(crate) fn end_pauses(&self) {
+        let plex = self.plex.iter().flatten();
+        let plex = plex.flat_map(|plex| [&plex.cooldown, &plex.offers]);
+        for service in self.providers.cooldowns.iter().chain(plex) {
+            service.end_pause();
+        }
     }
 
     pub(crate) async fn discover(
@@ -717,7 +797,7 @@ impl Sources {
             (Source::SubDl, self.providers.subdl.is_some()),
         ]
         .into_iter()
-        .zip(&self.cooldowns)
+        .zip(&self.providers.cooldowns)
         {
             if !enabled {
                 continue;

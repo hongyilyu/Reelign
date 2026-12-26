@@ -238,6 +238,7 @@ impl Backend {
                     } else {
                         &sources.languages
                     };
+                    sources.end_pauses();
                     report = sources
                         .discover(&video.path, lookup.as_ref(), languages, report, &[])
                         .await;

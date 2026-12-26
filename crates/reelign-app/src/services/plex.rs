@@ -61,7 +61,9 @@ pub(crate) struct Edition {
 
 pub(super) struct PlexClient {
     origin: Url,
-    cooldown: super::Cooldown,
+    pub(super) cooldown: super::Cooldown,
+    /// Plex asks other services for its offers. It can be fine while they are silent.
+    pub(super) offers: super::Cooldown,
     token: SecretString,
     mappings: Vec<Mapping>,
     search: bool,
@@ -83,7 +85,7 @@ pub(crate) struct RefreshClient {
     dir: PathBuf,
     revision: config::Revision,
     client: Client,
-    plex: PlexClient,
+    pub(super) plex: PlexClient,
 }
 
 impl RefreshClient {
@@ -115,6 +117,7 @@ impl RefreshClient {
         {
             return Err(Failure::Unmapped);
         }
+        self.plex.cooldown.end_pause();
         let current = self
             .plex
             .metadata(&self.client, mapping, &remote, checked.id)
@@ -168,6 +171,7 @@ impl PlexClient {
         Ok(Self {
             origin,
             cooldown: Default::default(),
+            offers: Default::default(),
             token,
             mappings: settings.mappings,
             search: settings.search,
@@ -280,9 +284,14 @@ impl PlexClient {
                 .iter()
                 .filter_map(|s| s.split('-').next())
                 .collect();
+            // Offers in one language can hang while Plex answers for the next.
+            let paused = self.offers.check().err();
             for lang in languages {
                 if !report.reusable(Source::PlexSearch, lang) {
-                    let result = self.list(client, rating_key, lang).await;
+                    let result = match paused {
+                        Some(err) => Err(err),
+                        None => self.list(client, rating_key, lang).await,
+                    };
                     self.cooldown.observe(&result);
                     report.record(Source::PlexSearch, lang, result);
                 }
@@ -324,8 +333,8 @@ impl PlexClient {
         remote: &Path,
         id: PartId,
     ) -> Remote<Metadata> {
-        let body: Container =
-            http::json(self.get(client, &format!("/library/metadata/{}", id.rating_key))?).await?;
+        let path = format!("/library/metadata/{}", id.rating_key);
+        let body: Container = http::json(&self.cooldown, self.get(client, &path)?).await?;
         let [item] = body.data.metadata.as_slice() else {
             return Err(Failure::Ambiguous);
         };
@@ -399,6 +408,7 @@ impl PlexClient {
         let mut start = 0usize;
         loop {
             let page: Container = http::json(
+                &self.cooldown,
                 self.get(client, &path)?
                     .query(&[("type", kind)])
                     .header("X-Plex-Container-Start", start)
@@ -483,6 +493,7 @@ impl PlexClient {
         let id = stream.id.ok_or(Failure::InvalidResponse)?;
         let path = format!("/library/streams/{id}.{extension}");
         let data = http::download(
+            &self.cooldown,
             self.get(client, &path)?
                 .query(&[("autoAdjustSubtitle", "0")]),
         )
@@ -504,12 +515,13 @@ impl PlexClient {
     // only evidence we retain is the number of offers, never a stream or key.
     async fn list(&self, client: &Client, rating_key: u64, language: &str) -> Remote<Outcome> {
         let path = format!("/library/metadata/{rating_key}/subtitles");
-        let page: Container = http::json(self.get(client, &path)?.query(&[
+        let query = [
             ("language", language),
             ("forced", "0"),
             ("hearingImpaired", "0"),
-        ]))
-        .await?;
+        ];
+        let request = self.get(client, &path)?.query(&query);
+        let page: Container = http::json(&self.offers, request).await?;
         let rows = page.data.streams;
         if page.data.size != rows.len() || rows.iter().any(|s| s.kind != 3) {
             return Err(Failure::InvalidResponse);
