@@ -294,8 +294,9 @@ impl Report {
 
     fn resume_library(&mut self) {
         // The match and the selection can change in Plex at any time, so read them again.
-        // A fresh queue worker builds one current section index for the batch. Old misses
-        // must not trigger another full index read on every edition.
+        // A queue worker builds one section index for the batch, and a current one for the
+        // titles that the user asks for. Old misses must not trigger another full index read
+        // on every edition.
         self.attempts.retain_mut(|a| {
             if a.source != Source::PlexSelected {
                 return true;
@@ -483,6 +484,22 @@ impl LibrarySources {
             sources: sources.map(|opt| opt.map(|s| s.guard(dir, revision))),
             revision,
             discovery: Default::default(),
+        }
+    }
+
+    /// Whether the settings are no longer those that this worker started with.
+    pub fn outdated(&self, dir: &Path) -> bool {
+        self.revision != config::revision(dir)
+    }
+
+    /// Let the search that has the permit see Plex as it was at this request or later.
+    pub fn renew(&self, asked: i64) {
+        if let Ok(Some(Sources {
+            plex: Some(Ok(plex)),
+            ..
+        })) = &self.sources
+        {
+            plex.renew(asked);
         }
     }
 

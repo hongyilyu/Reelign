@@ -22,6 +22,8 @@ pub(super) fn worker_command(exe: &Path, count: NonZeroU16) -> Command {
     let mut command = Command::new(exe);
     command
         .args(["queue:work", "--stop-when-empty", "--concurrency", &count])
+        // Titles the user asks for go before the rest of the batch.
+        .args(["--queue", "asked,media"])
         .env(DESKTOP_COUNT, count)
         .stdout(Stdio::null());
     command

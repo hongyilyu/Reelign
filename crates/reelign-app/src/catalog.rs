@@ -193,6 +193,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             ).update().await? == 0 {
                 return Err(Error::Invalid("This search is stale. Check the edition again."));
             }
+            worker::check_next(&[edition]).await?;
         }
         Command::Publish(fixes) => {
             each(fixes.into_iter().map(|fix| publication::publish(fix, plex))).await?;
@@ -291,7 +292,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
 async fn check(editions: Vec<i64>, recheck: bool, forget_answers: bool) -> Result<(), Error> {
     // Check again can resume a failed search, but never repeats a one-off search.
     let mut tx = db::begin().await?;
-    for id in editions {
+    for &id in &editions {
         let queued = db::query!(
             tx,
             "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
@@ -312,6 +313,9 @@ async fn check(editions: Vec<i64>, recheck: bool, forget_answers: bool) -> Resul
         }
     }
     tx.commit().await?;
+    if recheck {
+        worker::check_next(&editions).await?;
+    }
     Ok(())
 }
 

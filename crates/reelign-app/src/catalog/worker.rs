@@ -11,7 +11,7 @@ use laravel::{
     Application,
     container::Inject,
     db,
-    queue::{self, Queueable, job},
+    queue::{self, Attempt, Queueable, job},
 };
 use tokio::{
     sync::{Notify, oneshot},
@@ -49,6 +49,10 @@ pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Res
     db::query!("DELETE FROM jobs WHERE queue = 'media'")
         .delete()
         .await?;
+    // What the user asked for stays in front, even if the last worker had just started it.
+    db::query!("UPDATE jobs SET attempts = 0, reserved_at = NULL WHERE queue = 'asked'")
+        .update()
+        .await?;
     db::query!("UPDATE editions SET state = 'queued' WHERE state = 'checking'")
         .update()
         .await?;
@@ -66,6 +70,26 @@ pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Res
     if !jobs.is_empty() {
         queue::bulk(jobs).await?;
     }
+    Ok(())
+}
+
+/// More titles than this wait like the rest, so that one asked for later still comes soon.
+const ASKED_TOGETHER: usize = 10;
+
+/// Let a running worker take these titles before the rest of its batch. A title that is
+/// already in the batch then has two jobs, but only the first one can claim it.
+pub(super) async fn check_next(editions: &[i64]) -> laravel::Result<()> {
+    if editions.len() > ASKED_TOGETHER {
+        return Ok(());
+    }
+    let ids = serde_json::to_string(editions).map_err(std::io::Error::other)?;
+    let jobs = db::query!(
+        "SELECT id, generation FROM editions
+        WHERE id IN (SELECT value FROM json_each({ids})) ORDER BY id"
+    )
+    .select_as::<CheckEdition>()
+    .await?;
+    queue::bulk(jobs).on_queue("asked").await?;
     Ok(())
 }
 
@@ -313,7 +337,20 @@ async fn block_launch(
 const CHECK_TIME: Duration = Duration::from_secs(40 * 60);
 #[job(timeout = CHECK_TIME * 2 + Duration::from_secs(60))]
 impl CheckEdition {
-    async fn handle(self, sources: Inject<LibrarySources>) -> laravel::Result<()> {
+    async fn handle(
+        self,
+        sources: Inject<LibrarySources>,
+        attempt: &Attempt,
+    ) -> laravel::Result<()> {
+        let asked = attempt.queue() == "asked";
+        // The user may have asked because of new settings. Only the next worker has them.
+        if asked && sources.outdated(&laravel::config().app.base_path) {
+            return Ok(());
+        }
+        self.check(sources, asked).await
+    }
+
+    async fn check(self, sources: Inject<LibrarySources>, asked: bool) -> laravel::Result<()> {
         let Self { id, generation } = self;
         let pid = i64::from(std::process::id());
         let Some(row) = db::query!(
@@ -360,6 +397,7 @@ impl CheckEdition {
                     (result.target, result.gaps)
                 })
                 .collect(),
+            asked,
             video,
             stamp: row.try_get("fingerprint")?,
         };
@@ -471,19 +509,30 @@ impl CheckEdition {
         path: &'a Path,
         lookup: Option<&'a Lookup>,
         request: Option<services::SearchRequest>,
+        asked: bool,
         wait: Duration,
     ) -> laravel::Result<Option<services::Search<'a>>> {
         let Ok(search) = timeout(wait, sources.admit(path, lookup, request)).await else {
             return Ok(None);
         };
-        // The earlier search can finish between two cancellation polls.
-        if matches!(search, services::Search::Online { .. }) && !self.active().await? {
-            return Ok(None);
+        if matches!(search, services::Search::Online { .. }) {
+            // The earlier search can finish between two cancellation polls.
+            if !self.active().await? {
+                return Ok(None);
+            }
+            // The user may have fixed something in Plex before asking for this title. The
+            // newest job stands for all requests in line, so a group reads Plex only once.
+            let mut newest = 0;
+            if asked {
+                let job = db::query!("SELECT id FROM jobs ORDER BY id DESC LIMIT 1");
+                newest = job.scalar().await?.unwrap_or(0);
+            }
+            sources.renew(newest);
         }
         Ok(Some(search))
     }
 
-    // Waiting for an earlier provider search must not fail a valid check.
+    // Waiting for an earlier provider search must not fail a valid check or cost it its turn.
     // Only redispatch a still-current claim. No request has been sent yet.
     async fn defer(self) -> laravel::Result<()> {
         let Self { id, generation } = self;
@@ -491,7 +540,7 @@ impl CheckEdition {
         if db::query!("UPDATE editions SET state = 'queued', worker_pid = NULL
             WHERE id = {id} AND generation = {generation} AND state = 'checking' AND worker_pid = {pid}")
             .update().await? > 0 {
-            queue::bulk(vec![self]).await?;
+            queue::bulk(vec![self]).on_queue("asked").await?;
         }
         Ok(())
     }
@@ -557,6 +606,8 @@ struct Source {
     request: Option<services::SearchRequest>,
     /// What the last search for each language left open.
     open_searches: BTreeMap<Target, Vec<Gap>>,
+    /// The user asked for this title, alone or in a small group.
+    asked: bool,
     video: PathBuf,
     stamp: Vec<u8>,
 }
@@ -629,6 +680,7 @@ async fn analyze(
             &source.video,
             source.lookup.as_ref(),
             source.request,
+            source.asked,
             CHECK_TIME,
         )
         .await
@@ -1037,7 +1089,7 @@ pub(super) fn summarize(
 #[cfg(test)]
 pub(crate) async fn run_pending(sources: Arc<LibrarySources>) -> Result<(), crate::Error> {
     for request in pending_requests().await? {
-        request.handle(sources.clone().into()).await?;
+        request.check(sources.clone().into(), false).await?;
     }
     Ok(())
 }

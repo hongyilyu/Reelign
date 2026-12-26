@@ -23,6 +23,21 @@ async fn queue_pair(media: &std::path::Path) -> Result<i64, Error> {
     Ok(first)
 }
 
+fn missing_english() -> serde_json::Result<String> {
+    serde_json::to_string(&[crate::Outcome {
+        target: Target::English,
+        verdict: Verdict::Missing,
+        files: vec![],
+        taken: [false; 2],
+        downloaded: false,
+        gaps: vec![],
+        guess: false,
+        untimed: vec![],
+        ai: false,
+        detail: String::new(),
+    }])
+}
+
 #[tokio::test]
 async fn requests_in_a_missing_folder_wait_while_others_are_checked() -> Result<(), Error> {
     for leaves_mount_point in [false, true] {
@@ -330,6 +345,134 @@ async fn rebuilding_the_queue_is_idempotent_and_crashes_are_scoped() -> Result<(
     .await
 }
 
+async fn boot_worker(data: &std::path::Path) -> Result<laravel::Application, Error> {
+    let mode = crate::Mode::Worker {
+        expected_count: None,
+    };
+    let app = crate::application(data.into(), mode)?;
+    app.boot().await?;
+    Ok(app)
+}
+
+async fn run_worker(app: &laravel::Application) {
+    use laravel::testing::MakesConsoleRequests;
+    let worker = super::process::worker_command("reelign".as_ref(), std::num::NonZeroU16::MIN);
+    let run = app.command_args(worker.as_std().get_args()).await;
+    run.assert_successful();
+}
+
+#[tokio::test]
+async fn titles_the_user_asks_for_are_checked_first_and_only_once() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    // None is a video, so each check ends at once.
+    let small_group = super::ASKED_TOGETHER;
+    for n in 1..=small_group + 3 {
+        fs::write(media.path().join(format!("Harbor.S01E{n:02}.mp4")), [])?;
+    }
+    let app = boot_worker(data.path()).await?;
+    let expected = app
+        .scope(async || {
+            let added = execute(Command::Add(vec![media.path().into()])).await?;
+            let editions = added.items.iter().map(|item| item.editions[0].id);
+            let all: Vec<_> = editions.collect();
+            let (second, last) = (all[1], all[all.len() - 1]);
+            let group = &all[2..2 + small_group];
+            let check = |editions: &[i64], recheck| Command::Check {
+                editions: editions.into(),
+                recheck,
+            };
+            // A first check stays in order, also if it is a small one.
+            execute(check(&all[..3], false)).await?;
+            execute(check(&all, false)).await?;
+            prepare_worker(None).await?;
+
+            // While the worker is busy with the batch, the user asks for all titles, for the
+            // last one in line, for a search for one that is done, and for a small group.
+            execute(check(&all, true)).await?;
+            let busy = execute(check(&[last], true)).await?;
+            let missing = missing_english()?;
+            db::query!(
+                "UPDATE editions SET state = 'done', results = {missing} WHERE id = {second}"
+            )
+            .update()
+            .await?;
+            let edition = &busy.items[1].editions[0];
+            execute(Command::Search(edition.question(Some(Target::English)))).await?;
+            execute(check(group, true)).await?;
+
+            // The app closes during the first of them. The next worker keeps the order.
+            db::query!("UPDATE editions SET state = 'checking' WHERE id = {last}")
+                .update()
+                .await?;
+            db::query!(
+                "UPDATE jobs SET attempts = 1, reserved_at = available_at
+                WHERE id = (SELECT MIN(id) FROM jobs WHERE queue = 'asked')"
+            )
+            .update()
+            .await?;
+            prepare_worker(None).await?;
+            for log in [
+                "CREATE TABLE claims (edition INTEGER)",
+                "CREATE TRIGGER log_claims AFTER UPDATE OF state ON editions
+                WHEN NEW.state = 'checking' BEGIN INSERT INTO claims VALUES (NEW.id); END",
+            ] {
+                db::connection("sqlite")?.query(log).statement().await?;
+            }
+            Ok::<_, Error>([&[last, second], group, &all[..1]].concat())
+        })
+        .await?;
+
+    run_worker(&app).await;
+    app.scope(async || {
+        let claims = db::query!("SELECT edition FROM claims ORDER BY rowid");
+        let claims = claims.select().await?.into_iter();
+        let claims = claims.map(|row| row.try_get("edition"));
+        assert_eq!(claims.collect::<Result<Vec<i64>, _>>()?, expected);
+        let left = db::query!("SELECT COUNT(*) FROM jobs");
+        assert_eq!(left.scalar::<i64>().await?, Some(0));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_title_asked_for_after_the_settings_changed_waits_for_a_worker_that_knows_them()
+-> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let app = boot_worker(data.path()).await?;
+    let asked = app
+        .scope(async || {
+            let first = queue_pair(media.path()).await?;
+            prepare_worker(None).await?;
+            db::query!("UPDATE editions SET state = 'done' WHERE id = {first}")
+                .update()
+                .await?;
+            execute(Command::Check {
+                editions: vec![first],
+                recheck: true,
+            })
+            .await?;
+            Ok::<_, Error>(first)
+        })
+        .await?;
+    let left = async |app: &laravel::Application| {
+        app.scope(async || {
+            let left = pending_requests().await?.into_iter().map(|left| left.id);
+            Ok::<Vec<_>, Error>(left.collect())
+        })
+        .await
+    };
+    fs::write(data.path().join("plex.token"), "corrected")?;
+    run_worker(&app).await;
+    assert_eq!(left(&app).await?, [asked]);
+    let next = boot_worker(data.path()).await?;
+    run_worker(&next).await;
+    assert!(left(&next).await?.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_video_that_needs_no_subtitles_keeps_its_request_without_being_checked()
 -> Result<(), Error> {
@@ -455,6 +598,7 @@ async fn recheck_accepts_sidecar_changes_but_protects_the_scanned_video() -> Res
         retry: None,
         request: None,
         open_searches: Default::default(),
+        asked: false,
         stamp: inputs::current(&video)?.stamp,
         video,
     };
@@ -493,6 +637,7 @@ async fn a_cut_in_generated_dialogue_becomes_a_fix_in_the_library()
         retry: None,
         request: None,
         open_searches: Default::default(),
+        asked: false,
         stamp: inputs.stamp,
         video,
     };
@@ -811,7 +956,9 @@ fn worker_arguments_match_laravels_positive_u16_without_starting_jobs() -> Resul
                 "queue:work",
                 "--stop-when-empty",
                 "--concurrency",
-                &count.to_string()
+                &count.to_string(),
+                "--queue",
+                "asked,media"
             ]
         );
     }
@@ -889,6 +1036,177 @@ fn loopback_sources(
     Ok(super::LibrarySources::load(dir))
 }
 
+/// Answer one request like a Plex that has these episodes, or one that is too busy for its list.
+/// Returns the end of the path.
+async fn answer_as_plex(
+    listener: &tokio::net::TcpListener,
+    list: impl FnOnce() -> Option<std::ops::RangeInclusive<u32>>,
+) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut socket, _) = listener.accept().await?;
+    let mut request = [0; 4096];
+    let length = socket.read(&mut request).await?;
+    let request = String::from_utf8_lossy(&request[..length]);
+    let path = request.split([' ', '?']).nth(1).unwrap_or_default();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let episodes = match name.parse() {
+        Ok(n) => Some(n..=n),
+        Err(_) => list(),
+    };
+    let status = episodes.as_ref().map_or("503 Busy", |_| "200 OK");
+    let items = episodes.into_iter().flatten().map(|n| {
+        let file = format!("/media/TV/Harbor.S01E0{n}.mp4");
+        serde_json::json!({
+            "type":"episode", "ratingKey":n.to_string(), "librarySectionID":7,
+            "grandparentTitle":"Harbor", "parentIndex":1, "index":n,
+            "Media":[{"id":n, "Part":[{"id":n, "file":file, "Stream":[]}]}]
+        })
+    });
+    let items: Vec<_> = items.collect();
+    let body = serde_json::json!({"MediaContainer":{"size":items.len(), "Metadata":items}});
+    let body = body.to_string();
+    let length = body.len();
+    let reply =
+        format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
+    socket.write_all(reply.as_bytes()).await?;
+    Ok(name.to_owned())
+}
+
+#[tokio::test]
+async fn titles_asked_for_during_a_run_see_what_plex_says_now() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    for n in 1..=4 {
+        fs::write(media.path().join(format!("Harbor.S01E0{n}.mp4")), [])?;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let sources = loopback_sources(data.path(), media.path(), &listener)?;
+    let app = boot(data.path().into()).await?;
+    let requests = std::cell::RefCell::new(vec![]);
+    let plex = async {
+        // At first Plex has only the last episode. When the user has added the others and asks
+        // for them, the first try to read the list fails.
+        let mut lists = [Some(4..=4), None, Some(1..=4)].into_iter();
+        loop {
+            let request = answer_as_plex(&listener, || lists.next().flatten()).await?;
+            requests.borrow_mut().push(request);
+        }
+    };
+    let run = app.scope(async || {
+        execute(Command::Add(vec![media.path().into()])).await?;
+        let pid = i64::from(std::process::id());
+        db::query!("UPDATE editions SET state = 'checking', worker_pid = {pid}")
+            .update()
+            .await?;
+        let claims = db::query!("SELECT id, generation FROM editions ORDER BY id")
+            .select_as::<CheckEdition>()
+            .await?;
+        let search = async |number: u16, asked| {
+            let claim = &claims[usize::from(number) - 1];
+            let path = media.path().join(format!("Harbor.S01E0{number}.mp4"));
+            let lookup = super::Lookup::from_title("Harbor", Some((1, number)));
+            let wait = std::time::Duration::from_secs(5);
+            let search = claim.admit(&sources, &path, lookup.as_ref(), None, asked, wait);
+            let search = search.await?.ok_or(Error::Invalid("no permit"))?;
+            let report = search.run(&Default::default(), [0; 32], None).await;
+            if asked {
+                // Its job is over.
+                db::query!("DELETE FROM jobs WHERE id = (SELECT MIN(id) FROM jobs)")
+                    .delete()
+                    .await?;
+            }
+            let failed = report.summary().contains("Service unavailable");
+            Ok::<_, Error>((report.edition.is_some(), failed))
+        };
+        let mut found = vec![search(1, false).await?, search(4, false).await?];
+        execute(Command::Check {
+            editions: claims[..3].iter().map(|claim| claim.id).collect(),
+            recheck: true,
+        })
+        .await?;
+        for (number, asked) in [(1, true), (4, false), (2, true), (3, true), (4, false)] {
+            found.push(search(number, asked).await?);
+        }
+        Ok::<_, Error>(found)
+    });
+    let found = tokio::select! {
+        result = run => result?,
+        result = plex => return result,
+    };
+    // Only the title that met the failure has no answer. The batch goes on with the list it has,
+    // and the other two that were asked for read the new one together, for the batch too.
+    let (right, missing, failed) = ((true, false), (false, false), (false, true));
+    let expected = [missing, right, failed, right, right, right, right];
+    assert_eq!(found, expected);
+    let expected = ["all", "4", "all", "4", "all", "2", "3", "4"];
+    assert_eq!(*requests.borrow(), expected);
+    Ok(())
+}
+
+fn write_small_video(video: &std::path::Path) -> std::io::Result<()> {
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "color=s=16x16:r=1:d=2"])
+        .args(["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=2"])
+        .args(["-c:v", "mpeg4", "-c:a", "aac"])
+        .arg(video)
+        .status()?;
+    assert!(made.success());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ffmpeg and ffprobe"]
+async fn the_worker_reads_plex_again_for_a_title_asked_for() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let show = media.path().join("Harbor");
+    fs::create_dir(&show)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    loopback_sources(data.path(), &show, &listener)?;
+    for n in 1..=2 {
+        write_small_video(&show.join(format!("Harbor.S01E0{n}.mp4")))?;
+    }
+    let app = boot_worker(data.path()).await?;
+    let check = async |ids: &[i64], recheck| {
+        let editions = ids.into();
+        execute(Command::Check { editions, recheck }).await
+    };
+    let first = app
+        .scope(async || {
+            let added = execute(Command::Add(vec![show])).await?;
+            let ids = [0, 1].map(|n| added.items[n].editions[0].id);
+            check(&ids, false).await?;
+            prepare_worker(None).await?;
+            Ok::<_, Error>(ids[0])
+        })
+        .await?;
+    let user = app.scope(async || {
+        // Plex has only the second episode. The check of that one waits for an answer while the
+        // user adds the first one and asks for it.
+        let mut requests = vec![answer_as_plex(&listener, || Some(2..=2)).await?];
+        while !db::query!("SELECT state = 'done' FROM editions WHERE id = {first}")
+            .scalar()
+            .await?
+            .unwrap_or(false)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        check(&[first], true).await?;
+        for _ in 0..3 {
+            requests.push(answer_as_plex(&listener, || Some(1..=2)).await?);
+        }
+        Ok::<_, Error>(requests)
+    });
+    let requests = tokio::select! {
+        requests = user => requests?,
+        () = run_worker(&app) => panic!("the worker never read Plex again"),
+    };
+    assert_eq!(requests, ["all", "2", "all", "1"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn provider_wait_defers_current_work_and_rechecks_cancellation_before_requests()
 -> Result<(), Error> {
@@ -918,7 +1236,7 @@ async fn provider_wait_defers_current_work_and_rechecks_cancellation_before_requ
         let query = super::Lookup::from_title("Harbor", Some((1, 2)));
         let short = Duration::from_millis(10);
         let permit = first
-            .admit(&sources, &path, lookup.as_ref(), None, short)
+            .admit(&sources, &path, lookup.as_ref(), None, false, short)
             .await?
             .ok_or(Error::Invalid("missing permit"))?;
         let languages = std::collections::BTreeSet::from(["en".to_owned()]);
@@ -928,15 +1246,16 @@ async fn provider_wait_defers_current_work_and_rechecks_cancellation_before_requ
             // Simulate the full wait budget while a different edition holds the permit.
             assert!(
                 second
-                    .admit(&sources, &other, query.as_ref(), None, short)
+                    .admit(&sources, &other, query.as_ref(), None, false, short)
                     .await?
                     .is_none()
             );
             let id = second.id;
             let generation = second.generation;
+            // It comes right back, before the rest of the batch.
             second.defer().await?;
             assert_eq!(
-                db::query!("SELECT COUNT(*) FROM jobs")
+                db::query!("SELECT COUNT(*) FROM jobs WHERE queue = 'asked'")
                     .scalar::<i64>()
                     .await?,
                 Some(1)
@@ -956,6 +1275,7 @@ async fn provider_wait_defers_current_work_and_rechecks_cancellation_before_requ
                 &other,
                 query.as_ref(),
                 None,
+                false,
                 Duration::from_secs(2),
             );
             tokio::pin!(waiting);
@@ -996,22 +1316,14 @@ async fn waiting_longer_than_the_active_budget_still_allows_comparison()
     app.scope(async || {
         let id = queue_pair(media.path()).await?;
         let video = media.path().join("Harbor.S01E01.mp4");
-        assert!(
-            std::process::Command::new("ffmpeg")
-                .args(["-nostdin", "-v", "error", "-y"])
-                .args(["-f", "lavfi", "-i", "color=s=16x16:r=1:d=2"])
-                .args(["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=2"])
-                .args(["-c:v", "mpeg4", "-c:a", "aac"])
-                .arg(&video)
-                .status()?
-                .success()
-        );
+        write_small_video(&video)?;
         let source = super::Source {
             root: media.path().into(),
             lookup: super::Lookup::from_title("Harbor", Some((1, 1))),
             retry: None,
             request: None,
             open_searches: Default::default(),
+            asked: false,
             stamp: super::inputs::current(&video)?.stamp,
             video,
         };
@@ -1067,18 +1379,7 @@ async fn one_time_search_requires_a_current_missing_target_or_its_own_retry() ->
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let first = queue_pair(media.path()).await?;
-        let results = serde_json::to_string(&[crate::Outcome {
-            target: Target::English,
-            verdict: Verdict::Missing,
-            files: vec![],
-            taken: [false; 2],
-            downloaded: false,
-            gaps: vec![],
-            guess: false,
-            untimed: vec![],
-            ai: false,
-            detail: String::new(),
-        }])?;
+        let results = missing_english()?;
         db::query!("UPDATE editions SET state='done', results={results} WHERE id={first}")
             .update()
             .await?;
