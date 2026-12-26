@@ -180,6 +180,8 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
+GitHub runs `cargo test --locked --workspace` for every pull request and every change to `master`. The other checks run only on your computer.
+
 To click through the app, use the development build, `target/debug/reelign`. The slow parts, speech recognition and the comparison of times, are optimized in it too. It has two settings for tests that a release build doesn't have:
 
 - `REELIGN_OPENAI_URL=http://127.0.0.1:PORT` sends the questions of AI timing to a stand-in on this computer.

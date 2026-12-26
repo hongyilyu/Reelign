@@ -23,5 +23,5 @@ resolutions and changes introduced while squashing.
   `-p reelign-app` alone compiles about 130 dependencies a second time.
 - Don't sleep for a fixed time to wait for something. Start slow commands in
   the background and let their end wake you.
-- The Build workflow on GitHub runs no tests. Start the review and the app
-  check without waiting for it.
+- On GitHub, the Test workflow runs the default tests and the Build workflow
+  runs none. Start the review and the app check without waiting for them.
