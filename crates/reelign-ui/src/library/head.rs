@@ -23,6 +23,7 @@ impl Library {
         let count = shelf.count;
         let catalog = &shelf.catalog;
         let unchecked = shelf.titles_in(&[EditionState::Idle]);
+        let away = shelf.away();
         let mut action = None;
         let mut asks = false;
         let mut also = None;
@@ -103,9 +104,12 @@ impl Library {
                     if count.needs_user() == 1 { "s" } else { "" }
                 ),
                 format!(
-                    "{}. Episodes with the same problem count as one.",
-                    plural(shelf.decisions.len(), "decision")
-                ),
+                    "{}. Episodes with the same problem count as one. {}",
+                    plural(shelf.decisions.len(), "decision"),
+                    reconnect(away)
+                )
+                .trim_end()
+                .into(),
             )
         } else if unchecked > 0 {
             asks = true;
@@ -128,7 +132,7 @@ impl Library {
                 },
                 format!("{kinds}Check them for {} subtitles?", list(&languages)),
             )
-        } else if count.timing > 0 {
+        } else if count.timing + away > 0 {
             (
                 format!(
                     "{} of {} checked",
@@ -136,16 +140,10 @@ impl Library {
                     number(count.total)
                 ),
                 // If AI timing stopped, the reason follows with the number of titles.
-                match catalog.ai_stopped {
-                    Some(_) => String::new(),
-                    None => format!(
-                        "{} there. Reconnect the drive, or look for new videos in Settings.",
-                        match count.timing {
-                            1 => "1 video isn’t".into(),
-                            n => format!("{} videos aren’t", number(n)),
-                        }
-                    ),
-                },
+                reconnect(match catalog.ai_stopped {
+                    Some(_) => away,
+                    None => count.timing + away,
+                }),
             )
         } else if count.all() == 0 {
             action = Some(self.folder_action(
@@ -432,6 +430,16 @@ impl Library {
     }
 }
 
+/// What brings back titles whose video is not there.
+fn reconnect(titles: usize) -> String {
+    let what = match titles {
+        0 => return String::new(),
+        1 => "1 video isn’t".into(),
+        n => format!("{} videos aren’t", number(n)),
+    };
+    format!("{what} there. Reconnect the drive, or look for new videos in Settings.")
+}
+
 fn time_left(pace: Pace, done: usize, left: usize) -> Option<String> {
     let finished = done.checked_sub(pace.done).filter(|&n| n > 0)?;
     let elapsed = Instant::now().duration_since(pace.since).as_secs_f64();
@@ -453,7 +461,33 @@ fn estimate(seconds: f64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::shelf::{Shelf, tests::film},
+        *,
+    };
+    use reelign_app::{Catalog, Verdict};
+
+    #[test]
+    fn titles_that_wait_for_their_drive_are_named_unless_checks_are_running() {
+        let text = |checking| {
+            let mut items = vec![film(1, "Harbor", Verdict::InSync); 3];
+            items[1].editions[0].state = EditionState::Queued;
+            items[2].editions[0].state = EditionState::Queued;
+            let shelf = Shelf::new(Catalog {
+                items,
+                checking,
+                away: true,
+                ..Catalog::default()
+            });
+            assert_eq!((shelf.count.done(), shelf.count.total), (1, 3));
+            reconnect(shelf.away())
+        };
+        assert_eq!(
+            text(false),
+            "2 videos aren’t there. Reconnect the drive, or look for new videos in Settings."
+        );
+        assert_eq!(text(true), "");
+    }
 
     #[test]
     fn estimates_round_up_to_a_minute() {

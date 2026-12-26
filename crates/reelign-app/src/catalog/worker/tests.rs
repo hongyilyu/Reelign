@@ -1,8 +1,8 @@
-use std::fs;
+use std::{fs, sync::Arc, time::Duration};
 
 use super::{
-    CheckEdition, LaunchFailure, Target, block_claims, block_launch, db, pending_requests,
-    prepare_worker, summarize,
+    CheckEdition, LaunchFailure, LibrarySources, Target, block_claims, block_launch, db,
+    pending_requests, prepare_worker, run_pending, summarize,
 };
 use crate::{Command, Doubt, EditionState, Error, Preview, Verdict, boot, catalog::execute};
 
@@ -21,6 +21,116 @@ async fn queue_pair(media: &std::path::Path) -> Result<i64, Error> {
     })
     .await?;
     Ok(first)
+}
+
+#[tokio::test]
+async fn requests_in_a_missing_folder_wait_while_others_are_checked() -> Result<(), Error> {
+    for leaves_mount_point in [false, true] {
+        let data = tempfile::tempdir()?;
+        let media = tempfile::tempdir()?;
+        let (drive, home) = (media.path().join("drive"), media.path().join("home"));
+        for (folder, films) in [(&drive, ["Harbor", "Moon"]), (&home, ["Dune", "Salt"])] {
+            fs::create_dir(folder)?;
+            for film in films {
+                fs::write(folder.join(format!("{film}.mkv")), [])?;
+            }
+        }
+        let app = boot(data.path().into()).await?;
+        app.scope(async || {
+            let catalog = execute(Command::Add(vec![drive.clone(), home.clone()])).await?;
+            let editions = catalog.items.iter().map(|item| item.editions[0].id);
+            execute(Command::Check {
+                editions: editions.collect(),
+                recheck: false,
+            })
+            .await?;
+            fs::rename(&drive, media.path().join("elsewhere"))?;
+            if leaves_mount_point {
+                fs::create_dir(&drive)?;
+            }
+            // One video in the other folder is missing, and one cannot be read.
+            fs::remove_file(home.join("Dune.mkv"))?;
+            run_pending(Arc::new(LibrarySources::load(data.path()))).await?;
+
+            let catalog = execute(Command::List).await?;
+            for edition in catalog.items.iter().map(|item| &item.editions[0]) {
+                let expected = match edition.path.starts_with(&home) {
+                    true => EditionState::Blocked,
+                    false => EditionState::Queued,
+                };
+                assert_eq!((edition.state, edition.unavailable), (expected, false));
+            }
+            assert!(catalog.away && !catalog.checking && !catalog.active);
+            assert!(pending_requests().await?.is_empty());
+
+            // A scan that finds nothing in the folder ends the wait.
+            if leaves_mount_point {
+                let catalog = execute(Command::Rescan(catalog.roots[0].id)).await?;
+                let mut editions = catalog.items.iter().map(|item| &item.editions[0]);
+                assert!(editions.all(|e| e.unavailable != e.path.starts_with(&home)));
+                assert!(!catalog.away);
+            }
+            Ok::<_, Error>(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn requests_go_on_once_their_folder_is_back_even_after_a_restart() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let (drive, elsewhere) = (media.path().join("drive"), media.path().join("elsewhere"));
+    fs::create_dir(&drive)?;
+    let sources = Arc::new(LibrarySources::load(data.path()));
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        queue_pair(&drive).await?;
+        fs::rename(&drive, &elsewhere)?;
+        run_pending(sources.clone()).await?;
+        // Other languages need a new request, which waits as well.
+        let catalog = execute(Command::Targets(vec![Target::French])).await?;
+        assert!(!catalog.away);
+        let editions = catalog.items.iter().map(|item| item.editions[0].id);
+        let catalog = execute(Command::Check {
+            editions: editions.collect(),
+            recheck: false,
+        })
+        .await?;
+        assert!(catalog.away && !catalog.checking);
+        Ok::<_, Error>(())
+    })
+    .await?;
+    drop(app);
+
+    // Another drive can turn up in the same place.
+    fs::write(elsewhere.join("Harbor.S01E01.mp4"), b"another film")?;
+    fs::rename(&elsewhere, &drive)?;
+    let app = boot(data.path().into()).await?;
+    let lock = data.path().join("worker.lock");
+    let supervisor = super::supervise(app.clone(), "true".into(), lock, Default::default());
+    let observe = app.scope(async || {
+        while !execute(Command::List).await?.checking {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, Error>(())
+    });
+    tokio::select! {
+        result = observe => result?,
+        _ = supervisor => panic!("supervisor exited"),
+        _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("still waiting"),
+    }
+    app.scope(async || {
+        run_pending(sources).await?;
+        let catalog = execute(Command::List).await?;
+        let replaced = &catalog.items[0].editions[0];
+        assert_eq!(replaced.state, EditionState::Blocked);
+        let error = replaced.error.as_deref();
+        assert!(error.is_some_and(|e| e.contains("The video changed")));
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

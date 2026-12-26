@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    io,
     num::NonZeroU16,
     path::{Path, PathBuf},
     sync::Arc,
@@ -13,7 +14,7 @@ use laravel::{
     queue::{self, Queueable, job},
 };
 use tokio::{
-    sync::Notify,
+    sync::{Notify, oneshot},
     time::{Instant, timeout},
 };
 
@@ -21,7 +22,7 @@ mod process;
 pub(crate) use process::{WorkerGroup, end_with_desktop, managed_worker_count};
 
 use super::{
-    Doubt, Gap, Line, Outcome, Preview, Target, Untimed, Verdict, inputs, path,
+    AWAY, Doubt, Gap, Line, Outcome, Preview, Target, Untimed, Verdict, inputs, path,
     publication::{Proposal, Provenance, Revision, note_names},
     targets::{self, Reading},
     verdict::{assign_languages, judge},
@@ -99,21 +100,77 @@ pub(crate) async fn supervise(
     worker_lock: PathBuf,
     wake: Arc<Notify>,
 ) {
+    let mut looks = HashMap::new();
     loop {
         match app
-            .scope(async || run_batch(&exe, &worker_lock).await)
+            .scope(async || match run_batch(&exe, &worker_lock).await? {
+                Next::Idle => rest(&wake, &mut looks).await,
+                next => Ok(next),
+            })
             .await
         {
-            Ok(Next::Idle) => {
-                wake.notified().await;
-                continue;
-            }
-            Ok(Next::Ready) => continue,
+            Ok(Next::Idle | Next::Ready) => continue,
             Ok(Next::Backoff) => {}
             Err(err) => eprintln!("Cannot supervise library checks: {err}"),
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// Wait for new requests, or for a folder whose titles were set aside.
+async fn rest(
+    wake: &Notify,
+    looks: &mut HashMap<i64, oneshot::Receiver<bool>>,
+) -> laravel::Result<Next> {
+    // Asking for the state first saves reading past the stored lines of every finished check.
+    let away = db::query!(
+        "SELECT id, path FROM library_roots WHERE id IN
+        (SELECT root_id FROM editions WHERE state != 'done' AND unavailable = {AWAY})"
+    )
+    .select()
+    .await?;
+    if away.is_empty() {
+        wake.notified().await;
+        return Ok(Next::Ready);
+    }
+    let pause = Duration::from_secs(5);
+    let mut back = false;
+    while !back && timeout(pause, wake.notified()).await.is_err() {
+        for root in &away {
+            let id: i64 = root.try_get("id")?;
+            let folder = path(root.try_get("path")?);
+            // A dead mount may never answer. Wait for that look instead of adding another.
+            let look = looks.entry(id).or_insert_with(|| look_at(folder));
+            let Ok(there) = timeout(Duration::from_secs(1), look).await else {
+                continue;
+            };
+            looks.remove(&id);
+            if there == Ok(true) {
+                back = true;
+                db::query!(
+                    "UPDATE editions SET unavailable = 0
+                    WHERE root_id = {id} AND state != 'done' AND unavailable = {AWAY}"
+                )
+                .update()
+                .await?;
+            }
+        }
+    }
+    Ok(Next::Ready)
+}
+
+/// Whether the folder is there, even if reading it is not allowed. A drive that is not connected
+/// can leave its empty mount point behind. The runtime could not shut down while one of its own
+/// threads waits for a dead mount.
+fn look_at(folder: PathBuf) -> oneshot::Receiver<bool> {
+    let (tell, told) = oneshot::channel();
+    std::thread::spawn(move || {
+        tell.send(match std::fs::read_dir(folder) {
+            Ok(mut entries) => matches!(entries.next(), Some(Ok(_))),
+            Err(err) => err.kind() == io::ErrorKind::PermissionDenied,
+        })
+    });
+    told
 }
 
 async fn start_worker(exe: &Path, worker_lock: &Path) -> std::io::Result<WorkerGroup> {
@@ -343,11 +400,13 @@ impl CheckEdition {
                     Err(error) => {
                         // A decoder failure can leave usable downloads, but no new check.
                         db::query!(
-                            "UPDATE editions SET state = 'blocked', fingerprint = {stamp}, error = {error},
+                            "UPDATE editions SET fingerprint = {stamp},
                             source_summary = {source_summary}, source_retry = {source_retry}
                             WHERE id = {id} AND generation = {generation} AND state = 'checking'"
-                        ).update().await?;
-                        return Ok(());
+                        )
+                        .update()
+                        .await?;
+                        return self.give_up(source.root, error).await;
                     }
                 };
                 let (root, video) = (source.root.clone(), source.video.clone());
@@ -381,7 +440,7 @@ impl CheckEdition {
                 .update()
                 .await?;
             }
-            Err(reason) => self.block(reason).await?,
+            Err(reason) => self.give_up(source.root, reason).await?,
         }
         Ok(())
     }
@@ -434,6 +493,26 @@ impl CheckEdition {
             .update().await? > 0 {
             queue::bulk(vec![self]).await?;
         }
+        Ok(())
+    }
+
+    /// Block the title. If its folder is not there, everything requested in it waits instead.
+    async fn give_up(&self, root: PathBuf, reason: String) -> laravel::Result<()> {
+        // A folder that needs longer than this is as good as gone.
+        let look = timeout(Duration::from_secs(30), look_at(root)).await;
+        if matches!(look, Ok(Ok(true))) {
+            return self.block(reason).await;
+        }
+        let Self { id, generation } = *self;
+        db::query!(
+            "UPDATE editions SET unavailable = {AWAY}, state = 'queued', worker_pid = NULL,
+            generation = generation + 1
+            WHERE state IN ('queued', 'checking') AND unavailable = 0
+            AND root_id = (SELECT root_id FROM editions
+                WHERE id = {id} AND generation = {generation} AND state = 'checking')"
+        )
+        .update()
+        .await?;
         Ok(())
     }
 
