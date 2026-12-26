@@ -8,7 +8,7 @@ Reelign is a desktop application in development for finding and synchronizing ex
 
 ## Download Reelign
 
-GitHub builds every change to `master`. Open the newest [successful build](../../actions/workflows/build.yml?query=branch%3Amaster+event%3Apush+is%3Asuccess) and download the file for your computer under **Artifacts**. You need a GitHub account for the download, and GitHub deletes the files after 90 days.
+GitHub builds each new version. Open the newest [successful build](../../actions/workflows/build.yml?query=is%3Asuccess) marked `master` or with a version such as `v0.2.0`, and download the file for your computer under **Artifacts**. You need a GitHub account for the download, and GitHub deletes the files after 90 days.
 
 Reelign needs [FFmpeg](https://ffmpeg.org/) to read videos. The Linux builds need an x86-64 processor with AVX2. Intel has included it since 2013 and AMD since 2015, except in some low-cost models.
 
@@ -215,6 +215,14 @@ dev/drive.py start demo --media /path/to/videos
 ```
 
 The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed. This manual command defaults to one check. Add `--concurrency COUNT` to specify a different count.
+
+### Release a version
+
+GitHub builds the downloads only for a new version.
+
+1. Change `version` in `Cargo.toml` and run `cargo check` so that `Cargo.lock` follows. To try the build before merging, run `gh workflow run build.yml --ref BRANCH`.
+2. Merge both into `master`. This starts a build. Pushing a tag such as `v0.2.0` starts one too, but the files are always named after `Cargo.toml`.
+3. Check that the build passed. If GitHub had no Mac, run `gh run rerun RUN_ID --failed`. If something needs a fix, merge it and run `gh workflow run build.yml --ref master`.
 
 ## What Reelign will do
 
