@@ -78,8 +78,7 @@ def private(run):
     env = {**os.environ, **{name: str(folder) for name, folder in folders.items()}}
     env.pop("WAYLAND_DISPLAY", None)
     # File dialogs come from the session bus. The person's own bus would show them on the real screen.
-    if env.get("DBUS_SESSION_BUS_ADDRESS", "").startswith(("unix:path=/run/user/", "unix:abstract=")):
-        del env["DBUS_SESSION_BUS_ADDRESS"]
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
     for driver in Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"):
         env.setdefault("VK_ICD_FILENAMES", str(driver))
     return env
