@@ -492,7 +492,7 @@ async fn read_audio<T: Send + 'static>(
 
 /// Listens to one minute at a time, so a long film needs no more memory than a short one.
 fn detect(mut pcm: impl Read) -> Result<SpeechTrack, String> {
-    let mut detector = voice::detector(1)?;
+    let mut detector = voice::detector()?;
     let mut voice = Vec::new();
     loop {
         let minute = read_samples(&mut pcm, 60 * RATE)?;
