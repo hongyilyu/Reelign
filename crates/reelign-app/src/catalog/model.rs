@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
 };
@@ -163,6 +163,16 @@ impl Catalog {
     /// the download waits too.
     pub fn wants_speech_model(&self) -> bool {
         self.ai_stopped.is_none() && (self.active || !self.paused)
+    }
+
+    /// Note which saved copies Plex was told about after this was read.
+    pub fn note_refreshed(&mut self, copies: &HashSet<i64>) {
+        let editions = self.items.iter_mut().flat_map(|item| &mut item.editions);
+        for copy in editions.flat_map(|edition| &mut edition.publications) {
+            if copy.needs_refresh && copies.contains(&copy.id) {
+                (copy.needs_refresh, copy.refreshed, copy.detail) = (false, true, None);
+            }
+        }
     }
 }
 

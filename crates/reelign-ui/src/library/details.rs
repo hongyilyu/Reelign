@@ -252,6 +252,22 @@ impl Library {
                     el.child(note(detail.clone()))
                 }),
         );
+        // This button can go away at any time. Nothing may take its place under the pointer.
+        if publication.needs_refresh && refresh == Some(true) {
+            line = line.child(self.folder_action(
+                secondary(("retry-refresh", id as usize), "Retry Plex refresh").aria_label(
+                    format!(
+                        "Retry Plex refresh without saving {} again",
+                        publication.path.display()
+                    ),
+                ),
+                cx,
+                move |view, window, cx| {
+                    window.focus(&view.focus, cx);
+                    view.send(Command::RetryRefresh(id), cx);
+                },
+            ));
+        }
         if matches!(
             state,
             SaveState::Interrupted | SaveState::Saved | SaveState::Unverified | SaveState::Exported
@@ -275,21 +291,6 @@ impl Library {
                         },
                         cx,
                     )
-                },
-            ));
-        }
-        if publication.needs_refresh && refresh == Some(true) {
-            line = line.child(self.folder_action(
-                secondary(("retry-refresh", id as usize), "Retry Plex refresh").aria_label(
-                    format!(
-                        "Retry Plex refresh without saving {} again",
-                        publication.path.display()
-                    ),
-                ),
-                cx,
-                move |view, window, cx| {
-                    window.focus(&view.focus, cx);
-                    view.send(Command::RetryRefresh(id), cx);
                 },
             ));
         }

@@ -38,7 +38,10 @@ impl Fixture {
         fs::write(&video, b"video")?;
         fs::write(&source, ORIGINAL)?;
         let catalog = execute(Command::Add(vec![root.path().into()])).await?;
-        let item = &catalog.items[0].editions[0];
+        let folder = root.path().canonicalize()?;
+        let mut editions = catalog.items.iter().flat_map(|item| &item.editions);
+        let item = editions.find(|edition| edition.path.starts_with(&folder));
+        let item = item.ok_or(Error::Invalid("Missing film"))?;
         Ok(Self {
             root,
             video,
@@ -453,6 +456,8 @@ async fn refresh_failure_retries_only_the_verified_item_after_restart() -> Resul
                 .update()
                 .await?;
             let catalog = execute_with(save(approval), Some(&server)).await?;
+            let id = catalog.items[0].editions[0].publications[0].id;
+            let catalog = execute_with(Command::RetryRefresh(id), Some(&server)).await?;
             let saved = &catalog.items[0].editions[0].publications[0];
             assert!(saved.needs_refresh);
             assert_eq!(saved.state, SaveState::Saved);
@@ -472,13 +477,11 @@ async fn refresh_failure_retries_only_the_verified_item_after_restart() -> Resul
             );
             server.item.id.part -= 1;
             fs::write(&f.source, ORIGINAL.replace("Keep", "Edit"))?;
-            let catalog = execute_with(Command::RetryRefresh(id), Some(&server)).await?;
-            assert!(!catalog.items[0].editions[0].publications[0].needs_refresh);
-            assert!(
-                execute_with(Command::RetryRefresh(id), Some(&server))
-                    .await
-                    .is_err()
-            );
+            // The second click finds the work done.
+            for _ in 0..2 {
+                let catalog = execute_with(Command::RetryRefresh(id), Some(&server)).await?;
+                assert!(!catalog.items[0].editions[0].publications[0].needs_refresh);
+            }
             let after = f.output.metadata()?;
             assert_eq!(
                 (before.ino(), before.modified()?),

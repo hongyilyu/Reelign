@@ -296,6 +296,7 @@ async fn update_folders(lock: Arc<Mutex<PathBuf>>, command: Command) -> Snapshot
 pub struct Backend {
     video_sources: Arc<services::VideoSources>,
     requests: mpsc::Sender<Request>,
+    refreshes: Arc<Mutex<mpsc::UnboundedReceiver<i64>>>,
     runtime: Runtime,
 }
 
@@ -317,6 +318,7 @@ impl Backend {
             .build()?;
         let video_sources = Arc::new(services::VideoSources::new(dir.clone()));
         let (requests, mut inbox) = mpsc::channel::<Request>(8);
+        let (told, refreshes) = mpsc::unbounded_channel();
         runtime.spawn(async move {
             let folders = Arc::new(Mutex::new(dir.join("folders.lock")));
             let worker_lock = dir.join("worker.lock");
@@ -332,6 +334,14 @@ impl Backend {
             };
             let wake = Arc::new(Notify::new());
             let ai_wake = Arc::new(Notify::new());
+            let plex_wake = Arc::new(Notify::new());
+            tokio::spawn(catalog::supervise_refreshes(
+                app.clone(),
+                data.clone(),
+                catalog::REFRESH_PAUSES,
+                plex_wake.clone(),
+                told,
+            ));
             if let Some(exe) = executable {
                 let lane = catalog::Lane {
                     dir: data,
@@ -355,6 +365,7 @@ impl Backend {
                 match request {
                     Request::Execute(command, reply) if command.needs_folder_lock() => {
                         let (app, folders, wake) = (app.clone(), folders.clone(), wake.clone());
+                        let plex_wake = plex_wake.clone();
                         tokio::spawn(async move {
                             // A stalled share must not block the runtime's single async thread.
                             let result = tokio::task::spawn_blocking(move || {
@@ -367,6 +378,8 @@ impl Backend {
                                 "Background operation failed. Verify its status before retrying.",
                             )));
                             respond(reply, result, &wake);
+                            // Plex may have to hear about a new copy, or a drive is back.
+                            plex_wake.notify_one();
                         });
                     }
                     Request::Execute(command, reply) => {
@@ -395,6 +408,7 @@ impl Backend {
         });
         Ok(Self {
             requests,
+            refreshes: Arc::new(Mutex::new(refreshes)),
             runtime,
             video_sources,
         })
@@ -421,6 +435,12 @@ impl Backend {
     /// Return the current catalog after executing a command.
     pub fn execute(&self, command: Command) -> impl Future<Output = Snapshot> + use<> {
         self.request(move |reply| Request::Execute(command, reply))
+    }
+
+    /// The next saved copy that Plex was told about in the background.
+    pub fn refreshed(&self) -> impl Future<Output = Option<i64>> + use<> {
+        let refreshes = self.refreshes.clone();
+        async move { refreshes.lock().await.recv().await }
     }
 
     /// Read at least one stored candidate without opening the media folder.
