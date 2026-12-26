@@ -1,4 +1,4 @@
-//! Local, bounded media decoding. Only the speech decisions survive a batch.
+//! Local, bounded media decoding. No sound survives it, only what was heard.
 
 use std::{
     collections::BTreeSet,
@@ -25,7 +25,9 @@ use crate::{
     Backend, Comparison, Target, comparison, discovery,
     voice::{self, RATE},
 };
+mod heard;
 pub(super) mod subtitles;
+pub(super) use heard::{Heard, LastHeard};
 
 /// A local video and the audio stream to use as its timing source.
 #[derive(Clone, Debug)]
@@ -101,7 +103,7 @@ struct Format {
     start_time: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 struct Stream {
     index: u32,
     codec_type: String,
@@ -112,7 +114,7 @@ struct Stream {
     disposition: Disposition,
 }
 
-#[derive(Default, Clone, Debug, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Deserialize)]
 struct Tags {
     language: Option<String>,
     title: Option<String>,
@@ -129,7 +131,7 @@ impl Tags {
     }
 }
 
-#[derive(Default, Clone, Debug, Deserialize)]
+#[derive(Default, Clone, Debug, PartialEq, Deserialize)]
 #[serde(default)]
 struct Disposition {
     default: u8,
@@ -158,7 +160,7 @@ impl Backend {
         video: Video,
         paths: Vec<PathBuf>,
     ) -> impl Future<Output = Result<Comparison, String>> + use<> {
-        self.background(analyze(video, paths))
+        self.background(analyze(video, paths, self.heard.clone()))
     }
 
     /// Compare additional local files without repeating network searches.
@@ -203,7 +205,7 @@ impl Backend {
         previous: Option<Arc<Comparison>>,
         defaults: &[Target],
     ) -> impl Future<Output = Result<Comparison, String>> + use<> {
-        let video_sources = self.video_sources.clone();
+        let (video_sources, last) = (self.video_sources.clone(), self.heard.clone());
         let defaults = if defaults.is_empty() {
             &[Target::English]
         } else {
@@ -246,7 +248,7 @@ impl Backend {
                 Ok(None) => {}
             }
             if batch.candidates.is_empty() {
-                match analyze_if_needed(video, &report).await {
+                match analyze_if_needed(video, &report, last).await {
                     Ok(analyzed) => batch = analyzed,
                     Err(error) => {
                         batch.analysis_error = Some(error);
@@ -280,15 +282,16 @@ impl Backend {
 pub(crate) async fn analyze_if_needed(
     video: Video,
     search: &crate::services::Report,
+    last: LastHeard,
 ) -> Result<Comparison, String> {
     if video.found_count() == 0 && !search.downloaded() {
         return Ok(Comparison::empty(video.path));
     }
     let paths = video.nearby().to_vec();
-    analyze(video, paths).await
+    analyze(video, paths, last).await
 }
 
-async fn analyze(video: Video, paths: Vec<PathBuf>) -> Result<Comparison, String> {
+async fn analyze(video: Video, paths: Vec<PathBuf>, last: LastHeard) -> Result<Comparison, String> {
     let metadata = tokio::fs::metadata(&video.path)
         .await
         .map_err(|err| err.to_string())?;
@@ -296,12 +299,11 @@ async fn analyze(video: Video, paths: Vec<PathBuf>) -> Result<Comparison, String
         return Err("Choose a local video file.".into());
     }
     let id = (metadata.dev(), metadata.ino());
-    let track = decode(&video).await?;
-    let extra = subtitles::read(&video).await;
+    let heard = last.hear(&video, &metadata).await?;
     // Blocking tasks cannot be aborted once started. Stop between files.
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
-    spawn_blocking(move || comparison::from_speech(video, id, paths, track, extra, stop))
+    spawn_blocking(move || comparison::from_speech(video, id, paths, heard, stop))
         .await
         .map_err(|e| format!("Comparison stopped ({e})"))
 }

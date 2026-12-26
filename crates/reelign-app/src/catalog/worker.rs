@@ -599,7 +599,7 @@ async fn compare(
             (target, gaps.cloned().unwrap_or_default())
         })
         .collect();
-    let analysis = video::analyze_if_needed(video, &search).await;
+    let analysis = video::analyze_if_needed(video, &search, video::LastHeard::default()).await;
     let selected = targets.to_vec();
     let lookup = source.lookup.clone();
     let mut report = tokio::task::spawn_blocking(move || match analysis {
