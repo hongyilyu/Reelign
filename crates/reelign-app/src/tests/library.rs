@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use super::*;
 
@@ -587,6 +587,27 @@ fn unmounted_directory_cannot_empty_a_saved_inventory() -> Result<(), Error> {
     assert_eq!(rescan()?, unavailable);
     fs::hard_link(offline.join("Film.mkv"), mount.join("Film.mkv"))?;
     assert_eq!(rescan()?, saved);
+    Ok(())
+}
+
+#[test]
+fn one_unreadable_folder_fails_the_scan_and_keeps_the_library() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let folder = |n: usize| media.path().join(format!("Film {n}"));
+    for n in 10..20 {
+        fs::create_dir(folder(n))?;
+        fs::write(folder(n).join("Film.mkv"), b"test")?;
+    }
+    let backend = Backend::start_in(data.path().into())?;
+    let saved = backend.send(Command::Add(vec![media.path().into()]))?;
+    fs::write(folder(10).join("New.mkv"), b"test")?;
+    // The files can be listed but not looked at.
+    fs::set_permissions(folder(15), fs::Permissions::from_mode(0o444))?;
+    let failed = backend.send(Command::Rescan(saved.roots[0].id));
+    fs::set_permissions(folder(15), fs::Permissions::from_mode(0o755))?;
+    assert!(matches!(failed, Err(Error::Folder(err)) if err.to_string().contains("Film 15")));
+    assert_eq!(backend.send(Command::List)?, saved);
     Ok(())
 }
 

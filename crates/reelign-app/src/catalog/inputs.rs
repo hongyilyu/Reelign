@@ -2,8 +2,13 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    panic,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
 };
 
 use crate::discovery::Sidecars;
@@ -30,17 +35,44 @@ pub(super) struct Inventory {
 
 pub(super) fn inventory(root: &Path, preferred: &HashSet<PathBuf>) -> io::Result<Inventory> {
     let before = identity(root)?;
-    let mut folders = HashMap::new();
-    let mut files = vec![];
     let mut directories = HashSet::new();
-    for file in scan::walk(root, &mut directories, preferred)? {
-        let parent = file.path.parent().unwrap_or(root);
-        let sidecars = folders
-            .entry(parent.to_owned())
-            .or_insert_with(|| Arc::new(Sidecars::read(parent)));
-        let inputs = collect(&file.path, sidecars.clone())?;
-        files.push((file, inputs));
-    }
+    let found = scan::walk(root, &mut directories, preferred)?;
+    let folders: HashMap<_, _> = found
+        .iter()
+        .map(|file| (file.path.parent().unwrap_or(root), OnceLock::new()))
+        .collect();
+    let failed = AtomicBool::new(false);
+    // Look at the files of a folder right after listing it, while a share still has their metadata.
+    let read = |part: &[Found]| -> io::Result<Vec<_>> {
+        part.iter()
+            .take_while(|_| !failed.load(Ordering::Relaxed))
+            .map(|file| {
+                let parent = file.path.parent().unwrap_or(root);
+                let sidecars = folders[parent].get_or_init(|| Arc::new(Sidecars::read(parent)));
+                collect(&file.path, sidecars.clone())
+                    .inspect_err(|_| failed.store(true, Ordering::Relaxed))
+            })
+            .collect()
+    };
+    // A scan of a share mostly waits for answers.
+    let inputs = thread::scope(|scope| {
+        let readers: Vec<_> = found
+            .chunks(found.len().div_ceil(8).max(1))
+            .map(|part| scope.spawn(move || read(part)))
+            .collect();
+        readers
+            .into_iter()
+            .map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|err| panic::resume_unwind(err))
+            })
+            .collect::<io::Result<Vec<_>>>()
+    })?;
+    let files = found
+        .into_iter()
+        .zip(inputs.into_iter().flatten())
+        .collect();
     if identity(root)? != before {
         return Err(io::Error::other(
             "The folder changed during the scan. Try again.",
@@ -149,6 +181,31 @@ fn collect(video: &Path, sidecars: Arc<Sidecars>) -> io::Result<Inputs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_keep_their_order_and_inputs_when_folders_are_read_at_once() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut videos = vec![];
+        // Parts of four files split these folders. `B` sorts between the files of its parent.
+        for n in 10..20 {
+            let folder = root.path().join(format!("Film {n}"));
+            fs::create_dir_all(folder.join("B"))?;
+            for name in ["A", "B/B", "C"] {
+                videos.push(folder.join(format!("{name}.mkv")));
+                fs::write(folder.join(format!("{name}.mkv")), [])?;
+                fs::write(folder.join(format!("{name}.en.srt")), name)?;
+            }
+        }
+        let files = inventory(root.path(), &HashSet::new())?.files;
+        assert!(files.iter().map(|(file, _)| &file.path).eq(&videos));
+        for (file, inputs) in files {
+            let expected = current(&file.path)?;
+            assert_eq!(inputs.stamp, expected.stamp);
+            assert_eq!(inputs.candidates, [file.path.with_extension("en.srt")]);
+            assert_eq!(inputs.candidates, expected.candidates);
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_previous_prefix_match_can_be_excluded_only_after_confirming_its_presence() -> io::Result<()>
