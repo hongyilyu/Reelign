@@ -85,7 +85,16 @@ async fn read(request: RequestBuilder, download: bool) -> Remote<Vec<u8>> {
         StatusCode::OK => {}
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(Failure::Access),
         StatusCode::TOO_MANY_REQUESTS | StatusCode::NOT_ACCEPTABLE => {
-            return Err(Failure::Throttled(retry_at(response.headers())));
+            let until = retry_at(response.headers());
+            // OpenSubtitles also answers 406 for an unknown file. Only a used-up day names its
+            // reset, which is at midnight UTC.
+            if download
+                && let Ok(body) = limited(response).await
+                && String::from_utf8_lossy(&body).contains("reset_time_utc")
+            {
+                return Err(Failure::Quota((now() / 86_400 + 1) * 86_400));
+            }
+            return Err(Failure::Throttled(until));
         }
         StatusCode::NOT_FOUND | StatusCode::GONE if download => return Err(Failure::Expired),
         _ => return Err(Failure::Unavailable),

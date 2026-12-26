@@ -1,18 +1,14 @@
 name: Build
 
+# Runs for a version tag such as v0.1.0, and `new-version.yml` starts it when the version changes on `master`.
+# To try a packaging change: `gh workflow run build.yml --ref BRANCH`.
 on:
-  pull_request:
   push:
-    branches: [master]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
   contents: read
-
-# A newer push to a pull request replaces its older run. Other runs always finish.
-concurrency:
-  group: build-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: true
 
 jobs:
   appimage:

@@ -157,7 +157,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             {
                 tx.query(
                     "UPDATE editions SET generation = generation + 1, revision = NULL, state = 'idle',
-                    error = NULL, results = NULL, source_retry = NULL, search_request = NULL, source_summary = NULL",
+                    error = NULL, results = NULL, search_request = NULL, source_summary = NULL",
                 )
                 .update()
                 .await?;
@@ -449,7 +449,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
     let mut existing = HashMap::new();
     for row in db::query!(
         tx,
-        "SELECT id, path, fingerprint,
+        "SELECT id, path, fingerprint, title, season, episode, ambiguous, unavailable,
          (results IS NOT NULL OR previews IS NOT NULL OR audio IS NOT NULL) AS has_evidence
          FROM editions WHERE root_id = {root_id}"
     )
@@ -462,6 +462,13 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                 row.try_get::<i64>("id")?,
                 row.try_get::<Vec<u8>>("fingerprint")?,
                 row.try_get::<bool>("has_evidence")?,
+                row.try_get::<bool>("unavailable")?,
+                (
+                    row.try_get::<String>("title")?,
+                    row.try_get::<Option<i64>>("season")?,
+                    row.try_get::<Option<i64>>("episode")?,
+                    row.try_get::<bool>("ambiguous")?,
+                ),
             ),
         );
     }
@@ -471,7 +478,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
         let season = file.season.map(i64::from);
         let episode = file.episode.map(i64::from);
         let ambiguous = file.ambiguous;
-        if let Some((id, old, has_evidence)) = existing.get(&file.path) {
+        if let Some((id, old, has_evidence, away, name)) = existing.get(&file.path) {
             let changed = old != stamp;
             let policy = if *has_evidence {
                 inputs::VideoPolicy::RequireMatch
@@ -482,31 +489,31 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                 continue;
             }
             let id = *id;
-            db::query!(
-                tx,
-                "UPDATE editions SET unavailable = 0 WHERE id = {id} AND unavailable = 1"
-            )
-            .update()
-            .await?;
-            db::query!(
-                tx,
-                "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
-                ambiguous = {ambiguous}, generation = generation + 1, revision = NULL,
-                state = CASE WHEN state IN ('queued','checking') THEN 'queued'
-                    WHEN state = 'paused' THEN 'paused' ELSE 'idle' END,
-                results = NULL, previews = NULL, audio = NULL, error = NULL,
-                source_retry = NULL, search_request = NULL, source_summary = NULL
-                WHERE id = {id} AND (title != {title} OR season IS NOT {season}
-                OR episode IS NOT {episode} OR ambiguous != {ambiguous})"
-            )
-            .update()
-            .await?;
+            if *away {
+                db::query!(tx, "UPDATE editions SET unavailable = 0 WHERE id = {id}")
+                    .update()
+                    .await?;
+            }
+            if *name != (title.clone(), season, episode, ambiguous) {
+                db::query!(
+                    tx,
+                    "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
+                    ambiguous = {ambiguous}, generation = generation + 1, revision = NULL,
+                    state = CASE WHEN state IN ('queued','checking') THEN 'queued'
+                        WHEN state = 'paused' THEN 'paused' ELSE 'idle' END,
+                    results = NULL, previews = NULL, audio = NULL, error = NULL,
+                    source_retry = NULL, search_request = NULL, source_summary = NULL
+                    WHERE id = {id}"
+                )
+                .update()
+                .await?;
+            }
             if changed {
                 db::query!(
                     tx,
                     "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1, revision = NULL,
                     state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL,
-                    source_retry = NULL, search_request = NULL, source_summary = NULL
+                    search_request = NULL, source_summary = NULL
                     WHERE id = {id}"
                 )
                 .update()

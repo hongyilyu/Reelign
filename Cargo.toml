@@ -23,5 +23,19 @@ expect_used = "warn"
 [profile.dev.package.reelign-align]
 opt-level = 3
 
+# Hashing the sound of a film or a downloaded model takes many times longer without this.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.dev.package."*"]
 debug = false
+
+# These find the encoding and language of subtitles. Without this, tests that read many files are slow.
+[profile.dev.package.chardetng]
+opt-level = 3
+
+[profile.dev.package.encoding_rs]
+opt-level = 3
+
+[profile.dev.package.whichlang]
+opt-level = 3

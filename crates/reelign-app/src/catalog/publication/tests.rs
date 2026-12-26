@@ -671,7 +671,11 @@ async fn a_copy_deleted_outside_the_app_reopens_its_title_on_the_next_scan() -> 
     let app = boot(data.path().into()).await?;
     app.scope(async || {
         let f = Fixture::new().await?;
-        execute(save(f.approve(Proposal::Offset).await?)).await?;
+        let approval = f.approve(Proposal::Offset).await?;
+        // An interrupted save that replaces nothing must not hide the deleted copy.
+        let plan = Plan::load(reviewed(approval), None).await?;
+        plan.intent(Save::Export, None).await?;
+        execute(save(approval)).await?;
         let state = async || {
             let catalog = execute(Command::Rescan(f.folder)).await?;
             Ok::<_, Error>(catalog.items[0].editions[0].publications[0].state)

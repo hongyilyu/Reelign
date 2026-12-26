@@ -8,7 +8,7 @@ Reelign is a desktop application in development for finding and synchronizing ex
 
 ## Download Reelign
 
-GitHub builds every change to `master`. Open the newest [successful build](../../actions/workflows/build.yml?query=branch%3Amaster+event%3Apush+is%3Asuccess) and download the file for your computer under **Artifacts**. You need a GitHub account for the download, and GitHub deletes the files after 90 days.
+GitHub builds each new version. Open the newest [successful build](../../actions/workflows/build.yml?query=is%3Asuccess) marked `master` or with a version such as `v0.2.0`, and download the file for your computer under **Artifacts**. You need a GitHub account for the download, and GitHub deletes the files after 90 days.
 
 Reelign needs [FFmpeg](https://ffmpeg.org/) to read videos. The Linux builds need an x86-64 processor with AVX2. Intel has included it since 2013 and AMD since 2015, except in some low-cost models.
 
@@ -162,11 +162,13 @@ AI timing only moves lines. It never changes, translates or adds text. It accept
 
 ### Development checks
 
-The [speech tests](crates/reelign-align/tests/speech.rs) cover delays, speeds, cuts, silence and dialogue that repeats. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video in a temporary folder, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. The same command tests styled embedded tracks and retries against local service doubles with temporary video and catalog files.
+In a new checkout on Linux, run `dev/warm-build` first. The first run on a computer compiles the dependencies and keeps them in `~/.cache/reelign-builds`, which takes about 3 GB. After that, every other checkout gets a copy within seconds. Its tests, Clippy and development builds compile only Reelign itself, but a release build still compiles everything. After a change to `Cargo.lock`, a `Cargo.toml` or the Rust version, the next run compiles the dependencies again. The script also removes stored builds that nobody used for two weeks.
+
+The [speech tests](crates/reelign-align/tests/speech.rs) cover delays, speeds, cuts, silence and dialogue that repeats. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video, which stays in the target folder for the next run, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. The same command tests styled embedded tracks and retries against local service doubles with temporary video and catalog files.
 
 ```sh
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored --nocapture --skip ai::trial
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib -- --ignored --nocapture --skip ai::trial
 ```
 
 The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/ground_truth.rs). Independent editions still need separate evaluation.
@@ -177,28 +179,49 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 ```
 
+GitHub runs `cargo test --locked --workspace` for every pull request and every change to `master`. The other checks run only on your computer.
+
+To click through the app, use the development build, `target/debug/reelign`. The slow parts, speech recognition and the comparison of times, are optimized in it too. It has two settings for tests that a release build doesn't have:
+
+- `REELIGN_OPENAI_URL=http://127.0.0.1:PORT` sends the questions of AI timing to a stand-in on this computer.
+- `REELIGN_SPEECH=FOLDER` keeps recognized speech in that folder. Another test library with the same films then has it within seconds instead of minutes. After any change to the recognition, its models or its dependencies, the app listens again. Leave it unset when you test recognition itself, pausing or quitting, and for one short film in every final app check.
+
 The optional [AI timing trial](crates/reelign-app/src/ai/trial.rs) runs speech recognition, matching and placement on real films and compares the result with times found independently. It needs the speech model, an OpenAI key and your own films. Its first lines describe the folder.
 
 ```sh
 cargo build --locked --release -p reelign-ui
-REELIGN_TRIAL=/path/to/trial REELIGN_BIN="$PWD/target/release/reelign" cargo test --locked --release -p reelign-app --lib ai::trial -- --ignored --nocapture
+REELIGN_TRIAL=/path/to/trial REELIGN_BIN="$PWD/target/release/reelign" cargo test --locked --release -p reelign-app -p reelign-ui --lib ai::trial -- --ignored --nocapture
 ```
 
 To compare the five synthetic subtitle-only tracks with [FFsubsync](https://github.com/smacke/ffsubsync) and [ALASS](https://github.com/kaegi/alass), install `ffsubsync` and `alass-cli` on your PATH and run the optional test below. The [benchmark](crates/reelign-app/tests/baselines.rs) uses temporary SRT files and reports median, 95th-percentile and maximum error across all 144 entry boundaries per track. Neither tool is needed to run Reelign.
 
 ```sh
-cargo test --locked -p reelign-app --test baselines -- --ignored --nocapture
+cargo test --locked -p reelign-app -p reelign-ui --test baselines -- --ignored --nocapture
 ```
 
 The [Linux source tests](crates/reelign-app/src/services/tests/library.rs) use the same executable, two temporary media folders and loopback service doubles to check retries, stale results, preview access and saved downloads. The [Linux library test](crates/reelign-app/src/tests/library.rs) creates temporary media and an isolated catalog. It checks 30 episodes, three duplicate editions, two targets, cancellation, a killed worker, offline cue inspection and invalidation after a subtitle changes. It needs FFmpeg and the desktop executable.
 
 ```sh
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib interrupted_worker -- --ignored
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib supervised_worker -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib interrupted_worker -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib supervised_worker -- --ignored
+```
+
+To click through the real app on Linux without a screen, use [dev/drive.py](dev/drive.py). It opens the app on a virtual display with a copy of your videos and its own settings, so your library stays untouched. Each command returns once the window has come to rest. Its first lines list the commands and what to install.
+
+```sh
+dev/drive.py start demo --media /path/to/videos
 ```
 
 The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed. This manual command defaults to one check. Add `--concurrency COUNT` to specify a different count.
+
+### Release a version
+
+GitHub builds the downloads only for a new version.
+
+1. Change `version` in `Cargo.toml` and run `cargo check` so that `Cargo.lock` follows. To try the build before merging, run `gh workflow run build.yml --ref BRANCH`.
+2. Merge both into `master`. This starts a build. Pushing a tag such as `v0.2.0` starts one too, but the files are always named after `Cargo.toml`.
+3. Check that the build passed. If GitHub had no Mac, run `gh run rerun RUN_ID --failed`. If something needs a fix, merge it and run `gh workflow run build.yml --ref master`.
 
 ## What Reelign will do
 

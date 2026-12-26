@@ -1,0 +1,31 @@
+name: Test
+
+# The runs on `master` store the compiled dependencies that pull requests start from.
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# A newer push to a pull request replaces its older run. Other runs always finish.
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libxkbcommon-x11-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ hashFiles('packaging/portable.toml') }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      # The stored whisper.cpp has to run on whatever processor the next computer has.
+      - run: cargo test --locked --workspace --config packaging/portable.toml

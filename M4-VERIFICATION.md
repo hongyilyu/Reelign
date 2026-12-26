@@ -5,9 +5,9 @@ The desktop can prepare a clear result and leave playable tracks alone. Writing 
 ## Reproduce the isolated tests
 
 ```sh
-cargo test --locked -p reelign-app --lib publication -- --nocapture
+cargo test --locked -p reelign-app -p reelign-ui --lib publication -- --nocapture
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib -- --ignored
 ```
 
 The [publication suite](crates/reelign-app/src/catalog/publication/tests.rs) uses private temporary directories and SQLite catalogs. Run it as a regular user on a filesystem with extended attributes and exclusive rename support. It tests stale generations, same-length edits with restored modification times, disconnection, read-only permissions, conflicting targets, concurrent file creation, stage corruption, restart, backup, replacement and undo. A Plex double fails the first request. After restart it rejects changes to the server, section, item, media, part and lookup metadata. Retrying only the verified item leaves the output inode and modification time unchanged.

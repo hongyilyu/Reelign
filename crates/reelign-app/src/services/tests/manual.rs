@@ -12,7 +12,7 @@ use crate::{
 async fn one_online_request_uses_folder_identity_and_only_the_chosen_language() -> Test {
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, movie) = spoken_episode(root).await?;
+    let (media, movie) = spoken_episode(root)?;
     let season = media.join("Show/Season 02");
     fs::create_dir_all(&season)?;
     let video = season.join("E04.mp4");
@@ -252,7 +252,7 @@ async fn search_after_restart(
 async fn fresh_search_can_replace_a_mislabeled_archive() -> Test {
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, movie) = spoken_episode(root).await?;
+    let (media, movie) = spoken_episode(root)?;
     fs::rename(movie, media.join("Film (2025).mp4"))?;
     let mut replies = vec![];
     for name in ["Film.fr.CA.srt", "fr-CA.srt", "It.en.srt"] {
@@ -281,7 +281,7 @@ async fn fresh_search_can_replace_a_mislabeled_archive() -> Test {
 async fn fresh_search_rechecks_selection_and_keeps_other_languages() -> Test {
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, movie) = spoken_episode(root).await?;
+    let (media, movie) = spoken_episode(root)?;
     fs::rename(movie, media.join("Show.S02E04.mkv"))?;
     let late = fs::read(root.join("late.srt"))?;
     let server = Server::serve(|_| {

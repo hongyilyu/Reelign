@@ -1,0 +1,31 @@
+name: New version
+
+# Starts a build when `version` in Cargo.toml changes on `master`. This is a workflow of its own, so
+# that every successful run of `build.yml` has files to download.
+on:
+  push:
+    branches: [master]
+    paths: [Cargo.toml]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  build:
+    name: Start a build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version() { git show "$1:Cargo.toml" | sed -n 's/^version = "\(.*\)"$/\1/p'; }
+          before=$(version "$BEFORE")
+          after=$(version HEAD)
+          echo "$before -> $after"
+          if [ "$before" != "$after" ]; then gh workflow run build.yml --ref "$GITHUB_REF_NAME"; fi

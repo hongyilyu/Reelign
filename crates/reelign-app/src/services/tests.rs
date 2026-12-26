@@ -139,14 +139,19 @@ async fn discover(sources: &Sources, report: Report) -> Report {
             Some(&lookup()),
             &BTreeSet::from(["en".into()]),
             report,
+            &[],
         )
         .await
 }
 
 fn open_hit() -> Vec<u8> {
+    open_file("en", 42)
+}
+
+fn open_file(language: &str, id: u64) -> Vec<u8> {
     ok(json!({"data":[{"attributes":{
-        "language":"en", "feature_details":{"feature_type":"Episode","parent_title":"Show","feature_id":42,"parent_feature_id":4,"season_number":2,"episode_number":4},
-        "files":[{"file_id":41,"file_name":"Show.S02E05"},{"file_id":42,"file_name":"Show.S02E04"}]
+        "language":language, "feature_details":{"feature_type":"Episode","parent_title":"Show","feature_id":42,"parent_feature_id":4,"season_number":2,"episode_number":4},
+        "files":[{"file_id":41,"file_name":"Show.S02E05"},{"file_id":id,"file_name":"Show.S02E04"}]
     }}]}))
 }
 
@@ -372,6 +377,7 @@ async fn plex_does_not_guess_a_part_or_follow_a_partial_prefix() -> Test {
             None,
             &BTreeSet::new(),
             Report::default(),
+            &[],
         )
         .await;
     assert!(matches!(
@@ -433,6 +439,7 @@ async fn retry_refreshes_a_missing_part_and_finds_an_embedded_selection() -> Tes
             None,
             &sources.languages,
             report,
+            &[],
         )
     };
     let report = search(Report::default()).await;
@@ -471,6 +478,7 @@ async fn provider_cooldown_applies_to_other_videos_but_not_other_providers() -> 
             }),
             &BTreeSet::from(["en".into()]),
             Report::default(),
+            &[],
         )
         .await;
     assert!(matches!(
@@ -479,6 +487,41 @@ async fn provider_cooldown_applies_to_other_videos_but_not_other_providers() -> 
     ));
     assert!(matches!(report.attempts[1].result, Ok(Outcome::Empty)));
     assert_eq!(server.requests().len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_used_up_day_stops_opensubtitles_downloads_but_not_searches() -> Test {
+    let used_up = r#"{"requests":21,"remaining":-1,"reset_time_utc":"2026-05-29T23:59:59.000Z"}"#;
+    let server = Server::serve(|_| {
+        vec![
+            open_hit(),
+            response("406 Not Acceptable", r#"{"message":"Invalid file_id"}"#),
+            open_hit(),
+            response("406 Not Acceptable", used_up),
+            open_hit(),
+            ok(json!({"data":[]})),
+        ]
+    })
+    .await?;
+    let config = json!({"opensubtitles":true});
+    let report = discover(&server.sources(config.clone())?, Report::default()).await;
+    let Err(Failure::Throttled(until)) = report.attempts[0].result else {
+        panic!("an unknown file is not a used-up day")
+    };
+    assert!(until <= http::now() + 60);
+
+    let sources = server.sources(config)?;
+    for requests in [4, 5] {
+        let report = discover(&sources, Report::default()).await;
+        let Err(Failure::Quota(until)) = report.attempts[0].result else {
+            panic!("used-up day ignored")
+        };
+        assert!(until % 86_400 == 0 && until > http::now() && until <= http::now() + 86_400);
+        assert_eq!(server.requests().len(), requests);
+    }
+    let report = discover(&sources, Report::default()).await;
+    assert!(matches!(report.attempts[0].result, Ok(Outcome::Empty)));
     Ok(())
 }
 
@@ -608,7 +651,7 @@ async fn listing_throttle_stops_other_languages_and_preserves_the_selection() ->
     let sources = server.sources(plex_config(&server.url, true))?;
     let langs = BTreeSet::from(["zh-cn".to_string(), "zh-tw".to_string(), "en".to_string()]);
     let report = sources
-        .discover(Path::new(FILE), None, &langs, Report::default())
+        .discover(Path::new(FILE), None, &langs, Report::default(), &[])
         .await;
     assert_eq!(report.attempts.len(), 3);
     assert!(matches!(
@@ -842,7 +885,7 @@ async fn opensubtitles_requires_one_feature_before_requesting_a_ticket() -> Test
     for query in [lookup(), lookup(), movie] {
         let result = sources
             .providers
-            .opensubtitles(&sources.client, &query, "en")
+            .opensubtitles(&sources.client, &query, "en", &[])
             .await;
         assert!(matches!(result, Err(Failure::Ambiguous)));
     }

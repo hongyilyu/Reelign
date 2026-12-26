@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use super::*;
 
@@ -210,6 +210,45 @@ fn rescanning_movies_keeps_unchanged_ids_and_separates_years() -> Result<(), Err
     ]))?;
     assert_eq!(cleaned.items, after.items[1..]);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_rescan_corrects_the_name_of_an_unchanged_file() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let shelf = media.path().join("Shelf");
+    fs::create_dir(&shelf)?;
+    fs::write(shelf.join("Valley.S01E01.mkv"), [])?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let run = catalog::execute;
+        let alone = run(Command::Add(vec![media.path().into()])).await?;
+        assert!(alone.items[0].ambiguous);
+        let id = alone.items[0].editions[0].id;
+        // A second show makes it clear that the folder is not the show.
+        fs::write(shelf.join("Harbor.S01E01.mkv"), [])?;
+        let rescan = async || run(Command::Rescan(alone.roots[0].id)).await.map(any_check);
+        let named = rescan().await?;
+        let valley = &named.items[1];
+        assert_eq!((valley.title.as_str(), valley.ambiguous), ("Valley", false));
+        assert_eq!(valley.editions[0].id, id);
+        for (title, season, episode, ambiguous) in [
+            ("Ridge", 1, 1, false),
+            ("Valley", 2, 1, false),
+            ("Valley", 1, 2, false),
+            ("Valley", 1, 1, true),
+        ] {
+            db::query!(
+                "UPDATE editions SET title = {title}, season = {season}, episode = {episode},
+                ambiguous = {ambiguous} WHERE id = {id}"
+            )
+            .update()
+            .await?;
+            assert_eq!(rescan().await?, named);
+        }
+        Ok::<_, Error>(())
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]
@@ -548,6 +587,27 @@ fn unmounted_directory_cannot_empty_a_saved_inventory() -> Result<(), Error> {
     assert_eq!(rescan()?, unavailable);
     fs::hard_link(offline.join("Film.mkv"), mount.join("Film.mkv"))?;
     assert_eq!(rescan()?, saved);
+    Ok(())
+}
+
+#[test]
+fn one_unreadable_folder_fails_the_scan_and_keeps_the_library() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let folder = |n: usize| media.path().join(format!("Film {n}"));
+    for n in 10..20 {
+        fs::create_dir(folder(n))?;
+        fs::write(folder(n).join("Film.mkv"), b"test")?;
+    }
+    let backend = Backend::start_in(data.path().into())?;
+    let saved = backend.send(Command::Add(vec![media.path().into()]))?;
+    fs::write(folder(10).join("New.mkv"), b"test")?;
+    // The files can be listed but not looked at.
+    fs::set_permissions(folder(15), fs::Permissions::from_mode(0o444))?;
+    let failed = backend.send(Command::Rescan(saved.roots[0].id));
+    fs::set_permissions(folder(15), fs::Permissions::from_mode(0o755))?;
+    assert!(matches!(failed, Err(Error::Folder(err)) if err.to_string().contains("Film 15")));
+    assert_eq!(backend.send(Command::List)?, saved);
     Ok(())
 }
 

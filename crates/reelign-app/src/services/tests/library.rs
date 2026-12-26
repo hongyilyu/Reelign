@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Command, EditionState, Gap, Problem, Target, Verdict, boot,
     catalog::{execute, inspect},
+    tests::spoken,
 };
 use tokio::process::Command as Process;
 
@@ -424,15 +425,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
     use laravel::db;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dialogue.py");
-    assert!(
-        Process::new("python3")
-            .arg(script)
-            .current_dir(root)
-            .status()
-            .await?
-            .success()
-    );
+    spoken::copy_into(root)?;
     let media = root.join("TV");
     fs::create_dir_all(media.join("Subs"))?;
     let video = media.join("Show.S02E04.mkv");
@@ -586,18 +579,8 @@ pub(super) fn close(time: &std::ops::Range<u32>, start: u32, end: u32) -> bool {
     time.start.abs_diff(start) <= 100 && time.end.abs_diff(end) <= 100
 }
 
-pub(super) async fn spoken_episode(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    assert!(
-        Process::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/dialogue.py"
-            ))
-            .current_dir(root)
-            .status()
-            .await?
-            .success()
-    );
+pub(super) fn spoken_episode(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    spoken::copy_into(root)?;
     let media = root.join("TV");
     fs::create_dir(&media)?;
     let video = media.join("Show.S02E04.mp4");
@@ -611,7 +594,7 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
     use crate::{Proposal, Save, catalog::run_pending};
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, video) = spoken_episode(root).await?;
+    let (media, video) = spoken_episode(root)?;
     let late = fs::read(root.join("late.srt"))?;
     let mixed = video.with_extension("ru.en.srt");
     fs::write(&mixed, &late)?;
@@ -713,7 +696,7 @@ async fn one_line_out_of_step_does_not_keep_a_file_from_its_fix() -> Test {
 
     let area = tempfile::tempdir()?;
     let root = area.path();
-    let (media, video) = spoken_episode(root).await?;
+    let (media, video) = spoken_episode(root)?;
     let truth: Vec<[u32; 2]> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
     let source = video.with_extension("en.srt");
     let app = boot(root.join("reelign"))
@@ -772,6 +755,62 @@ async fn one_line_out_of_step_does_not_keep_a_file_from_its_fix() -> Test {
                 assert_eq!(fs::read_to_string(&source)?, text);
             }
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires FFmpeg, Python 3 and eSpeak NG"]
+async fn a_new_language_keeps_the_fix_that_was_found_when_no_downloads_are_left() -> Test {
+    use crate::catalog::run_pending;
+    let data = tempfile::tempdir()?;
+    let root = data.path();
+    let (media, _) = spoken_episode(root)?;
+    let late = fs::read(root.join("late.srt"))?;
+    let server = Server::serve(|url| {
+        vec![
+            open_hit(),
+            ok(json!({"link":format!("{url}ticket"), "file_name":"Show.S02E04.en.srt"})),
+            response("200 OK", &late),
+            open_hit(),
+            open_file("fr", 43),
+            response("406 Not Acceptable", ""),
+        ]
+    })
+    .await?;
+    let sources = Arc::new(LibrarySources {
+        automatic: true,
+        sources: Ok(Some(server.sources(json!({"opensubtitles":true}))?)),
+        revision: Default::default(),
+        discovery: Default::default(),
+    });
+    let app = boot(root.join("reelign"))
+        .await
+        .map_err(crate::Error::from)?;
+    app.scope(async || {
+        let list = execute(Command::Add(vec![media])).await?;
+        let id = list.items[0].editions[0].id;
+        for targets in [vec![Target::English], vec![Target::English, Target::French]] {
+            execute(Command::Targets(targets)).await?;
+            execute(Command::Check {
+                editions: vec![id],
+                recheck: false,
+            })
+            .await?;
+            run_pending(sources.clone()).await?;
+            let list = execute(Command::List).await?;
+            let english = &list.items[0].editions[0].results[0];
+            assert_eq!(
+                about(english.verdict),
+                Verdict::Fix(crate::Change::Shift(-2700))
+            );
+            assert!(english.downloaded && english.gaps.is_empty());
+        }
+        let list = execute(Command::List).await?;
+        let french = &list.items[0].editions[0].results[1];
+        assert!(matches!(french.gaps[..], [Gap::Search(_)]));
+        assert_eq!(server.requests().len(), 6);
         Ok(())
     })
     .await
@@ -837,7 +876,7 @@ async fn equivalent_and_conflicting_provider_languages_preserve_the_local_fix() 
     use crate::{Proposal, catalog::run_pending};
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, video) = spoken_episode(root).await?;
+    let (media, video) = spoken_episode(root)?;
     let local = video.with_extension("srt");
     let english = fs::read_to_string(root.join("late.srt"))?.replace("\n对白", "");
     fs::write(&local, &english)?;
@@ -845,8 +884,8 @@ async fn equivalent_and_conflicting_provider_languages_preserve_the_local_fix() 
     let suffixes = ["en", "pt.BR.dub", "fr.CA.foreign.HI"];
     let server = Server::serve(|url| {
         let mut responses = vec![];
-        for suffix in suffixes {
-            responses.push(open_hit());
+        for (id, suffix) in (42..).zip(suffixes) {
+            responses.push(open_file("en", id));
             responses.push(ok(json!({
                 "link": format!("{url}ticket"),
                 "file_name": format!("Show.S02E04.{suffix}.srt"),
