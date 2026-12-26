@@ -460,6 +460,35 @@ async fn the_speech_model_is_fetched_only_while_it_is_wanted() -> Test {
 }
 
 #[tokio::test]
+async fn looking_for_films_does_not_wait_for_another_program_that_writes() -> Test {
+    let service = Service::start(|_, body| honest(body)).await?;
+    let mut library = Library::new(&service).await?;
+    let app = library.app.clone();
+    for on in [false, true] {
+        library.settings(on, 1)?;
+        app.scope(async || {
+            let writing = db::begin().await?;
+            library.turn().await?;
+            writing.commit().await.map_err(Error::from)
+        })
+        .await?;
+    }
+    // Looking reads the whole library, so the next look waits until a film of this lane has ended.
+    library.settings(false, 1)?;
+    let id = library.film("Harbor", 3_000).await?;
+    let state = app.scope(async || {
+        db::query!("UPDATE editions SET ai = 'running' WHERE id = {id}")
+            .update()
+            .await?;
+        library.turn().await?;
+        let state = db::query!("SELECT ai FROM editions WHERE id = {id}");
+        state.scalar::<String>().await.map_err(Error::from)
+    });
+    assert_eq!(state.await?.as_deref(), Some("running"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn as_many_films_as_allowed_start_once_no_check_waits() -> Test {
     let service = Service::start(|_, body| stalled(body)).await?;
     let mut library = Library::new(&service).await?;
@@ -488,6 +517,28 @@ async fn as_many_films_as_allowed_start_once_no_check_waits() -> Test {
     library.settings(true, 1)?;
     library.turn().await?;
     assert_eq!(library.films.ids.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_film_that_ended_without_a_result_waits_again_and_the_others_go_on() -> Test {
+    let service = Service::start(|_, body| stalled(body)).await?;
+    let mut library = Library::new(&service).await?;
+    library.settings(true, 2)?;
+    let ended = library.film("Harbor", 3_000).await?;
+    let other = library.film("Moon", 3_000).await?;
+    library.turn().await?;
+    assert_eq!(library.films.ids.len(), 2);
+    let need = |nothing| {
+        let languages = Default::default();
+        Command::Need(vec![(ended, crate::Needs { nothing, languages })])
+    };
+    library.send(need(true)).await?;
+    tokio::time::timeout(Duration::from_secs(5), library.films.finished()).await?;
+    library.turn().await?;
+    let catalog = library.send(need(false)).await?;
+    assert_eq!(edition(&catalog, ended).ai, Some(AiTiming::Waiting));
+    assert_eq!(edition(&catalog, other).ai, Some(AiTiming::Running));
     Ok(())
 }
 

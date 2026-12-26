@@ -154,7 +154,12 @@ async fn stale_workers_cannot_block_newer_claims() -> Result<(), Error> {
         .block("stale".into())
         .await?;
         block_launch(&lock, &original, LaunchFailure::Worker("failed launch")).await?;
-        assert_eq!(block_claims(111, "old worker").await, 0);
+        // Looking for claims does not wait for another program that writes.
+        let writing = db::begin().await?;
+        let limit = std::time::Duration::from_secs(4);
+        let blocked = tokio::time::timeout(limit, block_claims(111, "old worker")).await;
+        assert_eq!(blocked, Ok(0));
+        writing.commit().await?;
         db::query!("UPDATE editions SET state = 'checking', worker_pid = 222 WHERE id = {first}")
             .update()
             .await?;
@@ -293,6 +298,9 @@ async fn rebuilding_the_queue_is_idempotent_and_crashes_are_scoped() -> Result<(
     app.scope(async || {
         let first = queue_pair(media.path()).await?;
         prepare_worker(None).await?;
+        db::query!("UPDATE editions SET state = 'checking' WHERE id = {first}")
+            .update()
+            .await?;
         prepare_worker(None).await?;
         assert_eq!(
             db::query!("SELECT COUNT(*) FROM jobs")
@@ -360,15 +368,19 @@ async fn a_video_that_needs_no_subtitles_keeps_its_request_without_being_checked
         assert_eq!(skipped.state, EditionState::Queued);
         assert!(skipped.generation > claimed);
         assert_eq!(jobs().await?, (Some(1), 1));
-        // A failure meant for the whole batch passes it by.
+        // A job that is still in the queue and a failure meant for the whole batch pass it by.
         let lock = data.path().join("worker.lock");
         let request = |generation| CheckEdition {
             id: first,
             generation,
         };
+        let sources = std::sync::Arc::new(super::LibrarySources::load(data.path()));
+        request(skipped.generation).handle(sources.into()).await?;
         let batch = [request(skipped.generation)];
         block_launch(&lock, &batch, LaunchFailure::Worker("no start")).await?;
         request(skipped.generation).block("no claim".into()).await?;
+        let unchanged = &execute(Command::List).await?.items[0].editions[0];
+        assert_eq!(unchanged, &skipped);
         // Taking the answer back also brings back the check asked for before it.
         assert!(execute(need(false)).await?.active);
         assert_eq!(jobs().await?, (Some(2), 2));
