@@ -162,7 +162,7 @@ impl Library {
         .ok_or(Error::Invalid("no such film"))?
         .try_get::<i64>("id")?;
         db::query!(
-            "INSERT OR REPLACE INTO transcripts (edition_id, key, phrases)
+            "INSERT OR IGNORE INTO transcripts (edition_id, key, phrases)
             VALUES ({id}, {key}, {phrases})"
         )
         .insert()
@@ -784,6 +784,89 @@ async fn a_download_is_retimed_or_copied_with_the_lines_that_were_checked() -> T
             _ => srt(&subtitles(0)),
         };
         assert_eq!(fs::read_to_string(&copy.path)?, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_check_only_asks_about_what_changed() -> Test {
+    let service = Service::start(|_, body| honest(body)).await?;
+    let mut library = Library::new(&service).await?;
+    let id = library.film("Harbor", 3_000).await?;
+    let video = library.media.path().join("Harbor.mkv");
+    let mut previews = library.previews(id).await?;
+    let catalog = library.send(Command::List).await?;
+    let checked = edition(&catalog, id).results.clone();
+
+    let catalog = library.finish().await?;
+    let results = edition(&catalog, id).results.clone();
+    let cues = library.previews(id).await?[0].cues.clone();
+    assert_eq!(results[0].verdict, Verdict::Fix(Change::Matched));
+    let asked = service.requests().len();
+    let app = library.app.clone();
+    app.scope(async || library.checked(&video, &previews, &checked).await)
+        .await?;
+    let catalog = library.finish().await?;
+    assert_eq!(edition(&catalog, id).results, results);
+    assert_eq!(library.previews(id).await?[0].cues, cues);
+    assert_eq!(service.requests().len(), asked);
+
+    previews[0].cues[7].text = "Another line.".into();
+    fs::write(video.with_extension("en.srt"), srt(&previews[0].cues))?;
+    app.scope(async || library.checked(&video, &previews, &checked).await)
+        .await?;
+    library.finish().await?;
+    assert_eq!(service.requests().len(), asked + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_asking_again_forgets_the_answers() -> Test {
+    let service = Service::start(|_, body| honest(body)).await?;
+    let mut library = Library::new(&service).await?;
+    let id = library.film("Harbor", 3_000).await?;
+    let video = library.media.path().join("Harbor.mkv");
+    let previews = library.previews(id).await?;
+    let catalog = library.send(Command::List).await?;
+    let checked = edition(&catalog, id).results.clone();
+    let results = edition(&library.finish().await?, id).results.clone();
+    let (editions, app) = (vec![id], library.app.clone());
+    // The first question tries the key.
+    let questions = service.requests().len() - 1;
+
+    let recheck = Command::Check {
+        editions: editions.clone(),
+        recheck: true,
+    };
+    for (command, asked) in [(recheck, 0), (Command::AskAgain(editions), questions)] {
+        let before = service.requests().len();
+        let old = Film {
+            id,
+            generation: edition(&library.send(Command::List).await?, id).generation,
+            video: video.clone(),
+            targets: vec![],
+        };
+        let kept = app
+            .scope(async || {
+                let row = db::query!("SELECT answers FROM transcripts WHERE edition_id = {id}");
+                Ok::<_, Error>(row.scalar::<Vec<u8>>().await?)
+            })
+            .await?;
+        let kept: Answers = serde_json::from_slice(&kept.ok_or("nothing was kept")?)?;
+        assert!(library.send(command).await?.checking);
+        app.scope(async || {
+            // A film that was still running stores its answers too late.
+            keep(&old, &kept).await?;
+            // The words are kept in any case.
+            let words =
+                db::query!("SELECT answers IS NOT NULL FROM transcripts WHERE edition_id = {id}");
+            assert_eq!(words.scalar::<bool>().await?, Some(asked == 0));
+            library.checked(&video, &previews, &checked).await
+        })
+        .await?;
+        let catalog = library.finish().await?;
+        assert_eq!(edition(&catalog, id).results, results);
+        assert_eq!(service.requests().len(), before + asked);
     }
     Ok(())
 }

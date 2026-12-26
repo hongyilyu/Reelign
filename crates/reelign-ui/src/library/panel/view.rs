@@ -800,12 +800,24 @@ impl Library {
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.open_details(id, window, cx);
             }));
+        let settings = (self.saved_settings())
+            .filter(|s| s.workflow.ai && self.shelf.catalog.ai_stopped.is_none());
+        let online = settings.and_then(|s| s.sources).is_some_and(|s| s.library);
+        let again = |e: &&&Edition| settings.is_some() && e.can_ask_again(online);
+        let again: Vec<_> = all.iter().filter(again).map(|e| e.id).collect();
         div()
             .mt_6()
             .flex()
             .flex_wrap()
             .gap_x_4()
             .child(details)
+            .when(!again.is_empty(), |el| {
+                el.child(
+                    self.action(link("ask-again", "Ask AI again"), cx, move |view, _, cx| {
+                        view.send(Command::AskAgain(again.clone()), cx)
+                    }),
+                )
+            })
             .children(self.change_need(all, asks, cx))
     }
 }

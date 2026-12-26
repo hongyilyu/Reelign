@@ -168,23 +168,8 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             }
             tx.commit().await?;
         }
-        Command::Check { editions, recheck } => {
-            // Check again can resume a failed search, but never repeats a one-off search.
-            let mut tx = db::begin().await?;
-            for id in editions {
-                db::query!(
-                    tx,
-                    "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
-                    source_retry = CASE WHEN search_request IS NULL THEN source_retry END,
-                    search_request = NULL
-                    WHERE id = {id} AND unavailable != 1 AND state NOT IN ('queued', 'checking')
-                    AND (state != 'done' OR {recheck})"
-                )
-                .update()
-                .await?;
-            }
-            tx.commit().await?;
-        }
+        Command::Check { editions, recheck } => check(editions, recheck, false).await?,
+        Command::AskAgain(editions) => check(editions, true, true).await?,
         Command::Search(Question {
             edition,
             generation,
@@ -301,6 +286,33 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
         Command::StartAi => ai::start().await?,
     }
     snapshot().await
+}
+
+async fn check(editions: Vec<i64>, recheck: bool, forget_answers: bool) -> Result<(), Error> {
+    // Check again can resume a failed search, but never repeats a one-off search.
+    let mut tx = db::begin().await?;
+    for id in editions {
+        let queued = db::query!(
+            tx,
+            "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
+            source_retry = CASE WHEN search_request IS NULL THEN source_retry END,
+            search_request = NULL
+            WHERE id = {id} AND unavailable != 1 AND state NOT IN ('queued', 'checking')
+            AND (state != 'done' OR {recheck})"
+        )
+        .update()
+        .await?;
+        if forget_answers && queued == 1 {
+            db::query!(
+                tx,
+                "UPDATE transcripts SET answers = NULL WHERE edition_id = {id}"
+            )
+            .update()
+            .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 // Keep going after a failure. Every job is an independent file operation, and

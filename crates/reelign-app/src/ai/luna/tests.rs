@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 use crate::ai::stand_in::{Service, honest, listed, matches, refusal, reply};
@@ -43,7 +43,9 @@ async fn sends_only_words_lines_and_times() -> Test {
         proposed: None,
         text: "{\\an8}<i>The ferry</i>\n is late.".into(),
     }];
-    let found = luna(&service)?.matches(&phrases, &lines).await?;
+    let found = luna(&service)?
+        .matches(&phrases, &lines, &mut Answers::new())
+        .await?;
     assert!(found.complete);
     let [(head, body)] = &service.requests()[..] else {
         return Err("expected one request".into());
@@ -67,7 +69,9 @@ async fn sends_only_words_lines_and_times() -> Test {
 async fn long_files_are_asked_about_in_parts() -> Test {
     let service = Service::start(|_, body| honest(body)).await?;
     let (phrases, lines) = film(300);
-    let found = luna(&service)?.matches(&phrases, &lines).await?;
+    let found = luna(&service)?
+        .matches(&phrases, &lines, &mut Answers::new())
+        .await?;
     assert!(found.complete);
     assert!(found.phrases.into_iter().eq((0..300).map(Some)));
     let mut parts: Vec<_> = service
@@ -110,12 +114,16 @@ async fn an_unusable_answer_is_asked_for_once_more() -> Test {
             _ => honest(body),
         })
         .await?;
-        let found = luna(&service)?.matches(&phrases, &lines).await?;
+        let found = luna(&service)?
+            .matches(&phrases, &lines, &mut Answers::new())
+            .await?;
         assert_eq!(found.phrases, [Some(0), Some(1), Some(2)]);
         assert!(found.complete);
 
         let service = Service::start(move |_, _| bad.clone()).await?;
-        let found = luna(&service)?.matches(&phrases, &lines).await?;
+        let found = luna(&service)?
+            .matches(&phrases, &lines, &mut Answers::new())
+            .await?;
         assert_eq!(found.phrases, [None; 3]);
         assert!(!found.complete);
         assert_eq!(service.requests().len(), 2);
@@ -127,9 +135,47 @@ async fn an_unusable_answer_is_asked_for_once_more() -> Test {
         (vec![(1, 1), (3, 0)], [Some(0), None, None]),
     ] {
         let service = Service::start(move |_, _| matches(pairs.clone())).await?;
-        let found = luna(&service)?.matches(&phrases, &lines).await?;
+        let found = luna(&service)?
+            .matches(&phrases, &lines, &mut Answers::new())
+            .await?;
         assert_eq!((&found.phrases[..], found.complete), (&expected[..], true));
         assert_eq!(service.requests().len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_parts_without_a_usable_answer_are_asked_about_again() -> Test {
+    let (phrases, lines) = film(300);
+    for (bad, first) in [
+        (
+            refusal("503 Unavailable", "server_is_overloaded"),
+            Err(Outage::Busy),
+        ),
+        (reply("200 OK", "not JSON"), Ok(false)),
+    ] {
+        let well = Arc::new(AtomicBool::new(false));
+        let better = well.clone();
+        let service = Service::start(move |_, body| {
+            match body.contains("L300 |") && !better.load(Ordering::SeqCst) {
+                true => bad.clone(),
+                false => honest(body),
+            }
+        })
+        .await?;
+        let luna = luna(&service)?;
+        let mut known = Answers::new();
+        let found = luna.matches(&phrases, &lines, &mut known).await;
+        assert_eq!(found.map(|found| found.complete), first);
+        let asked = service.requests().len();
+
+        well.store(true, Ordering::SeqCst);
+        let found = luna.matches(&phrases, &lines, &mut known).await?;
+        assert!(found.complete);
+        assert!(found.phrases.into_iter().eq((0..300).map(Some)));
+        let again = &service.requests()[asked..];
+        assert_eq!(again.len(), 1);
+        assert!(again[0].1.contains("L300 |"));
     }
     Ok(())
 }
@@ -159,7 +205,11 @@ async fn failures_say_what_to_do_and_only_passing_ones_are_retried() -> Test {
     ] {
         let service = Service::start(move |_, _| refusal(status, code)).await?;
         let luna = luna(&service)?;
-        assert_eq!(luna.matches(&phrases, &lines).await, Err(outage), "{code}");
+        assert_eq!(
+            luna.matches(&phrases, &lines, &mut Answers::new()).await,
+            Err(outage),
+            "{code}"
+        );
         assert_eq!(service.requests().len(), requests, "{code}");
         assert_eq!(luna.try_key().await, Err(outage), "{code}");
         assert_eq!(service.requests().len(), requests + 1, "{code}");
@@ -170,14 +220,17 @@ async fn failures_say_what_to_do_and_only_passing_ones_are_retried() -> Test {
         let service = Service::start(move |_, _| cut_off.clone().into()).await?;
         let luna = luna(&service)?;
         let refused = Err(Outage::Access);
-        assert_eq!(luna.matches(&phrases, &lines).await, refused);
+        assert_eq!(
+            luna.matches(&phrases, &lines, &mut Answers::new()).await,
+            refused
+        );
         assert_eq!(luna.try_key().await, Err(Outage::Access));
         assert_eq!(service.requests().len(), 2, "{status}");
     }
     // A refused text says nothing about the others, unless it is the first small question.
     let service = Service::start(|_, _| refusal("400 Bad Request", "invalid_prompt")).await?;
     let luna = luna(&service)?;
-    let found = luna.matches(&phrases, &lines).await?;
+    let found = luna.matches(&phrases, &lines, &mut Answers::new()).await?;
     assert_eq!((found.complete, service.requests().len()), (false, 1));
     assert_eq!(luna.try_key().await, Err(Outage::Refused));
     let body =

@@ -37,6 +37,8 @@ pub enum Command {
         /// Include files with completed checks.
         recheck: bool,
     },
+    /// Check these editions again. AI timing asks OpenAI anew instead of using the answers it kept.
+    AskAgain(Vec<i64>),
     /// Search the configured providers once for this edition and target.
     Search(Question),
     /// Save each accepted candidate. One failure leaves the other saves in place.
@@ -321,12 +323,16 @@ impl Edition {
         self.results.iter().filter(|r| {
             r.verdict != Verdict::InSync
                 && !self.left.contains(&Some(r.target))
-                && self.needs.languages.get(&r.target) != Some(&false)
-                && !self.publications.iter().any(|p| {
-                    p.target == r.target
-                        && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
-                })
+                && self.open(r.target)
         })
+    }
+
+    /// The user neither saved a copy for this language nor ruled it out.
+    fn open(&self, target: Target) -> bool {
+        self.needs.languages.get(&target) != Some(&false)
+            && !self.publications.iter().any(|p| {
+                p.target == target && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
+            })
     }
 
     /// Languages AI timing can still settle.
@@ -335,6 +341,16 @@ impl Edition {
         self.unsettled()
             .filter(move |r| current && !r.untimed.is_empty())
             .map(|r| r.target)
+    }
+
+    /// AI timing has settled a language and would take it up again after a new check. What the
+    /// last check found online is gone by then, unless every check searches `online`.
+    pub fn can_ask_again(&self, online: bool) -> bool {
+        self.wanted()
+            && self.state == EditionState::Checked
+            && self.ai != Some(AiTiming::Running)
+            && (online || self.source_summary.is_none())
+            && self.results.iter().any(|r| r.ai && self.open(r.target))
     }
 
     /// Result of the last check for this target.

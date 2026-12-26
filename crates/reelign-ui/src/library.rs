@@ -64,7 +64,7 @@ struct Pace {
 
 enum Preferences {
     Loading { _task: Task<()> },
-    Ready(WorkflowSettings),
+    Ready(SettingsSnapshot),
     Invalid(String),
 }
 
@@ -197,16 +197,20 @@ impl Library {
 
     fn apply_preferences(&mut self, result: &Result<SettingsSnapshot, Error>) {
         self.preferences = match result {
-            Ok(snapshot) => Preferences::Ready(snapshot.workflow),
+            Ok(snapshot) => Preferences::Ready(*snapshot),
             Err(err) => Preferences::Invalid(err.to_string()),
         };
     }
 
-    fn workflow(&self) -> Option<WorkflowSettings> {
+    fn saved_settings(&self) -> Option<SettingsSnapshot> {
         match self.preferences {
-            Preferences::Ready(workflow) => Some(workflow),
+            Preferences::Ready(settings) => Some(settings),
             Preferences::Loading { .. } | Preferences::Invalid(_) => None,
         }
+    }
+
+    fn workflow(&self) -> Option<WorkflowSettings> {
+        self.saved_settings().map(|settings| settings.workflow)
     }
 
     fn busy(&self) -> bool {
@@ -303,7 +307,9 @@ impl Library {
             Command::Forget(_) => Request::Writing("Removing the folder…"),
             Command::RemoveUnavailable(_) => Request::Writing("Removing missing videos…"),
             Command::Targets(_) => Request::Writing("Updating languages…"),
-            Command::Check { .. } | Command::Search(_) => Request::Writing("Starting the check…"),
+            Command::Check { .. } | Command::AskAgain(_) | Command::Search(_) => {
+                Request::Writing("Starting the check…")
+            }
             Command::Publish(_) if self.workflow().is_some() => Request::Writing("Saving…"),
             Command::RetryRefresh(_) if self.workflow().is_some_and(|s| s.refresh) => {
                 Request::Writing("Asking Plex to refresh…")

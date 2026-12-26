@@ -27,7 +27,11 @@ use super::{
 };
 use crate::{
     Error,
-    ai::{Outage, Phrase, luna::Luna, model, speech},
+    ai::{
+        Outage, Phrase,
+        luna::{Answers, Luna},
+        model, speech,
+    },
     services::{ai_films, openai_key},
     text::Format,
     video,
@@ -465,6 +469,11 @@ impl Lane {
         }
 
         let spoken = self.phrases(id, files, &video, at_once).await?;
+        let answers = db::query!("SELECT answers FROM transcripts WHERE edition_id = {id}");
+        let answers = answers.scalar::<Option<Vec<u8>>>().await?.flatten();
+        let mut answers: Answers = answers
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default();
         let requested: Vec<_> = results.iter().map(|result| result.target).collect();
         let mut fits = HashMap::new();
         let mut unanswered = false;
@@ -497,11 +506,20 @@ impl Lane {
                             unicode = format == Format::Utf8;
                         }
                         let luna = self.luna(openai_key(&self.dir).ok_or(Outage::NoKey)?)?;
-                        new.insert(tokio::select! {
+                        let kept = answers.len();
+                        let answer = tokio::select! {
                             biased;
-                            answer = fit(&luna, &spoken, &video, preview, unicode) => answer?,
-                            trouble = interrupted() => return Err(trouble),
-                        })
+                            answer = fit(&luna, &spoken, &video, preview, unicode, &mut answers) =>
+                                answer.map_err(Trouble::from),
+                            trouble = interrupted() => Err(trouble),
+                        };
+                        // The answers are paid for, even if this film cannot go on.
+                        if answers.len() > kept
+                            && let Err(error) = keep(film, &answers).await
+                        {
+                            eprintln!("Cannot keep answers for AI timing: {error}");
+                        }
+                        new.insert(answer?)
                     }
                 };
                 match answer {
@@ -585,6 +603,19 @@ impl Lane {
     }
 }
 
+async fn keep(film: &Film, answers: &Answers) -> Result<(), Error> {
+    let Film { id, generation, .. } = *film;
+    let json = serde_json::to_vec(answers)?;
+    // A film that is still running must not bring back what `AskAgain` has just forgotten.
+    db::query!(
+        "UPDATE transcripts SET answers = {json} WHERE edition_id = {id}
+        AND {generation} = (SELECT generation FROM editions WHERE id = {id})"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
 /// Replace what the check found.
 async fn store(
     film: &Film,
@@ -642,8 +673,9 @@ async fn fit(
     video: &Path,
     file: &Preview,
     unicode: bool,
+    answers: &mut Answers,
 ) -> Result<Fit, Outage> {
-    let found = luna.matches(spoken, &file.cues).await?;
+    let found = luna.matches(spoken, &file.cues, answers).await?;
     let lines: Vec<_> = (file.cues.iter())
         .map(|line| line.original.clone())
         .collect();
