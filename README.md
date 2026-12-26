@@ -162,11 +162,13 @@ AI timing only moves lines. It never changes, translates or adds text. It accept
 
 ### Development checks
 
+In a new checkout on Linux, run `dev/warm-build` first. The first run on a computer compiles the dependencies and keeps them in `~/.cache/reelign-builds`, which takes about 3 GB. After that, every other checkout gets a copy within seconds. Its tests, Clippy and development builds compile only Reelign itself, but a release build still compiles everything. After a change to `Cargo.lock`, a `Cargo.toml` or the Rust version, the next run compiles the dependencies again. The script also removes stored builds that nobody used for two weeks.
+
 The [speech tests](crates/reelign-align/tests/speech.rs) cover delays, speeds, cuts, silence and dialogue that repeats. The optional [video test](crates/reelign-app/src/video/tests.rs) requires Python 3, eSpeak NG and FFmpeg. It generates spoken video in a temporary folder, evaluates exported SRT times against the inserted audio samples, and checks a delayed second audio stream and an embedded SRT. It supplies no synchronized subtitle. The same command tests styled embedded tracks and retries against local service doubles with temporary video and catalog files.
 
 ```sh
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib -- --ignored --nocapture --skip ai::trial
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib -- --ignored --nocapture --skip ai::trial
 ```
 
 The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/accuracy.rs). Independent editions still need separate evaluation.
@@ -187,21 +189,21 @@ The optional [AI timing trial](crates/reelign-app/src/ai/trial.rs) runs speech r
 
 ```sh
 cargo build --locked --release -p reelign-ui
-REELIGN_TRIAL=/path/to/trial REELIGN_BIN="$PWD/target/release/reelign" cargo test --locked --release -p reelign-app --lib ai::trial -- --ignored --nocapture
+REELIGN_TRIAL=/path/to/trial REELIGN_BIN="$PWD/target/release/reelign" cargo test --locked --release -p reelign-app -p reelign-ui --lib ai::trial -- --ignored --nocapture
 ```
 
 To compare the five synthetic subtitle-only tracks with [FFsubsync](https://github.com/smacke/ffsubsync) and [ALASS](https://github.com/kaegi/alass), install `ffsubsync` and `alass-cli` on your PATH and run the optional test below. The [benchmark](crates/reelign-app/tests/baselines.rs) uses temporary SRT files and reports median, 95th-percentile and maximum error across all 144 entry boundaries per track. Neither tool is needed to run Reelign.
 
 ```sh
-cargo test --locked -p reelign-app --test baselines -- --ignored --nocapture
+cargo test --locked -p reelign-app -p reelign-ui --test baselines -- --ignored --nocapture
 ```
 
 The [Linux source tests](crates/reelign-app/src/services/tests/library.rs) use the same executable, two temporary media folders and loopback service doubles to check retries, stale results, preview access and saved downloads. The [Linux library test](crates/reelign-app/src/tests/library.rs) creates temporary media and an isolated catalog. It checks 30 episodes, three duplicate editions, two targets, cancellation, a killed worker, offline cue inspection and invalidation after a subtitle changes. It needs FFmpeg and the desktop executable.
 
 ```sh
 cargo build --locked -p reelign-ui
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib interrupted_worker -- --ignored
-REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app --lib supervised_worker -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib interrupted_worker -- --ignored
+REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib supervised_worker -- --ignored
 ```
 
 To click through the real app on Linux without a screen, use [dev/drive.py](dev/drive.py). It opens the app on a virtual display with a copy of your videos and its own settings, so your library stays untouched. Each command returns once the window has come to rest. Its first lines list the commands and what to install.
