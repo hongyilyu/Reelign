@@ -22,7 +22,7 @@ pub(crate) use process::{WorkerGroup, end_with_desktop, managed_worker_count};
 
 use super::{
     Doubt, Gap, Line, Outcome, Preview, Target, Untimed, Verdict, inputs, path,
-    publication::{Proposal, Provenance, Revision},
+    publication::{Proposal, Provenance, Revision, Videos, note_names},
     targets::{self, Reading},
     verdict::{assign_languages, judge},
 };
@@ -350,8 +350,8 @@ impl CheckEdition {
                         return Ok(());
                     }
                 };
-                let video = source.video.clone();
-                let found = super::publication::note_names(id, source.root.clone(), video, results)
+                let (root, video) = (source.root.clone(), source.video.clone());
+                let found = note_names(id, root, video, results, &mut Videos::default())
                     .await
                     .map_err(std::io::Error::other)?;
                 let results = serde_json::to_string(&found).map_err(std::io::Error::other)?;

@@ -42,7 +42,8 @@ impl Fixture {
             detail: String::new(),
         }];
         let (root, video) = (self.root.path().into(), self.video.clone());
-        let results = note_names(self.edition, root, video, results).await?;
+        let results =
+            note_names(self.edition, root, video, results, &mut Videos::default()).await?;
         let results = serde_json::to_string(&results)?;
         let id = self.edition;
         db::query!("UPDATE editions SET results = {results} WHERE id = {id}")
@@ -158,6 +159,42 @@ async fn a_second_video_with_the_same_name_is_noticed_before_saving() -> Result<
         .await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn titles_in_the_same_folder_can_take_the_names_of_each_other() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let twin = f.video.with_extension("mp4");
+        let other = f.video.with_file_name("Other (2025).mkv");
+        fs::write(&twin, "another cut")?;
+        fs::write(&other, "another film")?;
+        execute(Command::Rescan(f.folder)).await?;
+        f.result(Proposal::Offset).await?;
+        let id = f.edition;
+        db::query!(
+            "UPDATE editions SET state = 'done',
+            results = (SELECT results FROM editions WHERE id = {id})"
+        )
+        .update()
+        .await?;
+        let catalog = execute(Command::Rescan(f.folder)).await?;
+        let editions = catalog.items.iter().flat_map(|item| &item.editions);
+        let places: HashMap<_, _> = editions
+            .map(|e| (e.path.clone(), e.place(Target::English)))
+            .collect();
+        let usual = Place::Usual(other.with_extension("en.srt"));
+        let expected = [
+            (f.video.clone(), Place::Exports),
+            (twin, Place::Exports),
+            (other, usual),
+        ];
+        assert_eq!(places, expected.into());
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
