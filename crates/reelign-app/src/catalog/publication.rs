@@ -8,7 +8,7 @@ mod refresh;
 pub(super) use proposal::read_checked;
 pub(super) use refresh::{Plex, configured};
 mod source;
-pub(super) use files::{STALE, Videos, sha256};
+pub(super) use files::{STALE, sha256};
 pub(crate) use source::Provenance;
 #[cfg(test)]
 mod tests;
@@ -23,7 +23,7 @@ use std::{
 
 pub(super) use files::Revision;
 pub(crate) use files::marked;
-use files::{Directory, download_digest};
+use files::{Directory, Videos, download_digest};
 use laravel::db;
 use serde::{Deserialize, Serialize};
 
@@ -595,14 +595,8 @@ async fn attempt(plan: &Plan, record: &mut Record) -> Result<(), Error> {
     Ok(())
 }
 
-/// Note which names beside the video the copy for each result could not have.
-pub(super) async fn note_names(
-    id: i64,
-    root: PathBuf,
-    video: PathBuf,
-    mut results: Vec<super::Outcome>,
-    videos: &mut Videos,
-) -> Result<Vec<super::Outcome>, Error> {
+/// The names beside the video that hold copies of this title.
+async fn own_names(id: i64) -> Result<Vec<PathBuf>, Error> {
     let mut own = vec![];
     for row in db::query!(
         "SELECT destination FROM publications WHERE edition_id={id} AND local=0
@@ -613,28 +607,46 @@ pub(super) async fn note_names(
     {
         own.push(path(row.try_get("destination")?));
     }
-    let mut listed = std::mem::take(videos);
+    Ok(own)
+}
+
+fn note(
+    results: &mut [super::Outcome],
+    root: &Path,
+    video: &Path,
+    own: &[PathBuf],
+    videos: &Videos,
+) {
+    let closed = video.parent().is_none_or(files::closed);
+    for result in results {
+        let taken = |path: PathBuf| {
+            closed
+                // Undo frees the name of an own copy. Until then the catalog knows about it.
+                || files::exists(&path) && !own.contains(&path)
+                || videos.check(root, video, &path).is_err()
+        };
+        result.taken = result.target.copy_paths(video).map(taken);
+    }
+}
+
+/// Note which names beside the video the copy for each result could not have.
+pub(super) async fn note_names(
+    id: i64,
+    root: PathBuf,
+    video: PathBuf,
+    mut results: Vec<super::Outcome>,
+) -> Result<Vec<super::Outcome>, Error> {
+    let own = own_names(id).await?;
     let noted = tokio::task::spawn_blocking(move || {
-        let closed = video.parent().is_none_or(files::closed);
-        for result in &mut results {
-            let taken = |path: PathBuf| {
-                closed
-                    // Undo frees the name of an own copy. Until then the catalog knows about it.
-                    || files::exists(&path) && !own.contains(&path)
-                    || listed.check(&root, &video, &path).is_err()
-            };
-            result.taken = result.target.copy_paths(&video).map(taken);
-        }
-        (results, listed)
+        note(&mut results, &root, &video, &own, &Videos::default());
+        results
     });
-    let (results, listed) = noted.await.map_err(io::Error::other)?;
-    *videos = listed;
-    Ok(results)
+    Ok(noted.await.map_err(io::Error::other)?)
 }
 
 /// A promised name can be gone by the time of a scan. A second video may claim it now.
 pub(super) async fn refresh_names(root_id: i64, root: &Path) -> Result<(), Error> {
-    let mut videos = Videos::default();
+    let mut titles = vec![];
     for row in db::query!(
         "SELECT id, path, generation, results FROM editions
         WHERE root_id = {root_id} AND unavailable = 0 AND state = 'done'
@@ -647,9 +659,20 @@ pub(super) async fn refresh_names(root_id: i64, root: &Path) -> Result<(), Error
         let (id, generation) = (row.try_get("id")?, row.try_get::<i64>("generation")?);
         let video = path(row.try_get("path")?);
         let stored = row.try_get::<String>("results")?;
-        let results = serde_json::from_str(&stored)?;
-        let results = note_names(id, root.to_owned(), video, results, &mut videos).await?;
-        let results = serde_json::to_string(&results)?;
+        titles.push((id, generation, video, stored, own_names(id).await?));
+    }
+    let root = root.to_owned();
+    let noted = tokio::task::spawn_blocking(move || {
+        let videos = Videos::default();
+        let noted = inputs::at_once(&titles, |(_, _, video, stored, own)| {
+            let mut results = serde_json::from_str::<Vec<_>>(stored)?;
+            note(&mut results, &root, video, own, &videos);
+            serde_json::to_string(&results)
+        });
+        titles.into_iter().zip(noted).collect::<Vec<_>>()
+    });
+    for ((id, generation, _, stored, _), results) in noted.await.map_err(io::Error::other)? {
+        let results = results?;
         if results == stored {
             continue;
         }

@@ -28,6 +28,26 @@ pub(super) fn identity(root: &Path) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+/// Ask about up to eight items at the same time and keep their order.
+/// A scan of a share mostly waits for answers.
+pub(super) fn at_once<T: Sync, A: Send>(items: &[T], ask: impl Fn(&T) -> A + Sync) -> Vec<A> {
+    let ask = &ask;
+    thread::scope(|scope| {
+        let readers: Vec<_> = items
+            .chunks(items.len().div_ceil(8).max(1))
+            .map(|part| scope.spawn(move || part.iter().map(ask).collect::<Vec<_>>()))
+            .collect();
+        readers
+            .into_iter()
+            .flat_map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|err| panic::resume_unwind(err))
+            })
+            .collect()
+    })
+}
+
 pub(super) struct Inventory {
     pub directories: HashSet<(u64, u64)>,
     pub files: Vec<(Found, Inputs)>,
@@ -43,36 +63,19 @@ pub(super) fn inventory(root: &Path, preferred: &HashSet<PathBuf>) -> io::Result
         .collect();
     let failed = AtomicBool::new(false);
     // Look at the files of a folder right after listing it, while a share still has their metadata.
-    let read = |part: &[Found]| -> io::Result<Vec<_>> {
-        part.iter()
-            .take_while(|_| !failed.load(Ordering::Relaxed))
-            .map(|file| {
-                let parent = file.path.parent().unwrap_or(root);
-                let sidecars = folders[parent].get_or_init(|| Arc::new(Sidecars::read(parent)));
-                collect(&file.path, sidecars.clone())
-                    .inspect_err(|_| failed.store(true, Ordering::Relaxed))
-            })
-            .collect()
-    };
-    // A scan of a share mostly waits for answers.
-    let inputs = thread::scope(|scope| {
-        let readers: Vec<_> = found
-            .chunks(found.len().div_ceil(8).max(1))
-            .map(|part| scope.spawn(move || read(part)))
-            .collect();
-        readers
-            .into_iter()
-            .map(|reader| {
-                reader
-                    .join()
-                    .unwrap_or_else(|err| panic::resume_unwind(err))
-            })
-            .collect::<io::Result<Vec<_>>>()
-    })?;
-    let files = found
+    let inputs = at_once(&found, |file| {
+        (!failed.load(Ordering::Relaxed)).then(|| {
+            let parent = file.path.parent().unwrap_or(root);
+            let sidecars = folders[parent].get_or_init(|| Arc::new(Sidecars::read(parent)));
+            collect(&file.path, sidecars.clone())
+                .inspect_err(|_| failed.store(true, Ordering::Relaxed))
+        })
+    });
+    let inputs = inputs
         .into_iter()
-        .zip(inputs.into_iter().flatten())
-        .collect();
+        .flatten()
+        .collect::<io::Result<Vec<_>>>()?;
+    let files = found.into_iter().zip(inputs).collect();
     if identity(root)? != before {
         return Err(io::Error::other(
             "The folder changed during the scan. Try again.",

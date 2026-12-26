@@ -20,7 +20,7 @@ use tokio::{
 
 use super::{
     AiTiming, Doubt, Edition, Gap, Outcome, Preview, Proposal, Target, Untimed, Verdict, inputs,
-    publication::{Provenance, Revision, STALE, Videos, note_names, read_checked},
+    publication::{Provenance, Revision, STALE, note_names, read_checked},
     targets::Hint,
     verdict::{assign_languages, other_form},
     worker::{self, beside_video, read_inputs},
@@ -547,7 +547,7 @@ impl Lane {
         revision.pin_downloads(&previews, &json, lookup.as_ref(), plex_edition.as_deref())?;
         let error = unanswered.then_some(UNUSABLE);
         // The check can be hours old by now.
-        let results = note_names(id, root, video, results, &mut Videos::default()).await;
+        let results = note_names(id, root, video, results).await;
         let results =
             results.map_err(|error| format!("Cannot read or store the timing ({error})."))?;
         store(film, &results, &json, &revision, error).await

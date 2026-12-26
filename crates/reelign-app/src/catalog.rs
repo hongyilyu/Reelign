@@ -422,8 +422,10 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
     let scan_path = root.clone();
     let inventory = tokio::task::spawn_blocking(move || {
         let inventory = inputs::inventory(&scan_path, &preferred)?;
-        for other in others {
-            if inputs::identity(&other).is_ok_and(|id| inventory.directories.contains(&id)) {
+        let others: Vec<_> = others.into_iter().collect();
+        let identities = inputs::at_once(&others, |other| inputs::identity(other));
+        for (other, identity) in others.iter().zip(identities) {
+            if identity.is_ok_and(|id| inventory.directories.contains(&id)) {
                 return Err(Error::Scan(format!(
                     "Already included through {}",
                     other.display()
