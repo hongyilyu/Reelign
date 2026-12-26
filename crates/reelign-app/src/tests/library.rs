@@ -403,10 +403,14 @@ fn interrupted_worker() -> Result<(), Box<dyn std::error::Error>> {
     backend.send(again())?;
     assert_eq!(inspect()?.files, partial);
     assert!(worker().status()?.success());
-    assert_eq!(counts(&backend.send(Command::List)?), [0, 0, 29, 1]);
+    let waiting = backend.send(Command::List)?;
+    assert_eq!(counts(&waiting), [1, 0, 29, 0]);
+    assert!(waiting.away && !waiting.active);
     assert_eq!(inspect()?.files, partial);
     fs::rename(root.join("disconnected"), &media)?;
     fs::write(&subtitle, SRT)?;
+    // Without the desktop's supervisor, only a scan notices that the folder is back.
+    backend.send(Command::Rescan(edition.root_id))?;
     backend.send(again())?;
     assert!(worker().status()?.success());
     assert_eq!(

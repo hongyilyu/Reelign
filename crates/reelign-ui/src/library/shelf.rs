@@ -752,6 +752,15 @@ impl Shelf {
         items.filter(|item| any_in(item, states)).count()
     }
 
+    /// Titles whose check goes on once their drive is back.
+    pub fn away(&self) -> usize {
+        // Otherwise the queued ones are about to be checked.
+        if self.catalog.checking {
+            return 0;
+        }
+        self.titles_in(&[EditionState::Queued])
+    }
+
     /// Titles AI timing is working on right now.
     pub fn timed_by_ai(&self) -> usize {
         let items = self.catalog.items.iter();

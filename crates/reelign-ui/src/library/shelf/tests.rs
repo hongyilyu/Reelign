@@ -37,7 +37,7 @@ pub(in crate::library) fn edition(id: i64, verdict: Verdict) -> Edition {
     }
 }
 
-fn film(id: i64, title: &str, verdict: Verdict) -> Item {
+pub(in crate::library) fn film(id: i64, title: &str, verdict: Verdict) -> Item {
     Item {
         title: title.into(),
         episode: None,

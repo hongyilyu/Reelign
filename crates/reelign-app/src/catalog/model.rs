@@ -148,13 +148,13 @@ pub struct Catalog {
     pub targets: Vec<Target>,
     /// At least one edition is queued, being checked or on its way through AI timing.
     pub active: bool,
-    /// At least one edition is queued or being checked.
+    /// At least one edition is queued or being checked, and its folder is there.
     pub checking: bool,
     /// At least one unfinished edition was canceled.
     pub paused: bool,
     /// Why AI timing cannot go on, while it is on.
     pub ai_stopped: Option<String>,
-    /// AI timing can only go on with at least one title once its video is back.
+    /// A check or AI timing can only go on with at least one title once its video is back.
     pub away: bool,
 }
 

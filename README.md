@@ -213,7 +213,7 @@ To click through the real app on Linux without a screen, use [dev/drive.py](dev/
 dev/drive.py start demo --media /path/to/videos
 ```
 
-The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed. This manual command defaults to one check. Add `--concurrency COUNT` to specify a different count.
+The desktop starts its own worker. To process pending checks in the current catalog without opening a window, run `cargo run --locked -p reelign-ui -- queue:work --stop-when-empty` while the desktop is closed. Checks that wait for a missing drive only go on once the desktop has seen it again. This manual command defaults to one check. Add `--concurrency COUNT` to specify a different count.
 
 ### Release a version
 

@@ -39,6 +39,10 @@ pub(crate) use worker::{
 const CHECK_VERSION: i64 = 12;
 const LOCAL_PREVIEW_VERSION: i64 = 2;
 
+/// `unavailable` of a title whose folder was not there when its check was due. It goes on once
+/// the folder is back. A file that the last scan did not find has 1 and needs another scan.
+const AWAY: i64 = 2;
+
 pub(super) async fn set_check_limit(count: std::num::NonZeroU16) -> Result<(), Error> {
     let count = count.get();
     if db::query!("UPDATE preferences SET check_limit = {count} WHERE id = 1")
@@ -173,7 +177,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                     "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
                     source_retry = CASE WHEN search_request IS NULL THEN source_retry END,
                     search_request = NULL
-                    WHERE id = {id} AND unavailable = 0 AND state NOT IN ('queued', 'checking')
+                    WHERE id = {id} AND unavailable != 1 AND state NOT IN ('queued', 'checking')
                     AND (state != 'done' OR {recheck})"
                 )
                 .update()
@@ -539,7 +543,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
             tx,
             "UPDATE editions SET unavailable = 1, revision = NULL, generation = generation + (state IN ('queued','checking')),
             state = CASE WHEN state = 'checking' THEN 'queued' ELSE state END
-            WHERE id = {id} AND unavailable = 0"
+            WHERE id = {id} AND unavailable != 1"
         )
         .update()
         .await?;
@@ -636,7 +640,9 @@ async fn snapshot() -> Snapshot {
             .map(|json| serde_json::from_str::<Vec<Outcome>>(&json))
             .transpose()?
             .unwrap_or_default();
-        let unavailable = row.try_get::<bool>("unavailable")?;
+        let missing = row.try_get::<i64>("unavailable")?;
+        let away = missing == AWAY;
+        let unavailable = missing != 0 && !away;
         if unavailable || state != "done" {
             results.retain(|r| !matches!(r.verdict, Verdict::Missing | Verdict::Blocked));
         }
@@ -681,7 +687,9 @@ async fn snapshot() -> Snapshot {
         }
         if edition.wanted() {
             use EditionState::{Checking, Paused, Queued};
-            catalog.checking |= matches!(edition.state, Queued | Checking);
+            let asked = matches!(edition.state, Queued | Checking);
+            catalog.checking |= asked && !away;
+            catalog.away |= asked && away;
             catalog.paused |= edition.state == Paused || edition.ai == Some(AiTiming::Paused);
             match edition.ai {
                 Some(AiTiming::Waiting) => catalog.active |= catalog.ai_stopped.is_none(),
