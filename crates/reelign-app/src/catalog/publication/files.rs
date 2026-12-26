@@ -1,12 +1,13 @@
 //! Pin the directory while writing. A digest alone cannot establish ownership.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use rustix::fs::{
@@ -249,22 +250,28 @@ pub(super) fn check_video_name(
     })
 }
 
-/// The videos of each folder listed so far, for notes about many titles in a row.
+type Listed = Arc<Mutex<Option<Vec<(PathBuf, Name)>>>>;
+
+/// The videos of each folder listed so far, for notes about many titles at once.
 #[derive(Default)]
-pub(in crate::catalog) struct Videos(HashMap<PathBuf, Vec<(PathBuf, Name)>>);
+pub(super) struct Videos(Mutex<HashMap<PathBuf, Listed>>);
 
 impl Videos {
     /// Like `check_video_name`, but reads each folder only once. A failed read is not kept.
     pub(super) fn check(
-        &mut self,
+        &self,
         root: &Path,
         video: &Path,
         output: &Path,
     ) -> Result<(), crate::Error> {
         check_name(root, video, output, |folder, claims| {
-            let listed = match self.0.entry(folder.to_owned()) {
-                Entry::Occupied(listed) => listed.into_mut(),
-                Entry::Vacant(new) => new.insert(videos(folder)?.collect::<io::Result<_>>()?),
+            let mut folders = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let listed = folders.entry(folder.to_owned()).or_default().clone();
+            drop(folders);
+            let mut listed = listed.lock().unwrap_or_else(|e| e.into_inner());
+            let listed = match &mut *listed {
+                Some(listed) => listed,
+                none => none.insert(videos(folder)?.collect::<io::Result<_>>()?),
             };
             Ok(listed.iter().any(claims))
         })

@@ -1,4 +1,8 @@
-use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{PermissionsExt, symlink},
+    net::UnixListener,
+};
 
 use super::*;
 
@@ -450,6 +454,31 @@ fn previously_populated_aliases_reject_the_scan() -> io::Result<()> {
     let identity = super::super::inputs::identity(&saved)?;
     let mut visited = HashSet::from([identity]);
     let result = walk(dir.path(), &mut visited, &HashSet::from([saved]));
+    assert!(matches!(result, Err(err) if err.to_string().contains("overlap")));
+    Ok(())
+}
+
+#[test]
+fn folders_listed_together_still_take_turns() -> io::Result<()> {
+    // More folders than one round lists, and subfolders that come in between.
+    let names: Vec<_> = (10..50)
+        .flat_map(|n| {
+            [
+                format!("{n}/A{n}.mkv"),
+                format!("{n}/S1/B{n}.mkv"),
+                format!("{n}/S2/C{n}.mkv"),
+            ]
+        })
+        .collect();
+    let dir = files(&names.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let found = scan(dir.path())?.into_iter().map(|f| f.path);
+    assert!(found.eq(names.iter().map(|name| dir.path().join(name))));
+    // A known folder comes first, so its trouble counts and not that of the first name.
+    let known = dir.path().join("49");
+    let mut visited = HashSet::from([identity(&known)?]);
+    fs::set_permissions(dir.path().join("10"), fs::Permissions::from_mode(0o000))?;
+    let result = walk(dir.path(), &mut visited, &HashSet::from([known]));
+    fs::set_permissions(dir.path().join("10"), fs::Permissions::from_mode(0o700))?;
     assert!(matches!(result, Err(err) if err.to_string().contains("overlap")));
     Ok(())
 }

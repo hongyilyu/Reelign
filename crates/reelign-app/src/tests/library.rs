@@ -612,6 +612,28 @@ fn one_unreadable_folder_fails_the_scan_and_keeps_the_library() -> Result<(), Er
 }
 
 #[test]
+fn a_folder_under_a_second_path_is_refused_with_the_first_known_one() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    let (east, west) = (media.path().join("East"), media.path().join("West"));
+    for film in ["One", "Two", "Three"] {
+        fs::create_dir_all(east.join(film))?;
+        fs::write(east.join(film).join("Film.mkv"), b"test")?;
+    }
+    let backend = Backend::start_in(data.path().into())?;
+    let saved = backend.send(Command::Add(vec![east.clone()]))?;
+    fs::create_dir(&west)?;
+    fs::rename(&east, west.join("East"))?;
+    std::os::unix::fs::symlink(west.join("East"), &east)?;
+    let first = saved.roots[0].path.join("One");
+    let expected = format!("(Already included through {})", first.display());
+    let refused = backend.send(Command::Add(vec![west]));
+    assert!(matches!(refused, Err(Error::Scan(text)) if text.ends_with(&expected)));
+    assert_eq!(backend.send(Command::List)?, saved);
+    Ok(())
+}
+
+#[test]
 fn flat_show_conflicts_and_movie_punctuation_across_roots() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let media = tempfile::tempdir()?;

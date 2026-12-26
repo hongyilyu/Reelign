@@ -1,13 +1,17 @@
 //! Catalog hints come from filenames. Each file keeps its own path and edition.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
+    ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use super::Episode;
+use super::{
+    Episode,
+    inputs::{at_once, identity},
+};
 
 /// Videos seen by the current scan. The folder lock allows one scan at a time.
 pub(crate) static FOUND: AtomicUsize = AtomicUsize::new(0);
@@ -20,18 +24,61 @@ pub(super) struct Found {
     pub(super) ambiguous: bool,
 }
 
+/// What is in a folder, without hidden files and what a system keeps for itself.
+fn entries(folder: &Path) -> io::Result<Vec<(OsString, fs::FileType)>> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".")
+            || matches!(
+                name.to_str(),
+                Some(
+                    "@eaDir"
+                        | "#recycle"
+                        | "#snapshot"
+                        | "$RECYCLE.BIN"
+                        | "__MACOSX"
+                        | "lost+found"
+                )
+            )
+        {
+            continue;
+        }
+        entries.push((name, entry.file_type()?));
+    }
+    Ok(entries)
+}
+
 pub(super) fn walk(
     root: &Path,
     visited: &mut HashSet<(u64, u64)>,
     preferred: &HashSet<PathBuf>,
 ) -> io::Result<Vec<Found>> {
     let mut folders = BTreeSet::from([(false, root.to_owned())]);
+    let mut listed = HashMap::new();
     let mut found = Vec::new();
     // Never return a partial inventory if a share fails during traversal.
-    while let Some((_, folder)) = folders.pop_first() {
+    while let Some((_, folder)) = folders.first().cloned() {
+        let Some(listing) = listed.remove(&folder) else {
+            // Ask about the folders after it too. Their answers wait until it is their turn.
+            let next: Vec<_> = folders
+                .iter()
+                .take(32)
+                .map(|(_, folder)| folder.clone())
+                .filter(|folder| !listed.contains_key(folder))
+                .collect();
+            let answers = at_once(&next, |folder| {
+                identity(folder).map(|id| (id, entries(folder)))
+            });
+            listed.extend(next.into_iter().zip(answers));
+            continue;
+        };
+        folders.pop_first();
+        let (identity, entries) = listing?;
         let mut files = Vec::new();
         // Bind mounts can expose an already visited subtree under another path.
-        if !visited.insert(super::inputs::identity(&folder)?) {
+        if !visited.insert(identity) {
             if preferred.contains(&folder) {
                 return Err(io::Error::other(format!(
                     "Two previously scanned subfolders now overlap at {}. Restore the original folders and rescan.",
@@ -42,31 +89,14 @@ pub(super) fn walk(
         }
         let context =
             |err: io::Error| io::Error::new(err.kind(), format!("{} ({err})", folder.display()));
-        for entry in fs::read_dir(&folder).map_err(context)? {
-            let entry = entry.map_err(context)?;
-            let name = entry.file_name();
-            if name.as_encoded_bytes().starts_with(b".")
-                || matches!(
-                    name.to_str(),
-                    Some(
-                        "@eaDir"
-                            | "#recycle"
-                            | "#snapshot"
-                            | "$RECYCLE.BIN"
-                            | "__MACOSX"
-                            | "lost+found"
-                    )
-                )
-            {
-                continue;
-            }
-            let kind = entry.file_type().map_err(context)?;
+        for (name, kind) in entries.map_err(context)? {
+            let path = folder.join(&name);
             if kind.is_dir() {
                 if !["System Volume Information", "VIDEO_TS", "BDMV"]
                     .iter()
                     .any(|s| name.eq_ignore_ascii_case(s))
                 {
-                    folders.insert((!preferred.contains(&entry.path()), entry.path()));
+                    folders.insert((!preferred.contains(&path), path));
                 }
             } else if kind.is_file()
                 && is_video(Path::new(&name))
@@ -74,7 +104,7 @@ pub(super) fn walk(
                     .file_stem()
                     .is_some_and(|s| s.eq_ignore_ascii_case("sample"))
             {
-                files.push(entry.path());
+                files.push(path);
                 FOUND.fetch_add(1, Ordering::Relaxed);
             }
         }

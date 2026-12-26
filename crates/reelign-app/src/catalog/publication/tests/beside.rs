@@ -42,8 +42,7 @@ impl Fixture {
             detail: String::new(),
         }];
         let (root, video) = (self.root.path().into(), self.video.clone());
-        let results =
-            note_names(self.edition, root, video, results, &mut Videos::default()).await?;
+        let results = note_names(self.edition, root, video, results).await?;
         let results = serde_json::to_string(&results)?;
         let id = self.edition;
         db::query!("UPDATE editions SET results = {results} WHERE id = {id}")
@@ -195,6 +194,25 @@ async fn titles_in_the_same_folder_can_take_the_names_of_each_other() -> Result<
         Ok(())
     })
     .await
+}
+
+#[test]
+fn a_folder_that_could_not_be_read_is_read_again_for_the_next_title() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let film = root.path().join("Film (2025).mkv");
+    let videos = Videos::default();
+    let free = |mode| {
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(mode))?;
+        let copy = film.with_extension("en.srt");
+        let free = videos.check(root.path(), &film, &copy).is_ok();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        io::Result::Ok(free)
+    };
+    assert!(!free(0o300)?);
+    assert!(free(0o700)?);
+    // Only a good answer is kept.
+    assert!(free(0o300)?);
+    Ok(())
 }
 
 #[tokio::test]
