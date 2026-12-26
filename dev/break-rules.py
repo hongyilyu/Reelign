@@ -29,6 +29,9 @@ CP = ["cp", "-a", "--reflink=auto"]
 # Copies are built at the path of the checkout. At another path the compiler would throw away what it
 # kept from earlier builds, over a minute of work for each copy.
 MOUNT = ["unshare", "-rm", "sh", "-c", 'mount --bind "$0" "$1" && cd "$1" && shift && exec "$@"']
+# Says when a command has ended. Its output stays open if a test leaves something running.
+ENDED = "The command ended with code "
+WATCH = ["sh", "-c", '"$@"; echo "$0$?"', ENDED]
 
 
 class NoAnswer(Exception):
@@ -60,21 +63,23 @@ async def start(command, root, folder, until=None):
     """Runs a command to its end, or stops it at a line with the text `until`."""
     env = {"CARGO_TARGET_DIR": f"{root}/target", "REELIGN_BIN": f"{root}/target/debug/reelign"}
     child = await asyncio.create_subprocess_exec(
-        *map(str, command), cwd=folder, env={**os.environ, **env}, stdin=DEVNULL, stdout=PIPE,
+        *WATCH, *map(str, command), cwd=folder, env={**os.environ, **env}, stdin=DEVNULL, stdout=PIPE,
         stderr=STDOUT, start_new_session=True, limit=1 << 26)
-    output = []
+    code, output = -1, []
     try:
         async for line in child.stdout:
-            output.append(line.decode(errors="replace").rstrip())
-            if until and until in output[-1]:
+            text, ended, number = line.decode(errors="replace").rstrip().partition(ENDED)
+            if ended:
+                code = int(number)
+            if text:
+                output.append(text)
+            if ended or until and until in text:
                 break
-        else:
-            await child.wait()
     finally:
         # By session, because some tests put what they start into a process group of its own.
         run(["pkill", "-KILL", "-s", str(child.pid)])
         await child.wait()
-    return child.returncode, output
+    return code, output
 
 
 async def cargo(root, *command):
@@ -118,20 +123,18 @@ async def failing(root, program, *kind):
         selected = ["--exact", *left] if left else None
 
 
-async def answer(root, crate):
+async def answer(root, crate, programs):
     # The app is selected too. Cargo picks features for all selected crates together, and without the
     # app it would build 130 other crates again.
     own = ["-p", crate, "-p", "reelign-ui"]
     steps = [] if crate == "reelign-ui" else [[*own, "--lib"], [*own, "--test", "*"]]
-    programs = []
     for step in [*steps, ["--workspace"]]:
-        new = await cargo(root, "test", "--no-run", *step)
-        programs += new
-        for program in new:
+        for program in await cargo(root, "test", "--no-run", *step):
             async for name in failing(root, program):
                 return f"caught by {name}"
     if not options.ignored:
         return "missed by the normal tests"
+    # All programs, also the unchanged ones: their ignored tests can start the app, which has changed.
     await cargo(root, "build", "-p", "reelign-ui")
     for program in programs:
         async for name in failing(root, program, "--ignored"):
@@ -139,13 +142,13 @@ async def answer(root, crate):
     return "missed by the normal and the ignored tests"
 
 
-async def work(root, waiting):
+async def work(root, waiting, programs):
     caught = 0
     for name, file, old, new in waiting:
         text = (root / file).read_text()
         (root / file).write_text(text.replace(old, new))
         try:
-            result = await asyncio.wait_for(answer(root, Path(file).parts[1]), options.limit)
+            result = await asyncio.wait_for(answer(root, Path(file).parts[1], programs), options.limit)
         except asyncio.TimeoutError:
             result = f"no answer within {options.limit} s"
         except NoAnswer as reason:
@@ -169,7 +172,7 @@ async def main():
         sys.exit("\n  ".join(["These tests fail without a broken rule. Repair them or use --skip:", *bad]))
     await copying
     waiting = iter(rules)
-    caught = sum(await asyncio.gather(*[work(root, waiting) for root in copies]))
+    caught = sum(await asyncio.gather(*[work(root, waiting, programs) for root in copies]))
     print(f"{caught} of {len(rules)} rules caught", flush=True)
     return caught < len(rules)
 
