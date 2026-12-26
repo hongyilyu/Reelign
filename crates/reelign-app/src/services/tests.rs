@@ -482,6 +482,41 @@ async fn provider_cooldown_applies_to_other_videos_but_not_other_providers() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_used_up_day_stops_opensubtitles_downloads_but_not_searches() -> Test {
+    let used_up = r#"{"requests":21,"remaining":-1,"reset_time_utc":"2026-05-29T23:59:59.000Z"}"#;
+    let server = Server::serve(|_| {
+        vec![
+            open_hit(),
+            response("406 Not Acceptable", r#"{"message":"Invalid file_id"}"#),
+            open_hit(),
+            response("406 Not Acceptable", used_up),
+            open_hit(),
+            ok(json!({"data":[]})),
+        ]
+    })
+    .await?;
+    let config = json!({"opensubtitles":true});
+    let report = discover(&server.sources(config.clone())?, Report::default()).await;
+    let Err(Failure::Throttled(until)) = report.attempts[0].result else {
+        panic!("an unknown file is not a used-up day")
+    };
+    assert!(until <= http::now() + 60);
+
+    let sources = server.sources(config)?;
+    for requests in [4, 5] {
+        let report = discover(&sources, Report::default()).await;
+        let Err(Failure::Quota(until)) = report.attempts[0].result else {
+            panic!("used-up day ignored")
+        };
+        assert!(until % 86_400 == 0 && until > http::now() && until <= http::now() + 86_400);
+        assert_eq!(server.requests().len(), requests);
+    }
+    let report = discover(&sources, Report::default()).await;
+    assert!(matches!(report.attempts[0].result, Ok(Outcome::Empty)));
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires ffmpeg and ffprobe"]
 fn comparison_keeps_sources_on_retry_and_when_adding_files() -> Test {

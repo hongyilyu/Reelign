@@ -48,6 +48,8 @@ pub(crate) enum Failure {
     Access,
     #[error("Rate limited. Retry after {}", http::retry_time(*.0))]
     Throttled(u64),
+    #[error("Daily downloads used up. Retry after {}", http::retry_time(*.0))]
+    Quota(u64),
     #[error("Subtitle expired. Search again")]
     Expired,
     #[error("Ambiguous match. Check identity or mappings")]
@@ -341,7 +343,7 @@ impl Report {
                 && a.language == language
                 && match a.result {
                     Ok(_) => true,
-                    Err(Failure::Throttled(until)) => until > http::now(),
+                    Err(Failure::Throttled(until) | Failure::Quota(until)) => until > http::now(),
                     Err(_) => false,
                 }
         })
@@ -609,6 +611,7 @@ impl Sources {
             open_api: parse("https://api.opensubtitles.com/api/v1/")?,
             subdl_api: parse("https://api.subdl.com/api/v1/subtitles")?,
             subdl_download: parse("https://dl.subdl.com/")?,
+            open_quota: Default::default(),
         };
         Ok(Some(Self {
             client: http::client()?,

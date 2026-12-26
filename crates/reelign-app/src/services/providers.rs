@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     io::{Cursor, Read},
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use reqwest::{Client, Url};
@@ -20,6 +21,7 @@ pub(super) struct Providers {
     pub open_api: Url,
     pub subdl_api: Url,
     pub subdl_download: Url,
+    pub open_quota: AtomicU64,
 }
 
 #[derive(Deserialize)]
@@ -132,13 +134,22 @@ impl Providers {
         let Some((_, file_id)) = chosen else {
             return Ok(Outcome::Empty);
         };
-        let download: Download = http::ticket(
+        // A used-up day stops downloads only. A search still tells which titles have no match.
+        let until = self.open_quota.load(Ordering::Relaxed);
+        if until > http::now() {
+            return Err(Failure::Quota(until));
+        }
+        let download: Remote<Download> = http::ticket(
             client
                 .post(api("download")?)
                 .header("api-key", http::header_value(key)?)
                 .json(&serde_json::json!({ "file_id": file_id })),
         )
-        .await?;
+        .await;
+        if let Err(Failure::Quota(until)) = download {
+            self.open_quota.store(until, Ordering::Relaxed);
+        }
+        let download = download?;
         let link = Url::parse(&download.link).map_err(|_| Failure::InvalidResponse)?;
         let provider = link.scheme() == "https"
             && link.port().is_none()

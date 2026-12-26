@@ -413,7 +413,8 @@ impl Comparison {
                         | Failure::Expired
                         | Failure::Unmapped
                         | Failure::InvalidResponse
-                        | Failure::Throttled(_))
+                        | Failure::Throttled(_)
+                        | Failure::Quota(_))
                 )
             })
     }
