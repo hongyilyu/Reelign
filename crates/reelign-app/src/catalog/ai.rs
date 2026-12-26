@@ -515,7 +515,7 @@ impl Lane {
                         };
                         // The answers are paid for, even if this film cannot go on.
                         if answers.len() > kept
-                            && let Err(error) = keep(id, &answers).await
+                            && let Err(error) = keep(film, &answers).await
                         {
                             eprintln!("Cannot keep answers for AI timing: {error}");
                         }
@@ -603,11 +603,16 @@ impl Lane {
     }
 }
 
-async fn keep(id: i64, answers: &Answers) -> Result<(), Error> {
+async fn keep(film: &Film, answers: &Answers) -> Result<(), Error> {
+    let Film { id, generation, .. } = *film;
     let json = serde_json::to_vec(answers)?;
-    db::query!("UPDATE transcripts SET answers = {json} WHERE edition_id = {id}")
-        .update()
-        .await?;
+    // A film that is still running must not bring back what `AskAgain` has just forgotten.
+    db::query!(
+        "UPDATE transcripts SET answers = {json} WHERE edition_id = {id}
+        AND {generation} = (SELECT generation FROM editions WHERE id = {id})"
+    )
+    .update()
+    .await?;
     Ok(())
 }
 

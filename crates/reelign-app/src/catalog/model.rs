@@ -37,6 +37,8 @@ pub enum Command {
         /// Include files with completed checks.
         recheck: bool,
     },
+    /// Check these editions again. AI timing asks OpenAI anew instead of using the answers it kept.
+    AskAgain(Vec<i64>),
     /// Search the configured providers once for this edition and target.
     Search(Question),
     /// Save each accepted candidate. One failure leaves the other saves in place.
@@ -335,6 +337,14 @@ impl Edition {
         self.unsettled()
             .filter(move |r| current && !r.untimed.is_empty())
             .map(|r| r.target)
+    }
+
+    /// AI timing has answered for this file and is not at it now, so it can be asked anew.
+    pub fn asked_ai(&self) -> bool {
+        self.wanted()
+            && self.state == EditionState::Checked
+            && self.ai != Some(AiTiming::Running)
+            && self.results.iter().any(|result| result.ai)
     }
 
     /// Result of the last check for this target.

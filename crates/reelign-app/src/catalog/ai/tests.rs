@@ -819,3 +819,50 @@ async fn a_new_check_only_asks_about_what_changed() -> Test {
     assert_eq!(service.requests().len(), asked + 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn only_asking_again_forgets_the_answers() -> Test {
+    let service = Service::start(|_, body| honest(body)).await?;
+    let mut library = Library::new(&service).await?;
+    let id = library.film("Harbor", 3_000).await?;
+    let video = library.media.path().join("Harbor.mkv");
+    let previews = library.previews(id).await?;
+    let catalog = library.send(Command::List).await?;
+    let checked = edition(&catalog, id).results.clone();
+    let results = edition(&library.finish().await?, id).results.clone();
+    let (editions, app) = (vec![id], library.app.clone());
+    // The first question tries the key.
+    let questions = service.requests().len() - 1;
+
+    let recheck = Command::Check {
+        editions: editions.clone(),
+        recheck: true,
+    };
+    for (command, asked) in [(recheck, 0), (Command::AskAgain(editions), questions)] {
+        let before = service.requests().len();
+        let old = Film {
+            id,
+            generation: edition(&library.send(Command::List).await?, id).generation,
+            video: video.clone(),
+            targets: vec![],
+        };
+        let kept = app
+            .scope(async || {
+                let row = db::query!("SELECT answers FROM transcripts WHERE edition_id = {id}");
+                Ok::<_, Error>(row.scalar::<Vec<u8>>().await?)
+            })
+            .await?;
+        let kept: Answers = serde_json::from_slice(&kept.ok_or("nothing was kept")?)?;
+        assert!(library.send(command).await?.checking);
+        app.scope(async || {
+            // A film that was still running stores its answers too late.
+            keep(&old, &kept).await?;
+            library.checked(&video, &previews, &checked).await
+        })
+        .await?;
+        let catalog = library.finish().await?;
+        assert_eq!(edition(&catalog, id).results, results);
+        assert_eq!(service.requests().len(), before + asked);
+    }
+    Ok(())
+}

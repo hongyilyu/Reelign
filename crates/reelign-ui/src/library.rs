@@ -303,7 +303,9 @@ impl Library {
             Command::Forget(_) => Request::Writing("Removing the folder…"),
             Command::RemoveUnavailable(_) => Request::Writing("Removing missing videos…"),
             Command::Targets(_) => Request::Writing("Updating languages…"),
-            Command::Check { .. } | Command::Search(_) => Request::Writing("Starting the check…"),
+            Command::Check { .. } | Command::AskAgain(_) | Command::Search(_) => {
+                Request::Writing("Starting the check…")
+            }
             Command::Publish(_) if self.workflow().is_some() => Request::Writing("Saving…"),
             Command::RetryRefresh(_) if self.workflow().is_some_and(|s| s.refresh) => {
                 Request::Writing("Asking Plex to refresh…")
