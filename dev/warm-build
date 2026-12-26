@@ -28,8 +28,11 @@ if [ ! -d "$store" ]; then
     mv "$store.part" "$store"
 fi
 touch "$store"
-mkdir -p "$target"
-cp "$store/CACHEDIR.TAG" "$target/"
+# Like cargo, mark only a new folder as a build folder. One that was there may hold other files.
+if [ ! -d "$target" ]; then
+    mkdir -p "$target"
+    cp "$store/CACHEDIR.TAG" "$target/"
+fi
 # An interrupted copy must not look like a finished one.
 rm -rf "$target/debug.part"
 cp -a --reflink=auto "$store/debug" "$target/debug.part"
