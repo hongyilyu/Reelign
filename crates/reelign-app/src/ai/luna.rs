@@ -279,6 +279,8 @@ impl Part {
             "input": self.text,
             "reasoning": {"effort": "low"},
             "store": false,
+            // No breakpoint, so no caching. Parts rarely repeat and a cache write costs 25% extra.
+            "prompt_cache_options": {"mode": "explicit"},
             "max_output_tokens": 30_000,
             "text": {"format": {
                 "type": "json_schema",
