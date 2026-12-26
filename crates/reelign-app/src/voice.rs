@@ -5,7 +5,7 @@ use std::io::Write;
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
 /// [Silero VAD](https://github.com/snakers4/silero-vad) 6.2, converted for whisper.cpp.
-const MODEL: &[u8] = include_bytes!("../models/ggml-silero-v6.2.0.bin");
+pub(crate) const MODEL: &[u8] = include_bytes!("../models/ggml-silero-v6.2.0.bin");
 
 /// Samples of mono sound in a second.
 pub(crate) const RATE: usize = 16_000;

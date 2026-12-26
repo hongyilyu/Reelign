@@ -23,5 +23,9 @@ expect_used = "warn"
 [profile.dev.package.reelign-align]
 opt-level = 3
 
+# Hashing the sound of a film or a downloaded model takes many times longer without this.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.dev.package."*"]
 debug = false
