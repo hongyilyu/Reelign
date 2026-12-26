@@ -323,12 +323,16 @@ impl Edition {
         self.results.iter().filter(|r| {
             r.verdict != Verdict::InSync
                 && !self.left.contains(&Some(r.target))
-                && self.needs.languages.get(&r.target) != Some(&false)
-                && !self.publications.iter().any(|p| {
-                    p.target == r.target
-                        && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
-                })
+                && self.open(r.target)
         })
+    }
+
+    /// The user neither saved a copy for this language nor ruled it out.
+    fn open(&self, target: Target) -> bool {
+        self.needs.languages.get(&target) != Some(&false)
+            && !self.publications.iter().any(|p| {
+                p.target == target && !matches!(p.state, SaveState::Blocked | SaveState::Undone)
+            })
     }
 
     /// Languages AI timing can still settle.
@@ -339,12 +343,14 @@ impl Edition {
             .map(|r| r.target)
     }
 
-    /// AI timing has answered for this file and is not at it now, so it can be asked anew.
-    pub fn asked_ai(&self) -> bool {
+    /// AI timing has settled a language and would take it up again after a new check. What the
+    /// last check found online is gone by then, unless every check searches `online`.
+    pub fn can_ask_again(&self, online: bool) -> bool {
         self.wanted()
             && self.state == EditionState::Checked
             && self.ai != Some(AiTiming::Running)
-            && self.results.iter().any(|result| result.ai)
+            && (online || self.source_summary.is_none())
+            && self.results.iter().any(|r| r.ai && self.open(r.target))
     }
 
     /// Result of the last check for this target.

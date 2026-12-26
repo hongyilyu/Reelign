@@ -292,7 +292,7 @@ async fn check(editions: Vec<i64>, recheck: bool, forget_answers: bool) -> Resul
     // Check again can resume a failed search, but never repeats a one-off search.
     let mut tx = db::begin().await?;
     for id in editions {
-        db::query!(
+        let queued = db::query!(
             tx,
             "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
             source_retry = CASE WHEN search_request IS NULL THEN source_retry END,
@@ -302,7 +302,7 @@ async fn check(editions: Vec<i64>, recheck: bool, forget_answers: bool) -> Resul
         )
         .update()
         .await?;
-        if forget_answers {
+        if forget_answers && queued == 1 {
             db::query!(
                 tx,
                 "UPDATE transcripts SET answers = NULL WHERE edition_id = {id}"

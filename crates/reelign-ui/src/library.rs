@@ -64,7 +64,7 @@ struct Pace {
 
 enum Preferences {
     Loading { _task: Task<()> },
-    Ready(WorkflowSettings),
+    Ready(SettingsSnapshot),
     Invalid(String),
 }
 
@@ -197,16 +197,20 @@ impl Library {
 
     fn apply_preferences(&mut self, result: &Result<SettingsSnapshot, Error>) {
         self.preferences = match result {
-            Ok(snapshot) => Preferences::Ready(snapshot.workflow),
+            Ok(snapshot) => Preferences::Ready(*snapshot),
             Err(err) => Preferences::Invalid(err.to_string()),
         };
     }
 
-    fn workflow(&self) -> Option<WorkflowSettings> {
+    fn saved_settings(&self) -> Option<SettingsSnapshot> {
         match self.preferences {
-            Preferences::Ready(workflow) => Some(workflow),
+            Preferences::Ready(settings) => Some(settings),
             Preferences::Loading { .. } | Preferences::Invalid(_) => None,
         }
+    }
+
+    fn workflow(&self) -> Option<WorkflowSettings> {
+        self.saved_settings().map(|settings| settings.workflow)
     }
 
     fn busy(&self) -> bool {

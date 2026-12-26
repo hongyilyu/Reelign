@@ -301,7 +301,7 @@ impl Library {
                     Ok(workflow) => {
                         let saved = workflow.is_some();
                         if let Some(snapshot) = workflow {
-                            view.preferences = super::Preferences::Ready(snapshot.workflow);
+                            view.preferences = super::Preferences::Ready(snapshot);
                             editor.films.count.saved = films(&snapshot).to_string();
                             editor.workflow = Some(WorkflowEdit::new(snapshot));
                         }

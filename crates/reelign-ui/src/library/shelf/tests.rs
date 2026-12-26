@@ -1,7 +1,7 @@
 mod places;
 
 use super::*;
-use reelign_app::{Episode, Gap, Outcome, Series, Shared, Target};
+use reelign_app::{Episode, Gap, Outcome, Publication, Series, Shared, Target};
 
 pub(in crate::library) fn edition(id: i64, verdict: Verdict) -> Edition {
     Edition {
@@ -865,6 +865,52 @@ fn what_ai_found_names_its_language_once() {
         assert_eq!(status(&shelf.catalog.items[0]), list);
         let sentence = shelf.sentence(decision);
         assert_eq!(sentence.contains("English"), prefix.is_none(), "{sentence}");
+    }
+}
+
+#[test]
+fn ai_is_only_asked_again_where_it_would_answer() {
+    let copy = |state| Publication {
+        id: 7,
+        target: Target::English,
+        path: "/media/1.en.srt".into(),
+        state,
+        detail: None,
+        needs_refresh: false,
+        refreshed: false,
+        has_backup: false,
+    };
+    let offered = |change: &dyn Fn(&mut Edition)| {
+        let mut item = timed_by_ai(1, "Harbor", Verdict::Fix(Change::Matched));
+        change(&mut item.editions[0]);
+        [false, true].map(|online| item.editions[0].can_ask_again(online))
+    };
+    for change in [
+        &(|_: &mut Edition| {}) as &dyn Fn(&mut Edition),
+        &|e| e.results[0].verdict = Verdict::InSync,
+        &|e| e.left.push(Some(Target::English)),
+        &|e| e.publications.push(copy(SaveState::Undone)),
+    ] {
+        assert_eq!(offered(change), [true; 2]);
+    }
+    assert_eq!(
+        offered(&|e| e.source_summary = Some("1 found".into())),
+        [false, true]
+    );
+    for (n, change) in [
+        &(|e: &mut Edition| e.results[0].ai = false) as &dyn Fn(&mut Edition),
+        &|e| e.publications.push(copy(SaveState::Saved)),
+        &|e| {
+            e.needs.languages.insert(Target::English, false);
+        },
+        &|e| e.state = EditionState::Queued,
+        &|e| e.ai = Some(AiTiming::Running),
+        &|e| e.unavailable = true,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(offered(change), [false; 2], "{n}");
     }
 }
 

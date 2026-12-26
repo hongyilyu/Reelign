@@ -857,6 +857,10 @@ async fn only_asking_again_forgets_the_answers() -> Test {
         app.scope(async || {
             // A film that was still running stores its answers too late.
             keep(&old, &kept).await?;
+            // The words are kept in any case.
+            let words =
+                db::query!("SELECT answers IS NOT NULL FROM transcripts WHERE edition_id = {id}");
+            assert_eq!(words.scalar::<bool>().await?, Some(asked == 0));
             library.checked(&video, &previews, &checked).await
         })
         .await?;
