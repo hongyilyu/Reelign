@@ -13,7 +13,10 @@ fn script(root: &Path, name: &str, body: &str) -> io::Result<PathBuf> {
 }
 
 fn wait(condition: &dyn Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Starting the app takes many seconds while other builds keep the disk busy. This has to stay
+    // shorter than the probe below sleeps, and than the 30 seconds after which the app stops one.
+    // Otherwise a probe that nothing stopped on quit goes unnoticed.
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !condition() {
         assert!(
             Instant::now() < deadline,
@@ -147,7 +150,7 @@ fi
 # Appear only with the content, because the test reads each probe as soon as it sees it.
 echo "$REELIGN_DESKTOP_CHECKS" > "$XDG_DATA_HOME/probe.$$"
 mv "$XDG_DATA_HOME/probe.$$" "$XDG_DATA_HOME/probes/$$"
-exec sleep 15"#,
+exec sleep 60"#,
     )?;
 
     let start = || Backend::launch(root.join("reelign"), Some(launcher.clone()));
@@ -224,9 +227,9 @@ exec sleep 15"#,
     let (resume, paused) = std::sync::mpsc::channel();
     let barrier = backend.runtime.spawn(async move {
         let _ = ready.send(());
-        paused.recv_timeout(Duration::from_secs(10))
+        paused.recv_timeout(Duration::from_secs(60))
     });
-    started.recv_timeout(Duration::from_secs(5))?;
+    started.recv_timeout(Duration::from_secs(20))?;
     rustix::process::kill_process(
         rustix::process::Pid::from_raw(worker).ok_or("invalid PID")?,
         rustix::process::Signal::KILL,
