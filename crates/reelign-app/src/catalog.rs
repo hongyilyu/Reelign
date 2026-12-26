@@ -157,7 +157,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             {
                 tx.query(
                     "UPDATE editions SET generation = generation + 1, revision = NULL, state = 'idle',
-                    error = NULL, results = NULL, source_retry = NULL, search_request = NULL, source_summary = NULL",
+                    error = NULL, results = NULL, search_request = NULL, source_summary = NULL",
                 )
                 .update()
                 .await?;
@@ -513,7 +513,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                     tx,
                     "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1, revision = NULL,
                     state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL,
-                    source_retry = NULL, search_request = NULL, source_summary = NULL
+                    search_request = NULL, source_summary = NULL
                     WHERE id = {id}"
                 )
                 .update()

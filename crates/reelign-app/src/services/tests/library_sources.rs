@@ -243,6 +243,68 @@ async fn retry_discards_results_when_checked_inputs_change() -> Test {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_file_that_the_search_names_again_is_not_downloaded_again() -> Test {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "Show.S02E04.en.srt",
+        zip::write::SimpleFileOptions::default(),
+    )?;
+    zip.write_all(SRT.as_bytes())?;
+    let zip = zip.finish()?.into_inner();
+    let archive = || {
+        ok(
+            json!({"status":true,"results":[{"type":"tv","name":"Show"}],
+            "subtitles":[{"url":"/subtitle/43-50.zip","season":2,"episode":4,"language":"EN"}]}),
+        )
+    };
+    let server = Server::serve(|url| {
+        vec![
+            open_hit(),
+            ok(json!({"link":format!("{url}ticket"),"file_name":"Show.en.srt"})),
+            response("200 OK", SRT),
+            archive(),
+            response("200 OK", zip),
+            open_hit(),
+            archive(),
+            open_hit(),
+            archive(),
+            ok(json!({"data":[]})),
+            ok(json!({"status":true,"results":[],"subtitles":[]})),
+        ]
+    })
+    .await?;
+    let library = LibrarySources {
+        automatic: true,
+        sources: Ok(Some(
+            server.sources(json!({"opensubtitles":true,"subdl":true}))?,
+        )),
+        revision: Default::default(),
+        discovery: Default::default(),
+    };
+    let query = lookup();
+    let langs = BTreeSet::from(["en".into()]);
+    let mut saved = None;
+    // The same inputs again, then changed ones. The last search names no file.
+    for (inputs, requests, texts) in [(1, 5, 2), (1, 7, 2), (2, 9, 2), (3, 11, 0)] {
+        let search = library.admit(Path::new(FILE), Some(&query), None).await;
+        let mut report = search.run(&langs, [inputs; 32], saved.as_deref()).await;
+        assert_eq!(server.requests().len(), requests);
+        assert_eq!(report.attempts.len(), 2);
+        report.carry_tracks(|_| true);
+        assert_eq!(report.attempts.len(), texts);
+        saved = Some(serde_json::to_vec(&report)?);
+        // No downloads are left today. Stored text needs none.
+        if let Ok(Some(sources)) = &library.sources {
+            sources
+                .providers
+                .open_quota
+                .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_retry_repeats_failures_and_asks_again_where_nothing_was_found() -> Test {
     let mut report = Report::default();

@@ -208,6 +208,17 @@ impl Attempt {
     }
 }
 
+/// The text of this file if the last check had it, whatever changed since then.
+/// Providers count every download.
+fn held(earlier: &[Attempt], source: Source, language: &str, id: &str) -> Option<Outcome> {
+    earlier
+        .iter()
+        .filter(|a| a.source == source && a.language == language)
+        .filter_map(|a| a.result.as_ref().ok())
+        .find(|outcome| matches!(outcome, Outcome::Track(track) if track.id == id))
+        .cloned()
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Report {
     pub edition: Option<plex::Edition>,
@@ -559,17 +570,18 @@ impl Search<'_> {
             } => (sources, path, lookup, revision, only, _permit),
         };
         let mut report = Report::default();
-        if let Some(saved) = retry.and_then(|data| serde_json::from_slice::<Report>(data).ok())
-            && saved.revision == revision
-            && saved.inputs == Some(inputs)
-        {
-            report = saved;
-            report.resume_library();
+        let mut earlier = vec![];
+        if let Some(saved) = retry.and_then(|data| serde_json::from_slice::<Report>(data).ok()) {
+            earlier = saved.attempts.clone();
+            if saved.revision == revision && saved.inputs == Some(inputs) {
+                report = saved;
+                report.resume_library();
+            }
         }
         report.inputs = Some(inputs);
         report.revision = revision;
         let mut report = sources
-            .discover(path, Some(lookup), languages, report)
+            .discover(path, Some(lookup), languages, report, &earlier)
             .await;
         report.drop_replaced(|reading| only.is_none_or(|target| reading.rank(target).is_some()));
         report
@@ -653,10 +665,11 @@ impl Sources {
         local: Option<&Lookup>,
         languages: &BTreeSet<String>,
         report: Report,
+        earlier: &[Attempt],
     ) -> Report {
         // A search can issue more requests after awaiting a listing or ticket.
         // Stop before resuming one with an obsolete token, key or opt-in.
-        let mut search = std::pin::pin!(self.search(path, local, languages, report));
+        let mut search = std::pin::pin!(self.search(path, local, languages, report, earlier));
         std::future::poll_fn(|cx| {
             if self.changed() {
                 let mut error = Report::default();
@@ -674,6 +687,7 @@ impl Sources {
         local: Option<&Lookup>,
         languages: &BTreeSet<String>,
         mut report: Report,
+        earlier: &[Attempt],
     ) -> Report {
         if let Some(plex) = &self.plex {
             match plex {
@@ -718,10 +732,14 @@ impl Sources {
                     (_, None) => Err(Failure::Ambiguous),
                     (_, Some(query)) if source == Source::OpenSubtitles => {
                         self.providers
-                            .opensubtitles(&self.client, query, lang)
+                            .opensubtitles(&self.client, query, lang, earlier)
                             .await
                     }
-                    (_, Some(query)) => self.providers.subdl(&self.client, query, lang).await,
+                    (_, Some(query)) => {
+                        self.providers
+                            .subdl(&self.client, query, lang, earlier)
+                            .await
+                    }
                 };
                 if let Err(err @ (Failure::Throttled(_) | Failure::Access | Failure::Unavailable)) =
                     result

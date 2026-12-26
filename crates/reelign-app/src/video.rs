@@ -239,7 +239,7 @@ impl Backend {
                         &sources.languages
                     };
                     report = sources
-                        .discover(&video.path, lookup.as_ref(), languages, report)
+                        .discover(&video.path, lookup.as_ref(), languages, report, &[])
                         .await;
                 }
                 Err(err) => report.record(crate::services::Source::Settings, "", Err(*err)),
