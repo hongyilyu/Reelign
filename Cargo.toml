@@ -29,3 +29,13 @@ opt-level = 3
 
 [profile.dev.package."*"]
 debug = false
+
+# These find the encoding and language of subtitles. Without this, tests that read many files are slow.
+[profile.dev.package.chardetng]
+opt-level = 3
+
+[profile.dev.package.encoding_rs]
+opt-level = 3
+
+[profile.dev.package.whichlang]
+opt-level = 3
