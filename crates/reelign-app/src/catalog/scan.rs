@@ -494,9 +494,23 @@ fn words(s: &str) -> Vec<&str> {
         .to_ascii_lowercase()
         .find("{edition-")
         .map_or(s, |i| &s[..i]);
-    s.split(|c: char| c.is_whitespace() || "._-+()[]{}".contains(c))
+    let mut words: Vec<_> = s
+        .split(|c: char| c.is_whitespace() || "._-+=()[]{}".contains(c))
         .filter(|part| !part.is_empty())
-        .collect()
+        .collect();
+    // Plex and Jellyfin read ids such as {tvdb-1234} and [imdbid=tt1234]. They are no title.
+    const IDS: &[&str] = &[
+        "anidb", "anidbid", "imdb", "imdbid", "tmdb", "tmdbid", "tvdb", "tvdbid", "tvmaze",
+        "tvmazeid",
+    ];
+    while let Some(i) = words.windows(2).position(|pair| {
+        let id = pair[1].strip_prefix("tt").unwrap_or(pair[1]);
+        IDS.iter().any(|name| pair[0].eq_ignore_ascii_case(name))
+            && id.bytes().all(|b| b.is_ascii_digit())
+    }) {
+        words.drain(i..i + 2);
+    }
+    words
 }
 
 fn short_episode(word: &str) -> Option<u16> {

@@ -58,6 +58,8 @@ fn groups_editions_but_preserves_remakes_and_numeric_titles() -> io::Result<()> 
         "Dune.2021.2160p.mkv",
         "Extended Family 1920x1080.mp4",
         "Film {edition-Alternate Ending}.mkv",
+        "Heat (1995) [imdbid=tt0113277].mkv",
+        "Heat (1995) {tmdb-1949}.mkv",
         "Film Series 2/Journey Episode 4 The Return (1977).mkv",
         "The Final Cut (2004).mkv",
     ])?;
@@ -74,6 +76,8 @@ fn groups_editions_but_preserves_remakes_and_numeric_titles() -> io::Result<()> 
             "Extended Family",
             "Journey Episode 4 The Return (1977)",
             "Film",
+            "Heat (1995)",
+            "Heat (1995)",
             "The Final Cut (2004)"
         ]
     );
@@ -156,6 +160,24 @@ fn resolves_series_from_packs_ancestors_and_mixed_collections() -> io::Result<()
         ("海岸/海岸.Shore.E101", "海岸 Shore", None, 101),
         ("Sky/Sky.North.S01E03v2", "Sky North", Some(1), 3),
         ("Sky/Sky.South.S01.E03", "Sky South", Some(1), 3),
+        (
+            "Harbor (2019) {tvdb-355567}/Season 02/Harbor (2019) - S02E03",
+            "Harbor (2019)",
+            Some(2),
+            3,
+        ),
+        (
+            "Harbor [tvdbid-1234]/Harbor [tvdbid-1234] - S02E03",
+            "Harbor",
+            Some(2),
+            3,
+        ),
+        (
+            "Harbor [tvmaze-82] [anidb-69]/Season 02/Harbor - S02E03",
+            "Harbor",
+            Some(2),
+            3,
+        ),
     ] {
         let dir = files(&[&format!("{path}.mkv")])?;
         let found = scan(dir.path())?;
