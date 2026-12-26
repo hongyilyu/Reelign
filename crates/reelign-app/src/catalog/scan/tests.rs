@@ -81,6 +81,52 @@ fn groups_editions_but_preserves_remakes_and_numeric_titles() -> io::Result<()> 
             "The Final Cut (2004)"
         ]
     );
+    for (name, title) in [
+        ("Heat.1995.DVDRip.XviD-GRP", "Heat (1995)"),
+        ("Heat (1995) DVD", "Heat (1995)"),
+        ("Dune.2021.PROPER.WEB.H264-GRP", "Dune (2021)"),
+        ("Parasite.2019.KOREAN.1080p.BluRay.x264", "Parasite (2019)"),
+        (
+            "The.Italian.Job.1969.German.DL.1080p",
+            "The Italian Job (1969)",
+        ),
+        (
+            "Blade.Runner.2049.2017.UHD.BluRay",
+            "Blade Runner 2049 (2017)",
+        ),
+        ("Dune (2021) [Dual Audio] [1080p]", "Dune (2021)"),
+        ("Joker.2019.German.DTS.DL.1080p", "Joker (2019)"),
+        ("2001.A.Space.Odyssey.DVDRip", "2001 A Space Odyssey"),
+        ("2010 - Step Up 3D", "2010 Step Up 3D"),
+        ("2022 - Dual", "2022 Dual"),
+        // Without these words, different videos would get the same title.
+        (
+            "The Daily Show 2024 01 15 Guest WEB",
+            "The Daily Show 2024 01 15 Guest WEB",
+        ),
+        (
+            "London 2012 Opening Ceremony",
+            "London 2012 Opening Ceremony",
+        ),
+        ("Formula1.2021.Round01.1080p", "Formula1 2021 Round01"),
+        (
+            "Formula1.2021.Italian.Grand.Prix.1080p",
+            "Formula1 2021 Italian Grand Prix",
+        ),
+        ("World Cup 2022 FRA ENG 1080p", "World Cup 2022 FRA ENG"),
+        (
+            "NCAAF.2021.AAC.Championship.1080p",
+            "NCAAF 2021 AAC Championship",
+        ),
+        (
+            "Class of 1999 II The Substitute",
+            "Class of 1999 II The Substitute",
+        ),
+        ("Step Up 3D", "Step Up 3D"),
+    ] {
+        let dir = files(&[&format!("{name}.mkv")])?;
+        assert_eq!(scan(dir.path())?[0].title, title, "{name}");
+    }
     Ok(())
 }
 

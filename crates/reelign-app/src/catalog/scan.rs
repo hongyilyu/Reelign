@@ -675,11 +675,14 @@ fn release_start(parts: &[&str]) -> usize {
     ];
     // Keep release-like words in a title when there is a year after them.
     let start = parts.iter().rposition(|p| is_year(p)).map_or(0, |i| i + 1);
-    (start..parts.len())
+    let release = (start..parts.len())
         .find(|&i| {
             let next = parts.get(i + 1).copied().unwrap_or_default();
             match parts[i].to_ascii_lowercase().as_str() {
-                "imax" => start > 0,
+                "imax" | "576p" | "ac3" | "ac3d" | "brrip" | "criterion" | "dd51" | "divx"
+                | "dts" | "dvdrip" | "eac3" | "h264" | "h265" | "hdrip" | "sdtv" | "xvid" => {
+                    start > 0
+                }
                 "web" => next.eq_ignore_ascii_case("dl"),
                 "blu" => next.eq_ignore_ascii_case("ray"),
                 "directors" | "director's" | "director’s" | "final" => {
@@ -697,7 +700,25 @@ fn release_start(parts: &[&str]) -> usize {
                 other => RESOLUTIONS.contains(&other) || RELEASES.contains(&other),
             }
         })
-        .unwrap_or(parts.len())
+        .unwrap_or(parts.len());
+    // A title can hold these too, as in "2010 - Step Up 3D". They count only after a title and
+    // its year, with nothing else before the release. Codes of languages are missing because of
+    // titles like "World Cup 2022 FRA ENG".
+    let detail = |part: &&str| match part.to_ascii_lowercase().as_str() {
+        "3d" | "10bit" | "aac" | "amzn" | "audio" | "bd" | "complete" | "dl" | "dovi" | "dsnp"
+        | "dual" | "dubbed" | "dv" | "dvd" | "hdr" | "hdr10" | "hmax" | "hybrid" | "internal"
+        | "limited" | "multi" | "nf" | "proper" | "repack" | "rerip" | "subbed" | "truefrench"
+        | "uhd" | "vff" | "vostfr" | "web" | "cantonese" | "chinese" | "danish" | "dutch"
+        | "english" | "finnish" | "french" | "german" | "hindi" | "italian" | "japanese"
+        | "korean" | "mandarin" | "norwegian" | "polish" | "portuguese" | "russian" | "spanish"
+        | "swedish" | "thai" | "turkish" => start > 1,
+        _ => false,
+    };
+    if parts[start..release].iter().all(detail) {
+        start
+    } else {
+        release
+    }
 }
 
 fn title(parts: &[&str]) -> String {
