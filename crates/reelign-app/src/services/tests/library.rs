@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Command, EditionState, Gap, Problem, Target, Verdict, boot,
     catalog::{execute, inspect},
+    tests::spoken,
 };
 use tokio::process::Command as Process;
 
@@ -424,15 +425,7 @@ async fn retained_cues_never_authorize_publication_after_decode_and_lookup_failu
     use laravel::db;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dialogue.py");
-    assert!(
-        Process::new("python3")
-            .arg(script)
-            .current_dir(root)
-            .status()
-            .await?
-            .success()
-    );
+    spoken::copy_into(root)?;
     let media = root.join("TV");
     fs::create_dir_all(media.join("Subs"))?;
     let video = media.join("Show.S02E04.mkv");
@@ -586,18 +579,8 @@ pub(super) fn close(time: &std::ops::Range<u32>, start: u32, end: u32) -> bool {
     time.start.abs_diff(start) <= 100 && time.end.abs_diff(end) <= 100
 }
 
-pub(super) async fn spoken_episode(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
-    assert!(
-        Process::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/dialogue.py"
-            ))
-            .current_dir(root)
-            .status()
-            .await?
-            .success()
-    );
+pub(super) fn spoken_episode(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    spoken::copy_into(root)?;
     let media = root.join("TV");
     fs::create_dir(&media)?;
     let video = media.join("Show.S02E04.mp4");
@@ -611,7 +594,7 @@ async fn a_download_can_be_saved_from_the_current_check_even_if_another_source_f
     use crate::{Proposal, Save, catalog::run_pending};
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, video) = spoken_episode(root).await?;
+    let (media, video) = spoken_episode(root)?;
     let late = fs::read(root.join("late.srt"))?;
     let mixed = video.with_extension("ru.en.srt");
     fs::write(&mixed, &late)?;
@@ -713,7 +696,7 @@ async fn one_line_out_of_step_does_not_keep_a_file_from_its_fix() -> Test {
 
     let area = tempfile::tempdir()?;
     let root = area.path();
-    let (media, video) = spoken_episode(root).await?;
+    let (media, video) = spoken_episode(root)?;
     let truth: Vec<[u32; 2]> = serde_json::from_slice(&fs::read(root.join("times.json"))?)?;
     let source = video.with_extension("en.srt");
     let app = boot(root.join("reelign"))
@@ -783,7 +766,7 @@ async fn a_new_language_keeps_the_fix_that_was_found_when_no_downloads_are_left(
     use crate::catalog::run_pending;
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, _) = spoken_episode(root).await?;
+    let (media, _) = spoken_episode(root)?;
     let late = fs::read(root.join("late.srt"))?;
     let server = Server::serve(|url| {
         vec![
@@ -893,7 +876,7 @@ async fn equivalent_and_conflicting_provider_languages_preserve_the_local_fix() 
     use crate::{Proposal, catalog::run_pending};
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, video) = spoken_episode(root).await?;
+    let (media, video) = spoken_episode(root)?;
     let local = video.with_extension("srt");
     let english = fs::read_to_string(root.join("late.srt"))?.replace("\n对白", "");
     fs::write(&local, &english)?;

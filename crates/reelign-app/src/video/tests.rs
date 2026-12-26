@@ -25,14 +25,7 @@ fn silence_never_supplies_timing() -> Result<(), String> {
 fn generated_dialogue() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
-    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dialogue.py");
-    assert!(
-        Command::new("python3")
-            .arg(fixture)
-            .current_dir(root)
-            .status()?
-            .success()
-    );
+    crate::tests::spoken::copy_into(root)?;
     let backend = Backend::start_in(root.join("catalog"))?;
     let rt = &backend.runtime;
     let open = |name: &str| rt.block_on(backend.open_video(root.join(name)));

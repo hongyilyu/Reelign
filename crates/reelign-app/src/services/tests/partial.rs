@@ -54,7 +54,7 @@ fn sources(
 async fn a_fix_is_saved_while_the_file_for_another_language_is_unreadable() -> Test {
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, video) = spoken_episode(root).await?;
+    let (media, video) = spoken_episode(root)?;
     let late = fs::read_to_string(root.join("late.srt"))?.replace("Line", "台词");
     let english = video.with_extension("en.srt");
     fs::write(video.with_extension("chs.srt"), &late)?;
@@ -128,7 +128,7 @@ async fn a_fix_is_saved_while_the_file_for_another_language_is_unreadable() -> T
 async fn searches_for_two_languages_fail_and_recover_on_their_own() -> Test {
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, _) = spoken_episode(root).await?;
+    let (media, _) = spoken_episode(root)?;
     let late = fs::read(root.join("late.srt"))?;
     let empty = || ok(json!({"status":true, "results":[], "subtitles":[]}));
     let server = Server::serve(|url| {
@@ -189,7 +189,7 @@ async fn searches_for_two_languages_fail_and_recover_on_their_own() -> Test {
 async fn an_unclear_title_never_authorizes_a_save() -> Test {
     let data = tempfile::tempdir()?;
     let root = data.path();
-    let (media, movie) = spoken_episode(root).await?;
+    let (media, movie) = spoken_episode(root)?;
     // The name reads as a film, or as season 10, episode 10.
     let video = media.join("10x10.2018.mp4");
     fs::rename(movie, &video)?;
