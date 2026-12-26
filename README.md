@@ -181,6 +181,10 @@ cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 GitHub runs `cargo test --locked --workspace` for every pull request and every change to `master`. The other checks run only on your computer.
 
+To check on Linux that the tests notice a broken rule, list rules in a file as [break-rules.py](dev/break-rules.py) describes and run `python3 dev/break-rules.py RULES`.
+It breaks one rule at a time in temporary copies and names the test that caught it, or reports that the normal tests missed it.
+Add `--ignored` to try the ignored tests on the rules that were missed, and `--skip TEST` for each one that cannot run on your computer.
+
 To click through the app, use the development build, `target/debug/reelign`. The slow parts, speech recognition and the comparison of times, are optimized in it too. It has two settings for tests that a release build doesn't have:
 
 - `REELIGN_OPENAI_URL=http://127.0.0.1:PORT` sends the questions of AI timing to a stand-in on this computer.
