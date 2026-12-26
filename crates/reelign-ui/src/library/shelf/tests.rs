@@ -185,6 +185,34 @@ fn a_summary_names_shows_and_series_once() {
 }
 
 #[test]
+fn a_summary_names_groups_in_the_order_they_first_appear() {
+    let mut items = vec![
+        film(1, "Salt Flats (1998)", Verdict::Missing),
+        episode(2, "Harbor", 1, 1, Verdict::Missing),
+        part("Moon", 1, film(3, "Moon (2009)", Verdict::Missing)),
+        // A film with the name of a show is not one of its episodes.
+        film(4, "Harbor (1950)", Verdict::Missing),
+        episode(5, "Harbor", 1, 2, Verdict::Missing),
+        film(6, "Salt Flats (2015)", Verdict::Missing),
+        part("Moon", 2, film(7, "Moon Rise (2012)", Verdict::Missing)),
+        episode(8, "Harbor", 2, 1, Verdict::Missing),
+    ];
+    let described = |items: &[Item]| {
+        let every: Vec<_> = (0..items.len()).collect();
+        shelf(items.to_vec()).describe(&every)
+    };
+    assert_eq!(
+        described(&items),
+        "2 Salt Flats films, 3 episodes of Harbor, 2 Moon films and Harbor"
+    );
+    items.push(film(9, "City Desk (1987)", Verdict::Missing));
+    assert_eq!(
+        described(&items),
+        "2 Salt Flats films, 3 episodes of Harbor, 2 Moon films and 2 more"
+    );
+}
+
+#[test]
 fn rows_ignore_articles_and_tell_remakes_apart() {
     let shelf = shelf(vec![
         film(1, "Solaris (1972)", Verdict::InSync),
