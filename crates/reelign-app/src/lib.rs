@@ -473,6 +473,7 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     mod library;
+    pub(crate) mod spoken;
 
     use super::*;
 

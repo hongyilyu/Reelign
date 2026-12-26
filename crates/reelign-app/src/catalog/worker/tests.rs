@@ -371,14 +371,7 @@ async fn a_cut_in_generated_dialogue_becomes_a_fix_in_the_library()
 -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/dialogue.py");
-    assert!(
-        std::process::Command::new("python3")
-            .arg(fixture)
-            .current_dir(root)
-            .status()?
-            .success()
-    );
+    crate::tests::spoken::copy_into(root)?;
     let video = root.join("Show.S01E02.mp4");
     let srt = root.join("Show.S01E02.en.srt");
     fs::copy(root.join("cut.srt"), &srt)?;
