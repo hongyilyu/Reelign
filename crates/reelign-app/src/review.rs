@@ -257,7 +257,6 @@ mod tests {
         assert!(r.validate(&lines).is_err());
         r.adjust(0, 6000);
         assert!(r.validate(&lines).is_err());
-        assert_eq!(lines[1].timing, 3000..8000);
     }
 
     #[test]

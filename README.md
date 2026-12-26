@@ -171,10 +171,9 @@ cargo build --locked -p reelign-ui
 REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib -- --ignored --nocapture --skip ai::trial
 ```
 
-The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/accuracy.rs). Independent editions still need separate evaluation.
+The workspace tests also cover the separate [subtitle-to-subtitle comparison](crates/reelign-align/tests/ground_truth.rs). Independent editions still need separate evaluation.
 
 ```sh
-cargo test --locked -p reelign-align --test accuracy -- --nocapture
 cargo test --locked --workspace
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

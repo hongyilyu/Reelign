@@ -18,8 +18,9 @@ pkgver() {
 
 build() {
   cd "$startdir/../.."
+  # makepkg sets SOURCE_DATE_EPOCH to the current time. Crates with C code compile again whenever it changes.
   # A separate folder, because an earlier build may use this computer's processor options.
-  cargo build --release --locked --config packaging/portable.toml --target-dir "$srcdir/target" -p reelign-ui
+  SOURCE_DATE_EPOCH=0 cargo build --release --locked --config packaging/portable.toml --target-dir "$srcdir/target" -p reelign-ui
 }
 
 package() {

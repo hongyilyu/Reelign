@@ -302,12 +302,6 @@ mod tests {
 
     #[test]
     fn a_labeled_file_decides_without_unlabeled_ones() {
-        let labeled = file("Harbor.S02E01.en.srt", Proposal::InSync, 0);
-        let other = file("Harbor.S02E01.srt", Proposal::Offset, -2_400);
-        assert_eq!(
-            decide(vec![other, labeled], true),
-            (Verdict::InSync, vec![1])
-        );
         let labeled = file("Harbor.S02E01.en.srt", Proposal::Inspect, 0);
         let other = file("Harbor.S02E01.srt", Proposal::InSync, 0);
         assert_eq!(

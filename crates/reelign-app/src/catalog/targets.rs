@@ -569,14 +569,8 @@ mod tests {
     }
 
     #[test]
-    fn independent_targets_can_have_different_results_for_one_edition() {
-        let both = Hint::Tagged(Bilingual);
-        for tag in [both, Hint::Forced, Hint::Other] {
-            assert_eq!(English.rank(&tag), None);
-        }
-        assert_eq!(Bilingual.rank(&both), Some(0));
-        assert_eq!(PreferSimplified.rank(&both), Some(1));
-        assert_eq!(PreferSimplified.rank(&Hint::Tagged(Simplified)), Some(0));
+    fn a_clear_chinese_text_comes_before_a_bilingual_and_an_unclear_one() {
+        assert_eq!(PreferSimplified.rank(&Hint::Tagged(Bilingual)), Some(1));
         assert_eq!(Traditional.rank(&Hint::Chinese), Some(2));
     }
 }

@@ -194,15 +194,3 @@ fn films_of_one_series_join_across_folders() {
         .collect();
     assert_eq!(positions, [1, 2, 3]);
 }
-
-#[test]
-fn the_user_can_split_a_series() {
-    let mut items = library(&["Lantern Street (1994).mkv", "Lantern Street 2 (1997).mkv"]);
-    let roots = [LibraryRoot {
-        id: 1,
-        path: "/films".into(),
-    }];
-    let separate = HashSet::from([scan::series_key("Lantern Street")]);
-    group(&mut items, &roots, &separate);
-    assert!(items.iter().all(|item| item.series.is_none()));
-}

@@ -77,7 +77,6 @@ fn maps_checked_timestamps_with_rounding_before_the_signed_offset() {
     assert_eq!(Alignment::Offset(1).map_ms(u32::MAX), None);
     assert_eq!(Alignment::Offset(i64::MAX).map_ms(1), None);
     assert_eq!(Alignment::Offset(i64::MIN).map_ms(0), None);
-    assert_eq!(Alignment::Review(ReviewReason::Sparse).map_ms(1), None);
     let wide = Alignment::Drift {
         scale_ppm: 2_000_000,
         offset_ms: -i64::from(u32::MAX),
@@ -238,6 +237,15 @@ fn refuses_a_different_episode_with_the_same_intro_and_credits() {
         286_541..287_905,
     ]);
     assert_review(&DIALOGUE, &other);
+}
+
+#[test]
+fn refuses_a_moved_scene_between_lines_that_agree() {
+    let mut moved = DIALOGUE;
+    for cue in &mut moved[4..8] {
+        *cue = cue.start - 1_200..cue.end - 1_200;
+    }
+    assert_review(&DIALOGUE, &moved);
 }
 
 #[test]

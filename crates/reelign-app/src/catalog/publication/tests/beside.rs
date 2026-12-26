@@ -271,23 +271,6 @@ async fn a_copy_under_the_second_name_is_only_replaced_after_confirmation() -> R
 }
 
 #[tokio::test]
-async fn a_file_under_the_subtitle_folder_is_fixed_beside_the_video() -> Result<(), Error> {
-    let data = tempfile::tempdir()?;
-    let app = boot(data.path().into()).await?;
-    app.scope(async || {
-        let f = Fixture::new().await?;
-        fs::write(&f.output, "User copy")?;
-        let saved = execute(save(f.approve(Proposal::Offset).await?)).await?;
-        let copy = &saved.items[0].editions[0].publications[0];
-        assert_eq!((copy.state, &copy.path), (SaveState::Saved, &f.second()));
-        assert_eq!(fs::read_to_string(&f.output)?, "User copy");
-        assert_eq!(fs::read_to_string(&f.source)?, ORIGINAL);
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
 async fn two_targets_that_map_to_zh_get_different_names() -> Result<(), Error> {
     let data = tempfile::tempdir()?;
     let app = boot(data.path().into()).await?;

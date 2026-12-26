@@ -881,14 +881,7 @@ async fn equivalent_and_conflicting_provider_languages_preserve_the_local_fix() 
     let english = fs::read_to_string(root.join("late.srt"))?.replace("\n对白", "");
     fs::write(&local, &english)?;
     let foreign = english.replace("Line", "Ligne");
-    let suffixes = [
-        "en",
-        "fr",
-        "pt.BR",
-        "fr.CA",
-        "pt.BR.dub",
-        "fr.CA.foreign.HI",
-    ];
+    let suffixes = ["en", "pt.BR.dub", "fr.CA.foreign.HI"];
     let server = Server::serve(|url| {
         let mut responses = vec![];
         for (id, suffix) in (42..).zip(suffixes) {

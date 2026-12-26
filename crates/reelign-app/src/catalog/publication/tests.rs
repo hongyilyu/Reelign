@@ -464,24 +464,13 @@ async fn refresh_failure_retries_only_the_verified_item_after_restart() -> Resul
     let reboot = boot(data.path().into()).await?;
     reboot
         .scope(async || {
-            let verified = server.item.clone();
-            for change in 0..7 {
-                match change {
-                    0 => server.item.id.part += 1,
-                    1 => server.item.id.media += 1,
-                    2 => server.item.id.rating_key += 1,
-                    3 => server.item.server = "unrelated".into(),
-                    4 => server.item.section += 1,
-                    5 => server.item.lookup.year = Some(2024),
-                    _ => server.item.lookup.episode = Some((1, 2)),
-                }
-                assert!(
-                    execute_with(Command::RetryRefresh(id), Some(&server))
-                        .await
-                        .is_err()
-                );
-                server.item = verified.clone();
-            }
+            server.item.id.part += 1;
+            assert!(
+                execute_with(Command::RetryRefresh(id), Some(&server))
+                    .await
+                    .is_err()
+            );
+            server.item.id.part -= 1;
             fs::write(&f.source, ORIGINAL.replace("Keep", "Edit"))?;
             let catalog = execute_with(Command::RetryRefresh(id), Some(&server)).await?;
             assert!(!catalog.items[0].editions[0].publications[0].needs_refresh);

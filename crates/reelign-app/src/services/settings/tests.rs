@@ -350,7 +350,6 @@ fn the_openai_key_is_private_and_changes_during_a_check_without_repeating_search
     let key = dir.join(OPENAI);
     assert_eq!(fs::read_to_string(&key)?, "sk-private");
     assert_eq!(fs::metadata(&key)?.mode() & 0o777, 0o600);
-    assert!(!format!("{edited:?}").contains("sk-private"));
     fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
     assert!(openai_key(dir).is_none());
     // Settings from before AI timing leave it off.

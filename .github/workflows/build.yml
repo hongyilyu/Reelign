@@ -63,7 +63,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ hashFiles('packaging/portable.toml') }}
+          # The suffix leaves out caches from before the PKGBUILD fixed the build date. They would never be replaced.
+          key: ${{ hashFiles('packaging/portable.toml') }}-fixed-date
           workspaces: . -> packaging/arch/src/target
       - run: |
           chown -R builder: . /home/builder

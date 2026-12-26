@@ -1,6 +1,6 @@
 # Assisted saving on Linux
 
-The desktop can prepare a clear result and leave playable tracks alone. Writing a new file requires explicit review. Only the test build evaluates unattended saves. These checks use the combined timing engine, catalog and discovery code. Independent timing labels, write verification on SMB and NFS and live Plex compatibility remain unverified.
+The desktop can prepare a clear result and leave playable tracks alone. Writing a new file requires explicit review. These checks use the combined timing engine, catalog and discovery code. Independent timing labels, write verification on SMB and NFS and live Plex compatibility remain unverified.
 
 ## Reproduce the isolated tests
 
@@ -10,29 +10,21 @@ cargo build --locked -p reelign-ui
 REELIGN_BIN="$PWD/target/debug/reelign" cargo test --locked -p reelign-app -p reelign-ui --lib -- --ignored
 ```
 
-The [publication suite](crates/reelign-app/src/catalog/publication/tests.rs) uses private temporary directories and SQLite catalogs. Run it as a regular user on a filesystem with extended attributes and exclusive rename support. It tests stale generations, same-length edits with restored modification times, disconnection, read-only permissions, conflicting targets, concurrent file creation, stage corruption, restart, backup, replacement and undo. A Plex double fails the first request. After restart it rejects changes to the server, section, item, media, part and lookup metadata. Retrying only the verified item leaves the output inode and modification time unchanged.
+The [publication suite](crates/reelign-app/src/catalog/publication/tests.rs) uses private temporary directories and SQLite catalogs. Run it as a regular user on a filesystem with extended attributes and exclusive rename support. It tests stale generations, same-length edits with restored modification times, disconnection, read-only permissions, conflicting targets, concurrent file creation, stage corruption, restart, backup, replacement and undo. A Plex double fails the first request. After restart it rejects a changed part. [Separate tests](crates/reelign-app/src/catalog/publication/tests/plex_refresh.rs) change the server, section, item, media and lookup metadata without a restart. Retrying only the verified item leaves the output inode and modification time unchanged.
 
 The [worker regression](crates/reelign-app/src/services/tests/library.rs) also needs FFmpeg, Python 3 and eSpeak NG. It changes a subtitle, forces audio decoding to fail, then makes a second lookup fail. The old preview remains visible through these failures. The changed inventory stamp and the old selection cannot authorize a save. After a complete retry and restart, the changed subtitle, which has a cut in the middle, gets a time for each line. A local export stays within 100 ms of the spoken lines. A separate recovery test abandons an intent before staging and verifies that recovering it leaves no file.
 
-## Synthetic timing and save decisions
+## Synthetic timing
 
-The [synthetic evaluation](crates/reelign-app/src/catalog/publication/tests/evaluation.rs) runs a fresh holdout of six titles chosen after fixing the rule and replays the original six titles separately. All thirteen variants of a title stay together. The pilot requires verified edition and target facts, completed searches, equivalent candidate timelines and text, at least 24 lines, and one observed speech interval per line with both edges within 100 ms of the proposed times. It rejects section estimates. After stress testing the speech-only rule, the pilot also requires the same correction class against a synthetic guide and at most 100 ms error at each guide boundary. The guide is the authored timeline for unchanged tracks and the authored timeline plus 17 ms for retiming. The speech intervals come from the perturbed 10 ms mask used for fitting. The fixtures supply identity, target and search facts. These tests exercise the decision rule and writer. It cannot measure real-world precision.
+The [synthetic films](crates/reelign-app/src/catalog/publication/tests/evaluation.rs) have known times. Each of three films goes through a check, a save and an undo as a separate file in sync, with a uniform delay and with a speed change. The test parses the saved SRT and requires the original text and both edges of every line within 100 ms of the known times. A playable track that already fits must count as in sync. Another test fits films with a long silence or a few edited lines. None of this measures real-world precision.
 
-Each title has four eligible writes. They cover an unchanged separate track, a uniform delay, a speed change and equivalent duplicate candidates. The other variants cover a playable track, two different scene edits, a wrong episode, a wrong language, sparse dialogue, a repeated pattern, conflicting proposals and an incomplete search. A save on an ineligible case or any saved boundary more than 100 ms from ground truth counts as incorrect. The test parses the installed SRT, compares its text and both edges of every cue to ground truth, then undoes it.
-
-| Measured outcome | Fresh holdout | Original replay |
-| --- | --- | --- |
-| Eligible automatic coverage | 24 of 24 | 24 of 24 |
-| Incorrect automatic saves | 0 of 24 | 0 of 24 |
-| Left playable tracks alone | 6 of 78 | 6 of 78 |
-| Sent to review | 48 of 78 (61.5%) | 48 of 78 (61.5%) |
-| Absolute error over 2,592 saved boundaries per set | Median 4 ms, p95 10 ms, maximum 10 ms | Median 4 ms, p95 10 ms, maximum 10 ms |
+An earlier pilot decided about unattended saves on such films. It also required a guide, a second timeline with known times. Its rule existed only in the tests and never in the app, so it was removed. The Git history of that file and of this document has the rule and its results.
 
 ### Additional Linux timing experiments
 
 Two one-time diagnostics used synthetic masks without writing any files. They tested the engine before the current speech matcher. With that engine, speech alone would have admitted 73 of 144 edits across a long silence and 38 of 144 short edits. One 120 ms short edit would have left a 110 ms error. The earlier engine admitted 103 and 38 respectively. These are potential decisions on deliberately adversarial data.
 
-A separate set of eight titles tested the guide requirement against 64 clean and 432 edited inputs, including 1–3 and 4–6 line changes and cuts across silence. The ideal guide selected 40 of 64 eligible inputs (62.5%) and none of the 432 edits. It sent 456 of 496 to review, including all 24 speed changes across silence. Across 4,320 selected boundaries the median error was 10 ms, p95 was 11 ms and the maximum was 12 ms. These are timing predictions with a truth-derived guide. No automatic files were saved in either diagnostic. The in-repository regression exercises the guide veto with four close speech fits.
+A separate set of eight titles tested the guide requirement against 64 clean and 432 edited inputs, including 1–3 and 4–6 line changes and cuts across silence. The ideal guide selected 40 of 64 eligible inputs (62.5%) and none of the 432 edits. It sent 456 of 496 to review, including all 24 speed changes across silence. Across 4,320 selected boundaries the median error was 10 ms, p95 was 11 ms and the maximum was 12 ms. These are timing predictions with a truth-derived guide. No automatic files were saved in either diagnostic.
 
 ## Desktop and recovery checks
 
@@ -58,7 +50,7 @@ The Linux workflow tests use generated dialogue and loopback services. The direc
 
 The [one-time search test](crates/reelign-app/src/services/tests/manual.rs) uses `Show/Season 02/E04.mp4` with online library checks off. It verifies the episode query, rejects outdated selections, pauses and restarts, retries a simulated outage and keeps the English download through a French search. It verifies every saved cue against the generated source, undoes the copy and checks that a regular check stays offline.
 
-Earlier versions asked for a review if a single line disagreed with the speech by more than 100 ms. On real films some line always does, so almost no title got a fix. The check now judges parts of a file instead of single lines. The worker test `one_line_out_of_step_does_not_keep_a_file_from_its_fix` covers this with and without a delay of 1,500 ms. Ambiguous editions still cannot authorize a save. The synthetic evaluation requires a guide marked independent even for leaving a track alone. That fixture assumption supplies no independent labels for real media. The earlier coverage figures do not authorize unattended writes.
+Earlier versions asked for a review if a single line disagreed with the speech by more than 100 ms. On real films some line always does, so almost no title got a fix. The check now judges parts of a file instead of single lines. The worker test `one_line_out_of_step_does_not_keep_a_file_from_its_fix` covers this with and without a delay of 1,500 ms. Ambiguous editions still cannot authorize a save.
 
 ## Limits
 
