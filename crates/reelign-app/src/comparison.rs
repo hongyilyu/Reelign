@@ -139,12 +139,13 @@ pub(super) fn from_speech(
     heard: crate::video::Heard,
     stop: tokio_util::sync::CancellationToken,
 ) -> Comparison {
-    let (track, extra) = (heard.voice, heard.embedded);
+    let track = heard.voice;
+    let (texts, pictures) = crate::video::subtitles::split(&video, heard.tracks);
     let paths = paths.into_iter().take_while(|_| !stop.is_cancelled());
     let assess = |candidate: &[Range<u32>]| track.assess(candidate).map(Evidence::Speech);
     let mut remaining = COMPARISON_LIMIT;
     let mut batch = compare_files(video.path().to_owned(), id, paths, &mut remaining, assess);
-    for (index, path, bytes) in extra.files {
+    for (index, path, bytes) in texts {
         if stop.is_cancelled() {
             break;
         }
@@ -170,7 +171,7 @@ pub(super) fn from_speech(
         .filter_map(|c| c.result.as_ref().ok())
         .filter_map(text_guide)
         .collect();
-    guides.extend(extra.guides);
+    guides.extend(pictures);
     guides.sort_by(|a, b| {
         b.starts
             .len()

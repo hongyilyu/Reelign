@@ -153,12 +153,15 @@ async fn unavailable_video_does_not_hide_known_embedded_text()
         subtitles: vec![serde_json::from_str(
             r#"{"index":1,"codec_type":"subtitle","codec_name":"subrip"}"#,
         )?],
+        matroska: true,
         start_ms: 0,
         duration_ms: None,
     };
-    let embedded = super::subtitles::read(&video, &[]).await;
-    assert_eq!(embedded.files.len(), 1);
-    assert!(embedded.files[0].2.is_err());
+    let tracks = super::subtitles::read(&video, &[], Default::default()).await;
+    let (texts, _) = super::subtitles::split(&video, tracks);
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0].1, root.path().join("disconnected.und.track-1.srt"));
+    assert!(texts[0].2.is_err());
     Ok(())
 }
 
