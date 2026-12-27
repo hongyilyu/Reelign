@@ -511,7 +511,7 @@ fn listeners(cores: usize, films: usize) -> usize {
 }
 
 /// The values of a minute, and the detector for another one.
-type Heard = Result<(Vec<f32>, WhisperVadContext), String>;
+type Minute = Result<(Vec<f32>, WhisperVadContext), String>;
 
 /// Listens to single minutes, so a long film needs no more memory than a short one. The detector
 /// starts afresh with each minute, so several can run at once while FFmpeg decodes the next one.
@@ -521,7 +521,7 @@ fn listen(mut pcm: impl Read) -> Result<Vec<f32>, String> {
         let mut voice = Vec::new();
         let mut length = 0;
         let mut idle = Vec::new();
-        let mut busy: Vec<ScopedJoinHandle<Heard>> = Vec::new();
+        let mut busy: Vec<ScopedJoinHandle<Minute>> = Vec::new();
         loop {
             // Only this thread reads, so a stalled drive times out once.
             let minute = read_samples(&mut pcm, 60 * RATE)?;
