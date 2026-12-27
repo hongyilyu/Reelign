@@ -58,6 +58,8 @@ fn groups_editions_but_preserves_remakes_and_numeric_titles() -> io::Result<()> 
         "Dune.2021.2160p.mkv",
         "Extended Family 1920x1080.mp4",
         "Film {edition-Alternate Ending}.mkv",
+        "Heat (1995) [imdbid=tt0113277].mkv",
+        "Heat (1995) {tmdb-1949}.mkv",
         "Film Series 2/Journey Episode 4 The Return (1977).mkv",
         "The Final Cut (2004).mkv",
     ])?;
@@ -74,9 +76,57 @@ fn groups_editions_but_preserves_remakes_and_numeric_titles() -> io::Result<()> 
             "Extended Family",
             "Journey Episode 4 The Return (1977)",
             "Film",
+            "Heat (1995)",
+            "Heat (1995)",
             "The Final Cut (2004)"
         ]
     );
+    for (name, title) in [
+        ("Heat.1995.DVDRip.XviD-GRP", "Heat (1995)"),
+        ("Heat (1995) DVD", "Heat (1995)"),
+        ("Dune.2021.PROPER.WEB.H264-GRP", "Dune (2021)"),
+        ("Parasite.2019.KOREAN.1080p.BluRay.x264", "Parasite (2019)"),
+        (
+            "The.Italian.Job.1969.German.DL.1080p",
+            "The Italian Job (1969)",
+        ),
+        (
+            "Blade.Runner.2049.2017.UHD.BluRay",
+            "Blade Runner 2049 (2017)",
+        ),
+        ("Dune (2021) [Dual Audio] [1080p]", "Dune (2021)"),
+        ("Joker.2019.German.DTS.DL.1080p", "Joker (2019)"),
+        ("2001.A.Space.Odyssey.DVDRip", "2001 A Space Odyssey"),
+        ("2010 - Step Up 3D", "2010 Step Up 3D"),
+        ("2022 - Dual", "2022 Dual"),
+        // Without these words, different videos would get the same title.
+        (
+            "The Daily Show 2024 01 15 Guest WEB",
+            "The Daily Show 2024 01 15 Guest WEB",
+        ),
+        (
+            "London 2012 Opening Ceremony",
+            "London 2012 Opening Ceremony",
+        ),
+        ("Formula1.2021.Round01.1080p", "Formula1 2021 Round01"),
+        (
+            "Formula1.2021.Italian.Grand.Prix.1080p",
+            "Formula1 2021 Italian Grand Prix",
+        ),
+        ("World Cup 2022 FRA ENG 1080p", "World Cup 2022 FRA ENG"),
+        (
+            "NCAAF.2021.AAC.Championship.1080p",
+            "NCAAF 2021 AAC Championship",
+        ),
+        (
+            "Class of 1999 II The Substitute",
+            "Class of 1999 II The Substitute",
+        ),
+        ("Step Up 3D", "Step Up 3D"),
+    ] {
+        let dir = files(&[&format!("{name}.mkv")])?;
+        assert_eq!(scan(dir.path())?[0].title, title, "{name}");
+    }
     Ok(())
 }
 
@@ -156,6 +206,24 @@ fn resolves_series_from_packs_ancestors_and_mixed_collections() -> io::Result<()
         ("海岸/海岸.Shore.E101", "海岸 Shore", None, 101),
         ("Sky/Sky.North.S01E03v2", "Sky North", Some(1), 3),
         ("Sky/Sky.South.S01.E03", "Sky South", Some(1), 3),
+        (
+            "Harbor (2019) {tvdb-355567}/Season 02/Harbor (2019) - S02E03",
+            "Harbor (2019)",
+            Some(2),
+            3,
+        ),
+        (
+            "Harbor [tvdbid-1234]/Harbor [tvdbid-1234] - S02E03",
+            "Harbor",
+            Some(2),
+            3,
+        ),
+        (
+            "Harbor [tvmaze-82] [anidb-69]/Season 02/Harbor - S02E03",
+            "Harbor",
+            Some(2),
+            3,
+        ),
     ] {
         let dir = files(&[&format!("{path}.mkv")])?;
         let found = scan(dir.path())?;
