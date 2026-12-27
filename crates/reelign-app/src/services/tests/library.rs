@@ -458,8 +458,8 @@ async fn a_check_that_lost_its_claim_leaves_the_stored_texts() -> Test {
         assert!(before.is_some());
         // Nothing a check reports counts any more, as if another request had come first.
         laravel::db::query!(
-            "CREATE TRIGGER outdated BEFORE UPDATE OF state ON editions
-            WHEN NEW.state IN ('done', 'blocked') BEGIN SELECT RAISE(IGNORE); END"
+            "CREATE TRIGGER outdated BEFORE UPDATE OF fingerprint ON editions
+            BEGIN SELECT RAISE(IGNORE); END"
         )
         .statement()
         .await
