@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicI64, Ordering},
 };
 
 use reqwest::{Client, Method, RequestBuilder, Url};
@@ -26,8 +27,9 @@ struct Mapping {
     server: PathBuf,
     section: u32,
     kind: Kind,
+    /// The newest request at the time, and what Plex had.
     #[serde(skip)]
-    index: Mutex<Option<PartIndex>>,
+    index: Mutex<Option<(i64, PartIndex)>>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -65,6 +67,8 @@ pub(super) struct PlexClient {
     token: SecretString,
     mappings: Vec<Mapping>,
     search: bool,
+    /// The current search needs a section index that is not older than this request.
+    asked: AtomicI64,
 }
 
 type PartIndex = HashMap<PathBuf, Remote<PartId>>;
@@ -171,6 +175,7 @@ impl PlexClient {
             token,
             mappings: settings.mappings,
             search: settings.search,
+            asked: Default::default(),
         })
     }
 
@@ -187,6 +192,10 @@ impl PlexClient {
 
     fn get(&self, client: &Client, path: &str) -> Remote<RequestBuilder> {
         self.request(client, Method::GET, path)
+    }
+
+    pub fn renew(&self, asked: i64) {
+        self.asked.store(asked, Ordering::Relaxed);
     }
 
     pub fn covers(&self, path: &Path) -> bool {
@@ -300,13 +309,15 @@ impl PlexClient {
         refresh: bool,
     ) -> Remote<(Edition, Vec<Stream>)> {
         let id = {
+            let asked = self.asked.load(Ordering::Relaxed);
             let mut index = mapping.index.lock().await;
-            if index.is_none() || refresh {
-                *index = Some(self.index(client, mapping).await?);
+            // If this fails, the older index stays for the titles that nobody asked for.
+            if refresh || index.as_ref().is_none_or(|(known, _)| *known < asked) {
+                *index = Some((asked, self.index(client, mapping).await?));
             }
             index
                 .as_ref()
-                .and_then(|parts| parts.get(remote))
+                .and_then(|(_, parts)| parts.get(remote))
                 .copied()
                 .ok_or(Failure::Unmapped)??
         };
