@@ -718,12 +718,15 @@ impl Shelf {
                 (None, None) => (item.name(), false),
             }
         };
+        // The Summary asks on every frame, and a library can hold thousands of names.
+        let mut places = HashMap::new();
         let mut groups: Vec<(usize, usize)> = vec![];
         for &i in items {
-            match groups.iter_mut().find(|(first, _)| name(*first) == name(i)) {
-                Some((_, count)) => *count += 1,
-                None => groups.push((i, 1)),
+            let place = *places.entry(name(i)).or_insert(groups.len());
+            if place == groups.len() {
+                groups.push((i, 0));
             }
+            groups[place].1 += 1;
         }
         let more = groups.len().saturating_sub(4);
         let shown = if more > 0 { 3 } else { groups.len() };
