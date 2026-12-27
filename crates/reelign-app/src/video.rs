@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::PathBuf,
@@ -37,6 +38,7 @@ pub struct Video {
     selected: usize,
     nearby: Vec<PathBuf>,
     subtitles: Vec<Stream>,
+    matroska: bool,
     start_ms: i64,
     pub(super) duration_ms: Option<u32>,
 }
@@ -392,22 +394,18 @@ pub(crate) async fn probe(path: PathBuf, nearby: Vec<PathBuf>) -> Result<Video, 
         .start_time
         .and_then(|s| subtitles::milliseconds(&s))
         .unwrap_or(0);
+    let matroska = format.format_name.as_deref() == Some("matroska,webm");
     let duration_ms = format
         .duration
         .and_then(|s| subtitles::milliseconds(&s))
         // Matroska stores the end timestamp on the container timeline.
-        .map(|end| {
-            if format.format_name.as_deref() == Some("matroska,webm") {
-                end - start_ms
-            } else {
-                end
-            }
-        })
+        .map(|end| if matroska { end - start_ms } else { end })
         .and_then(|n| u32::try_from(n).ok())
         .filter(|&v| v > 0);
     Ok(Video {
         nearby,
         subtitles,
+        matroska,
         start_ms,
         duration_ms,
         path,
@@ -429,12 +427,12 @@ impl Read for AudioPipe {
 }
 
 async fn decode(video: &Video) -> Result<SpeechTrack, String> {
-    read_audio(&video.path, video.stream(), detect).await
+    read_audio(&video.path, video.stream(), vec![], detect).await
 }
 
 /// One audio stream in the format the speech models expect.
 pub(crate) async fn samples(path: PathBuf, stream: u32) -> Result<Vec<f32>, String> {
-    read_audio(&path, stream, |mut pcm| {
+    read_audio(&path, stream, vec![], |mut pcm| {
         let samples = read_samples(&mut pcm, LONGEST + 1)?;
         if samples.len() > LONGEST {
             return Err(TOO_LONG.into());
@@ -447,21 +445,27 @@ pub(crate) async fn samples(path: PathBuf, stream: u32) -> Result<Vec<f32>, Stri
 const LONGEST: usize = 12 * 3600 * RATE;
 const TOO_LONG: &str = "Choose a video shorter than 12 hours.";
 
+fn unreadable(error: io::Error) -> String {
+    format!("Cannot read decoded audio ({error})")
+}
+
 /// The next samples, fewer than asked for only at the end.
 fn read_samples(pcm: &mut impl Read, count: usize) -> Result<Vec<f32>, String> {
     let mut bytes = Vec::new();
     pcm.take(2 * count as u64)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Cannot read decoded audio ({e})"))?;
+        .map_err(unreadable)?;
     let samples = bytes.as_chunks::<2>().0.iter();
     Ok(samples
         .map(|&sample| f32::from(i16::from_le_bytes(sample)) / 32_768.)
         .collect())
 }
 
+/// Decode one audio stream. `outputs` are more arguments, for what else FFmpeg writes on the way.
 async fn read_audio<T: Send + 'static>(
     path: &std::path::Path,
     stream: u32,
+    outputs: Vec<OsString>,
     consume: impl FnOnce(AudioPipe) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let path = tokio::fs::canonicalize(path)
@@ -491,6 +495,7 @@ async fn read_audio<T: Send + 'static>(
             "s16le",
             "pipe:1",
         ])
+        .args(outputs)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Cannot start ffmpeg. Install FFmpeg and check your PATH ({e})."))?;
