@@ -60,6 +60,10 @@ async fn sends_only_words_lines_and_times() -> Test {
     );
     assert_eq!(request["model"], "gpt-6-luna");
     assert_eq!(request["store"], false);
+    assert_eq!(
+        request["prompt_cache_options"],
+        serde_json::json!({"mode": "explicit"})
+    );
     assert_eq!(request["reasoning"]["effort"], "low");
     assert_eq!(request["text"]["format"]["strict"], true);
     Ok(())
