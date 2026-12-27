@@ -136,10 +136,10 @@ pub(super) fn from_speech(
     video: crate::Video,
     id: (u64, u64),
     paths: Vec<PathBuf>,
-    track: SpeechTrack,
-    extra: crate::video::subtitles::Embedded,
+    heard: crate::video::Heard,
     stop: tokio_util::sync::CancellationToken,
 ) -> Comparison {
+    let (track, extra) = (heard.voice, heard.embedded);
     let paths = paths.into_iter().take_while(|_| !stop.is_cancelled());
     let assess = |candidate: &[Range<u32>]| track.assess(candidate).map(Evidence::Speech);
     let mut remaining = COMPARISON_LIMIT;
@@ -207,7 +207,7 @@ impl Comparison {
 }
 
 struct Analysis {
-    track: SpeechTrack,
+    track: Arc<SpeechTrack>,
     guides: Vec<Guide>,
     duration: Option<u32>,
 }

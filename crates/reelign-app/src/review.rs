@@ -3,6 +3,7 @@ use std::ops::Range;
 
 const GUIDE_TOLERANCE_MS: u32 = 300;
 
+#[derive(Clone)]
 pub(super) struct Guide {
     pub label: String,
     pub starts: Vec<u32>,

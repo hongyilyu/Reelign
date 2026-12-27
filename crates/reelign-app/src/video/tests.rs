@@ -156,7 +156,7 @@ async fn unavailable_video_does_not_hide_known_embedded_text()
         start_ms: 0,
         duration_ms: None,
     };
-    let embedded = super::subtitles::read(&video).await;
+    let embedded = super::subtitles::read(&video, &[]).await;
     assert_eq!(embedded.files.len(), 1);
     assert!(embedded.files[0].2.is_err());
     Ok(())

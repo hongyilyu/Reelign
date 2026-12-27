@@ -10,7 +10,7 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 type Extracted = (u32, PathBuf, Result<Vec<u8>, String>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Embedded {
     pub files: Vec<Extracted>,
     pub guides: Vec<Guide>,
@@ -30,7 +30,9 @@ pub(super) fn milliseconds(seconds: &str) -> Option<i64> {
     (n.is_finite() && n.abs() <= u32::MAX as f64).then(|| n.round() as i64)
 }
 
-pub(super) async fn read(video: &Video) -> Embedded {
+/// Read the subtitles inside a video, except for the texts that are `known`. A text that failed is
+/// tried again.
+pub(super) async fn read(video: &Video, known: &[Extracted]) -> Embedded {
     let mut extra = Embedded::default();
     if video.subtitles.is_empty() {
         return extra;
@@ -61,7 +63,12 @@ pub(super) async fn read(video: &Video) -> Embedded {
             .arg("-map")
             .arg(format!("0:{}", stream.index))
             .args(["-c:s", codec, "-f", format, "pipe:1"]);
-        let result = bounded(cmd, FILE_LIMIT.min(budget)).await;
+        let limit = FILE_LIMIT.min(budget);
+        let before = known.iter().find(|file| file.0 == stream.index);
+        let result = match before.map(|file| &file.2) {
+            Some(Ok(text)) if text.len() as u64 <= limit => Ok(text.clone()),
+            _ => bounded(cmd, limit).await,
+        };
         if let Ok(data) = &result {
             budget -= data.len() as u64;
         }
@@ -69,6 +76,8 @@ pub(super) async fn read(video: &Video) -> Embedded {
     }
     // PGS stores pictures, but their presentation timestamps can provide a
     // second timing signal. Never extract images or claim they contain text.
+    // Read them every time. FFprobe skips what it cannot read and still reports
+    // success, so nobody knows whether some are missing.
     if let Ok(path) = path
         && video
             .subtitles

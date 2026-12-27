@@ -295,6 +295,7 @@ async fn update_folders(lock: Arc<Mutex<PathBuf>>, command: Command) -> Snapshot
 /// Catalog commands and a separate lane for potentially slow filesystem scans.
 pub struct Backend {
     video_sources: Arc<services::VideoSources>,
+    heard: video::LastHeard,
     requests: mpsc::Sender<Request>,
     runtime: Runtime,
 }
@@ -397,6 +398,7 @@ impl Backend {
             requests,
             runtime,
             video_sources,
+            heard: video::LastHeard::default(),
         })
     }
 
