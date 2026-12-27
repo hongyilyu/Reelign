@@ -14,9 +14,10 @@ use std::{
     os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
     sync::atomic::Ordering,
+    time::Duration,
 };
 
-use laravel::db;
+use laravel::{Application, db};
 use reelign_core::{EditionState, LibraryRoot};
 
 use super::{Error, Snapshot};
@@ -64,13 +65,14 @@ pub(super) async fn check_limit() -> Result<i64, Error> {
 
 pub(super) async fn refresh_version() -> laravel::Result<()> {
     let mut tx = db::begin().await?;
-    // Previews from before version 12 can hold a proposal that no longer exists.
-    let gone = r#""proposal":{"Conflict":"#;
-    let preserve = tx
+    let before = tx
         .query("SELECT check_version FROM preferences")
         .scalar::<i64>()
         .await?
-        .is_some_and(|version| version >= LOCAL_PREVIEW_VERSION);
+        .unwrap_or_default();
+    let preserve = before >= LOCAL_PREVIEW_VERSION;
+    // Previews from before version 12 can hold a proposal that no longer exists.
+    let gone = r#""proposal":{"Conflict":"#;
     if db::query!(
         tx,
         "UPDATE preferences SET check_version = {CHECK_VERSION}
@@ -80,10 +82,14 @@ pub(super) async fn refresh_version() -> laravel::Result<()> {
     .await?
         > 0
     {
-        db::query!(tx,
+        db::query!(
+            tx,
             "UPDATE editions SET generation = generation + 1, revision = NULL, error = NULL,
             audio = CASE WHEN {preserve} THEN audio END, results = NULL,
-            previews = CASE WHEN {preserve} AND instr(previews, {gone}) = 0 THEN previews END, source_retry = NULL, search_request = NULL, source_summary = NULL,
+            has_preview = CASE WHEN {before} >= 12 THEN has_preview
+                ELSE {preserve} AND has_preview AND NOT EXISTS (SELECT 1 FROM evidence
+                    WHERE edition_id = editions.id AND instr(previews, {gone})) END,
+            has_source_retry = 0, search_request = NULL, source_summary = NULL,
             state = CASE WHEN state IN ('queued','checking') THEN 'queued'
                 WHEN state = 'paused' THEN 'paused' ELSE 'idle' END",
         )
@@ -184,7 +190,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                 "UPDATE editions SET state = 'queued', generation = generation + 1,
                 revision = NULL, error = NULL, search_request = {request}
                 WHERE id = {edition} AND generation = {generation} AND unavailable = 0
-                AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {edition})
+                AND NOT EXISTS (SELECT 1 FROM skipped_titles WHERE id = {edition})
                 AND ((state = 'done' AND EXISTS (SELECT 1 FROM json_each(results)
                     WHERE value ->> '$.target' = json_extract({request}, '$.target')
                     AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gaps[0]' IS NOT NULL OR ai = 'failed'
@@ -248,7 +254,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
             // The worker drops a claim of an older generation.
             tx.query(
                 "UPDATE editions SET state = 'queued', generation = generation + 1
-                WHERE state = 'checking' AND id IN (SELECT id FROM skipped_editions)",
+                WHERE state = 'checking' AND id IN (SELECT id FROM skipped_titles)",
             )
             .update()
             .await?;
@@ -288,6 +294,53 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
     snapshot().await
 }
 
+/// Give back the space of removed titles, also of those that an earlier run of the app left.
+pub(crate) async fn clear_removed(app: Application) {
+    loop {
+        if let Err(error) = app.scope(delete_removed_texts).await {
+            eprintln!("Cannot delete the texts of removed titles: {error}");
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// To delete a row, SQLite reads all of it. For the texts of a large folder, a slow disk needs much
+/// longer than the 5 seconds that others wait for a write to end. So the titles go first, and
+/// their texts follow here, a few at a time and read before the write. More titles can go in
+/// between, so the write keeps to the list that was read.
+pub(super) async fn delete_removed_texts() -> laravel::Result<()> {
+    while let Some(titles) = db::query!(
+        "SELECT json_group_array(id) FROM (SELECT id FROM removed_titles LIMIT 100)
+        HAVING count(*) > 0"
+    )
+    .scalar::<String>()
+    .await?
+    {
+        db::query!(
+            "SELECT max(previews), max(speech), max(source_retry) FROM evidence
+            WHERE edition_id IN (SELECT value FROM json_each({titles}))"
+        )
+        .select()
+        .await?;
+        let mut tx = db::begin().await?;
+        db::query!(
+            tx,
+            "DELETE FROM evidence
+            WHERE edition_id IN (SELECT value FROM json_each({titles}))"
+        )
+        .delete()
+        .await?;
+        db::query!(
+            tx,
+            "DELETE FROM removed_titles WHERE id IN (SELECT value FROM json_each({titles}))"
+        )
+        .delete()
+        .await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
 async fn check(editions: Vec<i64>, recheck: bool, forget_answers: bool) -> Result<(), Error> {
     // Check again can resume a failed search, but never repeats a one-off search.
     let mut tx = db::begin().await?;
@@ -295,7 +348,7 @@ async fn check(editions: Vec<i64>, recheck: bool, forget_answers: bool) -> Resul
         let queued = db::query!(
             tx,
             "UPDATE editions SET state = 'queued', generation = generation + 1, revision = NULL, error = NULL,
-            source_retry = CASE WHEN search_request IS NULL THEN source_retry END,
+            has_source_retry = has_source_retry AND search_request IS NULL,
             search_request = NULL
             WHERE id = {id} AND unavailable != 1 AND state NOT IN ('queued', 'checking')
             AND (state != 'done' OR {recheck})"
@@ -468,7 +521,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
     for row in db::query!(
         tx,
         "SELECT id, path, fingerprint, title, season, episode, ambiguous, unavailable,
-         (results IS NOT NULL OR typeof(previews) != 'null' OR audio IS NOT NULL) AS has_evidence
+         (results IS NOT NULL OR has_preview OR audio IS NOT NULL) AS has_evidence
          FROM editions WHERE root_id = {root_id}"
     )
     .select()
@@ -519,8 +572,8 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                     ambiguous = {ambiguous}, generation = generation + 1, revision = NULL,
                     state = CASE WHEN state IN ('queued','checking') THEN 'queued'
                         WHEN state = 'paused' THEN 'paused' ELSE 'idle' END,
-                    results = NULL, previews = NULL, audio = NULL, error = NULL,
-                    source_retry = NULL, search_request = NULL, source_summary = NULL
+                    results = NULL, has_preview = 0, audio = NULL, error = NULL,
+                    has_source_retry = 0, search_request = NULL, source_summary = NULL
                     WHERE id = {id}"
                 )
                 .update()
@@ -530,7 +583,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
                 db::query!(
                     tx,
                     "UPDATE editions SET fingerprint = {stamp}, generation = generation + 1, revision = NULL,
-                    state = 'idle', results = NULL, previews = NULL, audio = NULL, error = NULL,
+                    state = 'idle', results = NULL, has_preview = 0, audio = NULL, error = NULL,
                     search_request = NULL, source_summary = NULL
                     WHERE id = {id}"
                 )
@@ -588,10 +641,9 @@ async fn snapshot() -> Snapshot {
         .map(|stop| serde_json::from_str::<crate::ai::Outage>(&stop))
         .transpose()?
         .map(|outage| outage.to_string());
-    // `previews IS NOT NULL` would load the text of every subtitle to say so. Its type is known without.
-    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, search_request, typeof(previews) != 'null' AS has_preview,
+    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, search_request, has_preview,
         needs, generation, ai, ai_error, id IN (SELECT id FROM current_checks) AS current_check,
-        id IN (SELECT id FROM skipped_editions) AS skipped
+        id IN (SELECT id FROM skipped_titles) AS skipped
         FROM editions ORDER BY path").select().await?;
     let mut publications = publication::history(&mut tx).await?;
     let mut left = HashMap::<i64, Vec<Option<Target>>>::new();
@@ -720,10 +772,23 @@ async fn snapshot() -> Snapshot {
     Ok(catalog)
 }
 
+/// Keep these texts like a finished check.
+#[cfg(test)]
+pub(super) async fn keep_previews(id: i64, previews: &[u8]) -> laravel::Result<()> {
+    db::query!("INSERT OR REPLACE INTO evidence (edition_id, previews) VALUES ({id}, {previews})")
+        .insert()
+        .await?;
+    db::query!("UPDATE editions SET has_preview = 1 WHERE id = {id}")
+        .update()
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn inspect(id: i64) -> Result<Inspection, Error> {
     let row = db::query!(
-        "SELECT previews, speech, generation, EXISTS(SELECT 1 FROM current_checks WHERE id={id}) AS current_check
-            FROM editions WHERE id = {id} AND previews IS NOT NULL"
+        "SELECT v.previews, v.speech, e.generation, EXISTS(SELECT 1 FROM current_checks WHERE id={id}) AS current_check
+            FROM editions e JOIN evidence v ON v.edition_id = e.id
+            WHERE e.id = {id} AND e.has_preview"
     )
     .select_one()
     .await?

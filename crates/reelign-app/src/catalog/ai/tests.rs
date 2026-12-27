@@ -5,7 +5,7 @@ use crate::{
     Change, Command, Doubt, Line, Place, Question, Save, SaveState,
     ai::stand_in::{Service, honest, matches, refusal, reply},
     boot,
-    catalog::{execute, inputs, inspect},
+    catalog::{execute, inputs, inspect, keep_previews},
 };
 
 mod chinese;
@@ -154,13 +154,14 @@ impl Library {
         let (path, stamp) = (video.as_os_str().as_bytes(), files.stamp);
         let id = db::query!(
             "UPDATE editions SET state = 'done', generation = generation + 1, results = {results},
-            previews = {json}, revision = {revision}, fingerprint = {stamp}, ai = 'waiting'
+            revision = {revision}, fingerprint = {stamp}, ai = 'waiting'
             WHERE path = {path} RETURNING id"
         )
         .update_returning()
         .await?
         .ok_or(Error::Invalid("no such film"))?
         .try_get::<i64>("id")?;
+        keep_previews(id, &json).await?;
         db::query!(
             "INSERT OR IGNORE INTO transcripts (edition_id, key, phrases)
             VALUES ({id}, {key}, {phrases})"
@@ -771,9 +772,12 @@ async fn a_result_that_comes_after_a_scan_missed_the_video_is_not_stored() -> Te
         video,
         targets: vec![],
     };
+    let texts = || library.app.scope(async || inspect(id).await);
+    let before = texts().await?;
     let late = async || store(&film, &[], b"[]", &revision, None).await;
     assert!(library.app.scope(late).await.is_ok());
     assert_eq!(library.send(Command::List).await?, missed);
+    assert_eq!(texts().await?, before);
     Ok(())
 }
 

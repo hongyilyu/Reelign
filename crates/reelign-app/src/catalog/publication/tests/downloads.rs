@@ -191,9 +191,7 @@ async fn download_approval_depends_on_content_and_identity_but_survives_source_o
         let mut changed = f.download(Proposal::Offset);
         changed.cues[0].proposed = Some(50..1050);
         let bytes = serde_json::to_vec(&[changed])?;
-        db::query!("UPDATE editions SET previews={bytes} WHERE id={id}")
-            .update()
-            .await?;
+        keep_previews(id, &bytes).await?;
         assert!(attempt(&plan, &mut intent).await.is_err());
         assert!(execute(save(first)).await.is_err());
         let fresh = inspect(id).await?.files[0]

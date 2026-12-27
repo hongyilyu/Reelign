@@ -62,7 +62,7 @@ pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Res
     let expected = expected.map(NonZeroU16::get);
     let jobs = db::query!(
         "SELECT id, generation FROM editions WHERE state = 'queued' AND unavailable = 0
-         AND id NOT IN (SELECT id FROM skipped_editions)
+         AND id NOT IN (SELECT id FROM skipped_titles)
          AND ({expected} IS NULL OR {expected} = (SELECT check_limit FROM preferences WHERE id = 1))
          ORDER BY id"
     )
@@ -78,7 +78,7 @@ async fn pending_requests() -> laravel::Result<Vec<CheckEdition>> {
     db::query!(
         "SELECT id, generation FROM editions
         WHERE unavailable = 0 AND state IN ('queued','checking')
-        AND id NOT IN (SELECT id FROM skipped_editions) ORDER BY id"
+        AND id NOT IN (SELECT id FROM skipped_titles) ORDER BY id"
     )
     .select_as::<CheckEdition>()
     .await
@@ -308,7 +308,7 @@ async fn block_launch(
             tx,
             "UPDATE editions SET state = 'blocked', error = {reason}
             WHERE id = {id} AND generation = {generation} AND unavailable = 0
-            AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})
+            AND NOT EXISTS (SELECT 1 FROM skipped_titles WHERE id = {id})
             AND (state = 'queued' OR ({owns_queue} AND state = 'checking'))"
         )
         .update()
@@ -332,8 +332,10 @@ impl CheckEdition {
         let Some(row) = db::query!(
             "UPDATE editions SET state = 'checking', revision = NULL, worker_pid = {pid}
             WHERE id = {id} AND generation = {generation} AND state = 'queued' AND unavailable = 0
-            AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})
-            RETURNING path, fingerprint, title, season, episode, ambiguous, source_retry, search_request,
+            AND NOT EXISTS (SELECT 1 FROM skipped_titles WHERE id = {id})
+            RETURNING path, fingerprint, title, season, episode, ambiguous, search_request,
+            CASE WHEN has_source_retry THEN
+                (SELECT source_retry FROM evidence WHERE edition_id = editions.id) END AS source_retry,
             (SELECT path FROM library_roots WHERE id = editions.root_id) AS root,
             results, (SELECT targets FROM preferences) AS targets"
         )
@@ -412,13 +414,22 @@ impl CheckEdition {
                     Ok(checked) => checked,
                     Err(error) => {
                         // A decoder failure can leave usable downloads, but no new check.
-                        db::query!(
+                        let mut tx = db::begin().await?;
+                        let kept = db::query!(
+                            tx,
                             "UPDATE editions SET fingerprint = {stamp},
-                            source_summary = {source_summary}, source_retry = {source_retry}
+                            source_summary = {source_summary}, has_source_retry = 1
                             WHERE id = {id} AND generation = {generation} AND state = 'checking'"
                         )
                         .update()
                         .await?;
+                        if kept == 1 {
+                            db::query!(tx,
+                                "INSERT INTO evidence (edition_id, source_retry) VALUES ({id}, {source_retry})
+                                ON CONFLICT (edition_id) DO UPDATE SET source_retry = excluded.source_retry"
+                            ).insert().await?;
+                        }
+                        tx.commit().await?;
                         return self.give_up(source.root, error).await;
                     }
                 };
@@ -443,15 +454,28 @@ impl CheckEdition {
                     .transpose()
                     .map_err(std::io::Error::other)?;
                 let ai = super::ai::next_in_line(&found).await?;
-                db::query!(
+                let (has_preview, has_source_retry) = (previews.is_some(), source_retry.is_some());
+                let mut tx = db::begin().await?;
+                let done = db::query!(
+                    tx,
                     "UPDATE editions SET state = 'done', error = NULL, revision = {revision}, fingerprint = {stamp},
-                    audio = {audio}, speech = {speech}, plex_edition = {plex_edition}, results = {results}, previews = {previews},
-                    search_request = NULL, source_summary = {source_summary}, source_retry = {source_retry},
+                    audio = {audio}, plex_edition = {plex_edition}, results = {results}, has_preview = {has_preview},
+                    search_request = NULL, source_summary = {source_summary}, has_source_retry = {has_source_retry},
                     ai = {ai}, ai_error = NULL
                     WHERE id = {id} AND generation = {generation} AND state = 'checking'"
                 )
                 .update()
                 .await?;
+                if done == 1 {
+                    db::query!(
+                        tx,
+                        "INSERT OR REPLACE INTO evidence (edition_id, previews, speech, source_retry)
+                        VALUES ({id}, {previews}, {speech}, {source_retry})"
+                    )
+                    .insert()
+                    .await?;
+                }
+                tx.commit().await?;
             }
             Err(reason) => self.give_up(source.root, reason).await?,
         }
@@ -534,7 +558,7 @@ impl CheckEdition {
         db::query!(
             "UPDATE editions SET state = 'blocked', error = {reason}
             WHERE id = {id} AND generation = {generation} AND state IN ('checking', 'queued')
-            AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})"
+            AND NOT EXISTS (SELECT 1 FROM skipped_titles WHERE id = {id})"
         )
         .update()
         .await?;
