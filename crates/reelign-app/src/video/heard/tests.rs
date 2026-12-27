@@ -661,12 +661,13 @@ async fn one_run_gives_the_sound_and_every_track_that_is_only_copied() -> Result
 {
     let root = tempfile::tempdir()?;
     let path = film(root.path())?;
-    let video = probe(path.clone(), vec![]).await?;
+    let mut video = probe(path.clone(), vec![]).await?;
     let alone = subtitles::read(&video, &[], HashMap::new()).await;
     let voice = decode(&video).await?;
     let (heard, copied) = Heard::listen(&video).await?;
     // FFmpeg did not go on with the text that is too large.
     assert!(copied[&3].metadata()?.len() < FILE_LIMIT * 3 / 2);
+    let film = fs::read(&path)?;
     fs::remove_file(path)?;
     let tracks = subtitles::read(&video, &[], copied).await;
     assert_eq!(heard.voice.voice(), voice.voice());
@@ -677,6 +678,13 @@ async fn one_run_gives_the_sound_and_every_track_that_is_only_copied() -> Result
     assert_eq!(split(&video, tracks.clone()).1[0].starts, times);
     // This one had a run of its own.
     assert!(has(&alone[3], TEXT) && tracks[3].1.is_err());
+
+    // The screen for one video needs no other run either.
+    video.subtitles.truncate(3);
+    video.path = pipe(root.path(), film)?;
+    let (last, file) = (LastHeard::default(), fs::metadata(&video.path)?);
+    let heard = tokio::time::timeout(Duration::from_secs(60), last.hear(&video, &file)).await??;
+    assert_eq!(heard.tracks, tracks[..3]);
     Ok(())
 }
 
