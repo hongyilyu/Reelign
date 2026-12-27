@@ -155,6 +155,11 @@ fn application(dir: PathBuf, mode: Mode) -> laravel::Result<Application> {
                     "sqlite://reelign.sqlite?mode=rwc&journal_mode=wal&busy_timeout=5000",
                 ),
             );
+            // A transaction on the other connection takes the write lock even if it only reads.
+            config.database.connections.insert(
+                "reader".into(),
+                ConnectionConfig::new("sqlite://reelign.sqlite?mode=ro&busy_timeout=5000"),
+            );
             config.queue.default = "database".into();
             config.queue.add_connection(
                 "database",
@@ -321,36 +326,31 @@ impl Backend {
             let folders = Arc::new(Mutex::new(dir.join("folders.lock")));
             let worker_lock = dir.join("worker.lock");
             let data = dir.clone();
-            let app = match boot(dir).await {
-                Ok(app) => app,
-                Err(err) => {
-                    while let Some(request) = inbox.recv().await {
-                        request.fail(Error::Startup(err.to_string()));
-                    }
+            // The window asks again until it has the library, so each answer is followed by a new try.
+            let app = loop {
+                let err = match boot(dir.clone()).await {
+                    Ok(app) => break app,
+                    Err(err) => err.to_string(),
+                };
+                let Some(request) = inbox.recv().await else {
                     return;
-                }
+                };
+                request.fail(Error::Startup(err));
             };
             let wake = Arc::new(Notify::new());
             let ai_wake = Arc::new(Notify::new());
-            if let Some(exe) = executable {
+            let mut supervisors = executable.map(|exe| {
                 let lane = catalog::Lane {
                     dir: data,
                     exe: exe.clone(),
                     openai: ai::luna::address(),
                     model: ai::model::sources(),
                 };
-                tokio::spawn(catalog::supervise_ai(
-                    app.clone(),
-                    Arc::new(lane),
-                    ai_wake.clone(),
-                ));
-                tokio::spawn(catalog::supervise(
-                    app.clone(),
-                    exe,
-                    worker_lock,
-                    wake.clone(),
-                ));
-            }
+                (
+                    catalog::supervise_ai(app.clone(), Arc::new(lane), ai_wake.clone()),
+                    catalog::supervise(app.clone(), exe, worker_lock, wake.clone()),
+                )
+            });
             while let Some(request) = inbox.recv().await {
                 match request {
                     Request::Execute(command, reply) if command.needs_folder_lock() => {
@@ -390,6 +390,12 @@ impl Backend {
                                 .await,
                         );
                     }
+                }
+                // The window reads its library first. A slow disk takes many times as long if AI
+                // timing and the worker read it at the same time.
+                if let Some((lane, checks)) = supervisors.take() {
+                    tokio::spawn(lane);
+                    tokio::spawn(checks);
                 }
             }
         });

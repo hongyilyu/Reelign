@@ -49,9 +49,14 @@ pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Res
     db::query!("DELETE FROM jobs WHERE queue = 'media'")
         .delete()
         .await?;
-    db::query!("UPDATE editions SET state = 'queued' WHERE state = 'checking'")
-        .update()
-        .await?;
+    // An update would hold the write lock while it looks through every title.
+    let claimed = db::query!("SELECT id FROM editions WHERE state = 'checking'");
+    for edition in claimed.select().await? {
+        let id: i64 = edition.try_get("id")?;
+        db::query!("UPDATE editions SET state = 'queued' WHERE id = {id} AND state = 'checking'")
+            .update()
+            .await?;
+    }
     // If the desktop saved a new count before our snapshot, leave these
     // generations for a fresh launch. A manual CLI worker owns its own count.
     let expected = expected.map(NonZeroU16::get);
@@ -252,12 +257,20 @@ async fn retry_recovery<T, F: Future<Output = laravel::Result<T>>>(
 
 async fn block_claims(pid: i64, error: &str) -> u64 {
     retry_recovery(|| async {
-        db::query!(
-            "UPDATE editions SET state = 'blocked', error = {error}
-             WHERE state = 'checking' AND worker_pid = {pid}"
-        )
-        .update()
-        .await
+        // As in `prepare_worker`, look without holding the write lock.
+        let claimed =
+            db::query!("SELECT id FROM editions WHERE state = 'checking' AND worker_pid = {pid}");
+        let mut blocked = 0;
+        for edition in claimed.select().await? {
+            let id: i64 = edition.try_get("id")?;
+            blocked += db::query!(
+                "UPDATE editions SET state = 'blocked', error = {error}
+                WHERE id = {id} AND state = 'checking' AND worker_pid = {pid}"
+            )
+            .update()
+            .await?;
+        }
+        Ok(blocked)
     })
     .await
 }
@@ -295,7 +308,7 @@ async fn block_launch(
             tx,
             "UPDATE editions SET state = 'blocked', error = {reason}
             WHERE id = {id} AND generation = {generation} AND unavailable = 0
-            AND id NOT IN (SELECT id FROM skipped_editions)
+            AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})
             AND (state = 'queued' OR ({owns_queue} AND state = 'checking'))"
         )
         .update()
@@ -319,7 +332,7 @@ impl CheckEdition {
         let Some(row) = db::query!(
             "UPDATE editions SET state = 'checking', revision = NULL, worker_pid = {pid}
             WHERE id = {id} AND generation = {generation} AND state = 'queued' AND unavailable = 0
-            AND id NOT IN (SELECT id FROM skipped_editions)
+            AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})
             RETURNING path, fingerprint, title, season, episode, ambiguous, source_retry, search_request,
             (SELECT path FROM library_roots WHERE id = editions.root_id) AS root,
             results, (SELECT targets FROM preferences) AS targets"
@@ -521,7 +534,7 @@ impl CheckEdition {
         db::query!(
             "UPDATE editions SET state = 'blocked', error = {reason}
             WHERE id = {id} AND generation = {generation} AND state IN ('checking', 'queued')
-            AND id NOT IN (SELECT id FROM skipped_editions)"
+            AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})"
         )
         .update()
         .await?;

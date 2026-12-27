@@ -64,6 +64,8 @@ fn competing_desktop_cannot_take_over_a_startup_retry() -> Result<(), Box<dyn st
     // Attempt the lock directly too, before any delay booting the second desktop.
     assert!(try_launch_guard(&root.join("worker.lock"))?.is_none());
     let second = failing_desktop(root, "second")?;
+    // It supervises checks once its window has the library.
+    second.send(Command::List)?;
     wait(&|| fs::read_to_string(&log).is_ok_and(|s| s.lines().count() >= 2));
     assert_eq!(fs::read_to_string(&log)?, "first 1\nfirst 2\n");
     wait(&|| second.send(Command::List).is_ok_and(|c| !c.active));
@@ -97,6 +99,26 @@ fn resumed_requests_get_their_own_startup_retry() -> Result<(), Box<dyn std::err
     wait(&|| desktop.send(Command::List).is_ok_and(|c| !c.active));
     assert_eq!(counts(&desktop.send(Command::List)?), [0, 0, 0, 1]);
     assert_eq!(fs::read_to_string(log)?.lines().count(), 3);
+    Ok(())
+}
+
+#[test]
+fn waiting_checks_start_once_the_window_has_its_library() -> Result<(), Box<dyn std::error::Error>>
+{
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    fs::write(media.path().join("Film.mp4"), [])?;
+    let backend = Backend::start_in(data.path().into())?;
+    let library = backend.send(Command::Add(vec![media.path().into()]))?;
+    backend.send(queue(&library))?;
+    drop(backend);
+
+    let log = data.path().join("attempts");
+    let desktop = failing_desktop(data.path(), "launch")?;
+    thread::sleep(Duration::from_millis(500));
+    assert!(!log.exists());
+    desktop.send(Command::List)?;
+    wait(&|| log.exists());
     Ok(())
 }
 
@@ -202,6 +224,7 @@ exec sleep 60"#,
     expect_probes_stopped()?;
 
     let backend = start()?;
+    backend.send(Command::List)?;
     wait(&|| fs::read_dir(&probes).is_ok_and(|list| list.count() > 0));
     assert_eq!(counts(&backend.send(Command::List)?), [23, 1, 0, 0]);
     backend

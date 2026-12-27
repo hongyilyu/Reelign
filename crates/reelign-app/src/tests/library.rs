@@ -869,6 +869,86 @@ async fn disconnected_subtitles_and_replacement_videos_keep_evidence_until_remov
     .await
 }
 
+#[tokio::test]
+async fn the_library_is_read_while_another_program_writes() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    fs::write(media.path().join("Film.mp4"), [])?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let library = catalog::execute(Command::Add(vec![media.path().into()])).await?;
+        let writing = db::begin().await?;
+        assert_eq!(catalog::execute(Command::List).await?, library);
+        writing.commit().await?;
+        Ok::<_, Error>(())
+    })
+    .await
+}
+
+/// These texts are most of the database. Loading them made every refresh of a large library slow.
+#[tokio::test]
+async fn the_library_is_read_without_the_texts_of_its_subtitles() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let media = tempfile::tempdir()?;
+    fs::write(media.path().join("Film.mp4"), [])?;
+    let start = || boot(data.path().into());
+    let app = start().await?;
+    app.scope(async || {
+        catalog::execute(Command::Add(vec![media.path().into()])).await?;
+        let text = vec![b'x'; 40_000];
+        db::query!("UPDATE editions SET previews = {text}")
+            .update()
+            .await?;
+        db::query!("PRAGMA wal_checkpoint(TRUNCATE)")
+            .select()
+            .await?;
+        Ok::<_, Error>(())
+    })
+    .await?;
+    drop(app);
+    // Each full page of text starts with the number of the next one. Send them all astray.
+    let file = data.path().join("reelign.sqlite");
+    let mut pages = fs::read(&file)?;
+    let mut astray = 0;
+    for page in pages.chunks_mut(4096) {
+        if page[4..].iter().all(|&byte| byte == b'x') {
+            page[..4].fill(0xff);
+            astray += 1;
+        }
+    }
+    assert!(astray > 0);
+    fs::write(&file, pages)?;
+
+    let app = start().await?;
+    app.scope(async || {
+        let library = catalog::execute(Command::List).await?;
+        let film = &library.items[0].editions[0];
+        assert!(film.has_preview);
+        catalog::execute(Command::Rescan(film.root_id)).await?;
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn a_start_that_failed_is_tried_again() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let in_the_way = data.path().join("reelign.sqlite");
+    fs::create_dir(&in_the_way)?;
+    let backend = Backend::start_in(data.path().into())?;
+    assert!(matches!(
+        backend.send(Command::List),
+        Err(Error::Startup(_))
+    ));
+    fs::remove_dir(in_the_way)?;
+    // The second try can still have met the folder.
+    let library = backend
+        .send(Command::List)
+        .or_else(|_| backend.send(Command::List))?;
+    assert!(library.roots.is_empty());
+    Ok(())
+}
+
 #[test]
 fn rescan_accepts_a_finished_copy_but_preserves_previous_subtitle_paths() -> Result<(), Error> {
     let data = tempfile::tempdir()?;

@@ -184,7 +184,7 @@ async fn execute_with(command: Command, plex: Option<&dyn publication::Plex>) ->
                 "UPDATE editions SET state = 'queued', generation = generation + 1,
                 revision = NULL, error = NULL, search_request = {request}
                 WHERE id = {edition} AND generation = {generation} AND unavailable = 0
-                AND id NOT IN (SELECT id FROM skipped_editions)
+                AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {edition})
                 AND ((state = 'done' AND EXISTS (SELECT 1 FROM json_each(results)
                     WHERE value ->> '$.target' = json_extract({request}, '$.target')
                     AND (value ->> '$.verdict' = 'Missing' OR value ->> '$.gaps[0]' IS NOT NULL OR ai = 'failed'
@@ -468,7 +468,7 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
     for row in db::query!(
         tx,
         "SELECT id, path, fingerprint, title, season, episode, ambiguous, unavailable,
-         (results IS NOT NULL OR previews IS NOT NULL OR audio IS NOT NULL) AS has_evidence
+         (results IS NOT NULL OR typeof(previews) != 'null' OR audio IS NOT NULL) AS has_evidence
          FROM editions WHERE root_id = {root_id}"
     )
     .select()
@@ -566,7 +566,8 @@ async fn reconcile(root: PathBuf) -> Result<(), Error> {
 }
 
 async fn snapshot() -> Snapshot {
-    let mut tx = db::begin().await?;
+    // Neither wait for a write nor hold one up. On a slow disk this can take longer than others wait.
+    let mut tx = db::connection("reader")?.begin().await?;
     let mut catalog = Catalog {
         roots: decode_roots(tx.query(ROOTS).select().await?)?,
         ..Catalog::default()
@@ -587,7 +588,8 @@ async fn snapshot() -> Snapshot {
         .map(|stop| serde_json::from_str::<crate::ai::Outage>(&stop))
         .transpose()?
         .map(|outage| outage.to_string());
-    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, search_request, previews IS NOT NULL AS has_preview,
+    // `previews IS NOT NULL` would load the text of every subtitle to say so. Its type is known without.
+    let rows = tx.query("SELECT id, root_id, path, title, season, episode, ambiguous, unavailable, state, results, error, audio, source_summary, search_request, typeof(previews) != 'null' AS has_preview,
         needs, generation, ai, ai_error, id IN (SELECT id FROM current_checks) AS current_check,
         id IN (SELECT id FROM skipped_editions) AS skipped
         FROM editions ORDER BY path").select().await?;

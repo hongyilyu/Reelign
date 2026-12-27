@@ -76,6 +76,10 @@ pub struct Library {
     panel_focus: FocusHandle,
     /// Unknown until the first snapshot arrives.
     loaded: bool,
+    /// The first snapshot takes so long that the window says what it waits for.
+    slow: bool,
+    /// Why the library could not be read so far.
+    unread: Option<String>,
     shelf: Shelf,
     view: View,
     find: Find,
@@ -127,6 +131,8 @@ impl Library {
             review_focus: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
             loaded: false,
+            slow: false,
+            unread: None,
             shelf: Shelf::default(),
             view: View::Map,
             find: Find::new(cx),
@@ -158,6 +164,15 @@ impl Library {
             .filter(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
             .map(PathBuf::from);
         view.send(Command::List, cx);
+        // Most starts are over sooner. A large library on a slow disk can take minutes.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |view, cx| {
+                view.slow = true;
+                cx.notify();
+            });
+        })
+        .detach();
         if let Some(path) = path {
             let resolve = cx.background_executor().spawn(async move {
                 let is_dir = path.is_dir();
@@ -354,6 +369,9 @@ impl Library {
                 };
                 match result {
                     Ok(catalog) => view.receive(catalog, cx),
+                    Err(err) if !view.loaded && !matches!(request, Request::Writing(_)) => {
+                        view.unread = Some(err.to_string());
+                    }
                     Err(err) => {
                         view.error = Some(err.to_string());
                         view.refresh_pending |= publication;
@@ -371,7 +389,7 @@ impl Library {
                     let catalog = &view.shelf.catalog;
                     let busy = catalog.active || view.model_download().is_some();
                     let wait = if busy { 800 } else { 5_000 };
-                    if busy || catalog.away {
+                    if busy || catalog.away || !view.loaded {
                         view.poll = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor()
                                 .timer(Duration::from_millis(wait))
@@ -451,6 +469,9 @@ impl Library {
             (Request::Writing(status), _) => Some((*status).into()),
             (_, Some(FolderWork::Choosing)) => Some("Choosing folders…".into()),
             (_, Some(FolderWork::Scanning)) => Some("Looking for videos…".into()),
+            _ if self.slow && !self.loaded && self.unread.is_none() => {
+                Some("Reading your library…".into())
+            }
             _ => self.model_download().map(|(received, total)| {
                 let mb = |bytes: u64| bytes / 1_000_000;
                 let progress = match mb(received) {
@@ -508,6 +529,21 @@ impl Library {
                 .cursor_pointer()
                 .on_click(cx.listener(|view, _, window, cx| view.open_settings(window, cx))),
         )
+    }
+
+    /// The library is there but cannot be read right now. It must not look like an empty one.
+    fn unread(&self, reason: &str) -> Div {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .child(title("Your library can’t be read yet"))
+            .child(soft("Reelign keeps trying.").mt_1())
+            .child(alert(reason).mt_6())
     }
 
     /// The first screen: nothing to look at yet, and two ways to start.
@@ -760,8 +796,10 @@ impl Render for Library {
                 .child(self.bar(narrow, window, cx))
                 .child(self.details(cx));
         }
-        if !self.loaded && self.error.is_none() {
-            return body;
+        if !self.loaded {
+            return body
+                .child(self.bar(narrow, window, cx))
+                .children(self.unread.as_ref().map(|reason| self.unread(reason)));
         }
         if self.shelf.catalog.roots.is_empty() && !self.scanning() {
             return body

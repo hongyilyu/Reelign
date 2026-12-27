@@ -118,6 +118,8 @@ pub(crate) struct Lane {
 struct Films {
     tasks: JoinSet<()>,
     ids: HashMap<Id, i64>,
+    /// None has ended since the last look for films without a result.
+    settled: bool,
 }
 
 impl Films {
@@ -131,7 +133,29 @@ impl Films {
             Ok((task, ())) => (task, false),
             Err(error) => (error.id(), true),
         };
+        self.settled = false;
         self.ids.remove(&task).filter(|_| failed)
+    }
+
+    /// Films that ended without a result wait again, also those of an earlier run of the app.
+    async fn put_back(&mut self) -> Result<(), Error> {
+        if self.settled {
+            return Ok(());
+        }
+        let started = serde_json::to_string(&self.ids.values().collect::<Vec<_>>())?;
+        // An update would hold the write lock while it looks through every title.
+        let ended = db::query!(
+            "SELECT id FROM editions WHERE ai = 'running'
+            AND id NOT IN (SELECT value FROM json_each({started}))"
+        );
+        for film in ended.select().await? {
+            let id: i64 = film.try_get("id")?;
+            db::query!("UPDATE editions SET ai = 'waiting' WHERE id = {id} AND ai = 'running'")
+                .update()
+                .await?;
+        }
+        self.settled = true;
+        Ok(())
     }
 }
 
@@ -290,13 +314,7 @@ impl Lane {
         films: &mut Films,
         answered: &mut Option<SecretString>,
     ) -> Result<Next, Error> {
-        let started = serde_json::to_string(&films.ids.values().collect::<Vec<_>>())?;
-        db::query!(
-            "UPDATE editions SET ai = 'waiting' WHERE ai = 'running'
-            AND id NOT IN (SELECT value FROM json_each({started}))"
-        )
-        .update()
-        .await?;
+        films.put_back().await?;
         let Some(limit) = ai_films(&self.dir) else {
             return Ok(Next::Wait);
         };
@@ -434,7 +452,7 @@ impl Lane {
             let claim = db::query!(
                 "SELECT 1 FROM current_checks c JOIN editions e ON e.id = c.id
                 WHERE e.id = {id} AND e.generation = {generation} AND e.ai = 'running'
-                AND e.id NOT IN (SELECT id FROM skipped_editions)"
+                AND NOT EXISTS (SELECT 1 FROM skipped_editions WHERE id = {id})"
             );
             match claim.scalar::<i64>().await {
                 Ok(Some(_)) if ai_films(&self.dir).is_some() => {}
@@ -640,7 +658,7 @@ async fn store(
         "UPDATE editions SET results = {results}, previews = {previews},
         revision = {revision}, generation = generation + 1, ai = {ai}, ai_error = {error}
         WHERE id = {id} AND generation = {generation} AND ai = 'running'
-        AND id IN (SELECT id FROM current_checks)"
+        AND EXISTS (SELECT 1 FROM current_checks WHERE id = {id})"
     )
     .update()
     .await?;

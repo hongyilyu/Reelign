@@ -630,7 +630,9 @@ impl Library {
             .flex()
             .flex_col()
             .gap_1()
-            .when(roots.is_empty(), |el| el.child(soft("None yet.")))
+            .when(self.loaded && roots.is_empty(), |el| {
+                el.child(soft("None yet."))
+            })
             .children(roots.iter().map(|root| self.folder(root, settings, cx)))
             .child(
                 div()
