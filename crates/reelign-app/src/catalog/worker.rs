@@ -309,19 +309,19 @@ impl CheckEdition {
         let targets = row.try_get::<String>("targets")?;
         let targets =
             serde_json::from_str::<Vec<Target>>(&targets).map_err(std::io::Error::other)?;
-        let outcome = {
-            let check = analyze(&self, &source, &targets, &sources, CHECK_TIME);
-            tokio::pin!(check);
+        let canceled = async {
             loop {
-                tokio::select! {
-                    done = &mut check => break done,
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                        if !self.active().await? {
-                            return Ok(());
-                        }
-                    }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !self.active().await? {
+                    return Ok(());
                 }
             }
+        };
+        // Both use the catalog. If one stood still, many checks at once could hold every
+        // connection and wait for another.
+        let outcome = tokio::select! {
+            done = analyze(&self, &source, &targets, &sources, CHECK_TIME) => done,
+            stop = canceled => return stop,
         };
         match outcome {
             Ok(None) => self.defer().await?,
@@ -559,7 +559,7 @@ async fn analyze(
     };
     timeout(
         remaining,
-        compare(source, targets, stamp, revision, video, search),
+        compare(claim.id, source, targets, stamp, revision, video, search),
     )
     .await
     .map_err(timed_out)?
@@ -567,6 +567,7 @@ async fn analyze(
 }
 
 async fn compare(
+    id: i64,
     source: &Source,
     targets: &[Target],
     stamp: Vec<u8>,
@@ -599,7 +600,7 @@ async fn compare(
             (target, gaps.cloned().unwrap_or_default())
         })
         .collect();
-    let analysis = video::analyze_if_needed(video, &search, video::LastHeard::default()).await;
+    let analysis = video::analyze_if_needed(video, &search, video::Memory::Edition(id)).await;
     let selected = targets.to_vec();
     let lookup = source.lookup.clone();
     let mut report = tokio::task::spawn_blocking(move || match analysis {

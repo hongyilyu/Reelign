@@ -81,6 +81,11 @@ impl SpeechTrack {
         }
     }
 
+    /// The values this was made from.
+    pub fn voice(&self) -> &[f32] {
+        &self.voice
+    }
+
     /// Voice in each tenth of a second, from 0 to 10, for display.
     pub fn levels(&self) -> Vec<u8> {
         let step = STEP_MS as usize;
