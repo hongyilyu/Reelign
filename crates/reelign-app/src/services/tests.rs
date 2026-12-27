@@ -207,7 +207,7 @@ async fn subdl_reads_one_matching_episode_from_memory() -> Test {
     }
     let data = zip.finish()?.into_inner();
     let server = Server::serve(|_| vec![
-        ok(json!({"status":true,"results":[{"type":"tv","name":"Show"}],"subtitles":[{"url":"/subtitle/43-50.zip","season":2,"episode":4,"language":"EN"}]})),
+        ok(json!({"status":true,"results":[{"type":"tv","name":"Show"}],"subtitles":[{"url":"/subtitle/43-50.zip?api_key=private-subdl.key","season":2,"episode":4,"language":"EN"}]})),
         response("200 OK", data),
     ]).await?;
     let report = discover(&server.sources(json!({"subdl":true}))?, Report::default()).await;
