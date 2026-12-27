@@ -1,8 +1,18 @@
 mod styled;
 
-use super::detect;
-use crate::{Alignment, Backend, ReviewReason};
-use std::{fs, process::Command};
+use super::{FILMS, detect, listen, listeners, read_samples};
+use crate::{
+    Alignment, Backend, ReviewReason,
+    voice::{self, RATE},
+};
+use std::{
+    fs,
+    io::{self, Read},
+    process::Command,
+    sync::atomic::Ordering::Relaxed,
+    thread,
+    time::Duration,
+};
 
 #[test]
 fn silence_never_supplies_timing() -> Result<(), String> {
@@ -18,6 +28,114 @@ fn silence_never_supplies_timing() -> Result<(), String> {
         Err(ReviewReason::WeakSpeech)
     );
     Ok(())
+}
+
+#[test]
+fn minutes_heard_at_once_have_the_values_of_one_after_the_other() -> Result<(), String> {
+    // A tone that rises from minute to minute. The last one ends early.
+    let sound: Vec<_> = (0..260 * RATE)
+        .flat_map(|i| {
+            let pitch = 100 * (1 + i / RATE / 60);
+            let angle = (i * pitch % RATE) as f32 / RATE as f32 * std::f32::consts::TAU;
+            ((angle.sin() * 9_000.) as i16).to_le_bytes()
+        })
+        .collect();
+    let mut detector = voice::detector()?;
+    let mut minutes = vec![];
+    for mut minute in sound.chunks(2 * 60 * RATE) {
+        let minute = read_samples(&mut minute, 60 * RATE)?;
+        detector.detect_speech(&minute).map_err(|e| e.to_string())?;
+        minutes.push(detector.probabilities().to_vec());
+    }
+    // First only this film, then as many others as there are cores.
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    for (others, at_once) in [(0, listeners(cores, 1)), (cores, 1)] {
+        FILMS.fetch_add(others, Relaxed);
+        let (heard, threads) = count_threads(|| listen(&sound[..]))?;
+        FILMS.fetch_sub(others, Relaxed);
+        assert_eq!(heard?, minutes.concat());
+        if cfg!(target_os = "linux") {
+            // One more thread reads, and the detectors start none of their own.
+            assert_eq!(threads, 1 + at_once);
+        }
+    }
+    // Otherwise a wrong order would go unnoticed.
+    minutes.dedup();
+    assert_eq!(minutes.len(), 5);
+    Ok(())
+}
+
+/// The result of the work, and how many threads did it at once. On Linux they all have the name of
+/// the first one.
+fn count_threads<T: Send>(work: impl FnOnce() -> T + Send) -> Result<(T, usize), String> {
+    thread::scope(|scope| {
+        let work = thread::Builder::new()
+            .name("counted".into())
+            .spawn_scoped(scope, work)
+            .map_err(|e| e.to_string())?;
+        let mut counts = vec![];
+        while !work.is_finished() {
+            let threads = fs::read_dir("/proc/self/task").into_iter().flatten();
+            let names = threads.flat_map(|t| fs::read_to_string(t.ok()?.path().join("comm")).ok());
+            counts.push(names.filter(|name| name == "counted\n").count());
+            thread::sleep(Duration::from_millis(1));
+        }
+        counts.sort_unstable();
+        // Not the highest, because a thread that has ended is still listed for a moment.
+        let count = counts[counts.len() * 9 / 10];
+        Ok((work.join().map_err(|_| "The work failed.")?, count))
+    })
+}
+
+#[test]
+fn films_checked_together_share_the_processor() -> Result<(), String> {
+    let of_each = |films| [1, 2, 4, 8].map(|cores| listeners(cores, films));
+    assert_eq!(of_each(1), [1, 2, 3, 3]);
+    assert_eq!(of_each(2), [1, 1, 2, 3]);
+    assert_eq!(of_each(4), [1, 1, 1, 2]);
+
+    struct Film;
+    impl Read for Film {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            assert!(FILMS.load(Relaxed) > 0);
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+    // Films that end early no longer count either. Other tests may listen to a few meanwhile.
+    for _ in 0..1_000 {
+        assert!(detect(Film).is_err());
+    }
+    assert!(FILMS.load(Relaxed) < 1_000);
+    Ok(())
+}
+
+#[test]
+fn a_drive_that_stops_answering_is_not_asked_again() {
+    struct Drive {
+        sound: io::Take<io::Repeat>,
+        timeouts: usize,
+    }
+    impl Read for Drive {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.sound.read(buf)? {
+                0 => {
+                    self.timeouts += 1;
+                    Err(io::ErrorKind::TimedOut.into())
+                }
+                n => Ok(n),
+            }
+        }
+    }
+    let mut drive = Drive {
+        sound: io::repeat(0).take(5 * 60 * RATE as u64),
+        timeouts: 0,
+    };
+    let heard = listen(&mut drive);
+    assert_eq!(
+        heard,
+        Err("Cannot read decoded audio (timed out)".to_owned())
+    );
+    assert_eq!(drive.timeouts, 1);
 }
 
 #[test]

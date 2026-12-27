@@ -155,7 +155,7 @@ struct Section {
 fn listen(models: &Path, threads: i32, audio: Vec<f32>) -> Result<Vec<Vec<Word>>, String> {
     let model = |name| models.join(name).to_string_lossy().into_owned();
     let error = |error: whisper_rs::WhisperError| error.to_string();
-    let mut voice = voice::detector(threads)?;
+    let mut voice = voice::detector()?;
     let mut settings = WhisperVadParams::new();
     // Cutting only long silences keeps sentences whole, which helps both words and times.
     settings.set_min_silence_duration(2_000);

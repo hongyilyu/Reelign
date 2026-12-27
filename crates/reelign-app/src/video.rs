@@ -6,11 +6,15 @@ use std::{
     os::unix::fs::MetadataExt,
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    thread::{self, ScopedJoinHandle},
     time::Duration,
 };
 
-use reelign_core::{STEP_MS, SpeechTrack};
+use reelign_core::SpeechTrack;
 use serde::Deserialize;
 use tokio::{
     io::AsyncReadExt,
@@ -20,6 +24,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use whisper_rs::WhisperVadContext;
 
 use crate::{
     Backend, Comparison, Target, comparison, discovery,
@@ -490,23 +495,62 @@ async fn read_audio<T: Send + 'static>(
     Ok(result)
 }
 
-/// Listens to one minute at a time, so a long film needs no more memory than a short one.
-fn detect(mut pcm: impl Read) -> Result<SpeechTrack, String> {
-    let mut detector = voice::detector(1)?;
-    let mut voice = Vec::new();
-    loop {
-        let minute = read_samples(&mut pcm, 60 * RATE)?;
-        if minute.is_empty() {
-            return Ok(SpeechTrack::new(voice));
+/// Films being listened to at this moment. They share the processor.
+static FILMS: AtomicUsize = AtomicUsize::new(0);
+
+fn detect(pcm: impl Read) -> Result<SpeechTrack, String> {
+    FILMS.fetch_add(1, Relaxed);
+    let voice = listen(pcm);
+    FILMS.fetch_sub(1, Relaxed);
+    voice.map(SpeechTrack::new)
+}
+
+/// How many minutes of a film to listen to at once. With three, FFmpeg is usually the slower part.
+fn listeners(cores: usize, films: usize) -> usize {
+    (cores / films.max(1)).clamp(1, 3)
+}
+
+/// The values of a minute, and the detector for another one.
+type Minute = Result<(Vec<f32>, WhisperVadContext), String>;
+
+/// Listens to single minutes, so a long film needs no more memory than a short one. The detector
+/// starts afresh with each minute, so several can run at once while FFmpeg decodes the next one.
+fn listen(mut pcm: impl Read) -> Result<Vec<f32>, String> {
+    let cores = thread::available_parallelism().map_or(1, usize::from);
+    thread::scope(|scope| {
+        let mut voice = Vec::new();
+        let mut length = 0;
+        let mut idle = Vec::new();
+        let mut busy: Vec<ScopedJoinHandle<Minute>> = Vec::new();
+        loop {
+            // Only this thread reads, so a stalled drive times out once.
+            let minute = read_samples(&mut pcm, 60 * RATE)?;
+            length += minute.len();
+            if length > LONGEST {
+                return Err(TOO_LONG.into());
+            }
+            let others = if minute.is_empty() {
+                0
+            } else {
+                listeners(cores, FILMS.load(Relaxed)) - 1
+            };
+            for first in busy.drain(..busy.len().saturating_sub(others)) {
+                let (heard, detector) = first.join().map_err(|_| "Speech analysis stopped.")??;
+                voice.extend(heard);
+                idle.push(detector);
+            }
+            if minute.is_empty() {
+                return Ok(voice);
+            }
+            let mut detector = idle.pop().map_or_else(voice::detector, Ok)?;
+            busy.push(scope.spawn(move || {
+                detector
+                    .detect_speech(&minute)
+                    .map_err(|e| format!("Cannot detect speech ({e})."))?;
+                Ok((detector.probabilities().to_vec(), detector))
+            }));
         }
-        if voice.len() * STEP_MS as usize >= 12 * 3_600_000 {
-            return Err(TOO_LONG.into());
-        }
-        detector
-            .detect_speech(&minute)
-            .map_err(|e| format!("Cannot detect speech ({e})."))?;
-        voice.extend_from_slice(detector.probabilities());
-    }
+    })
 }
 
 #[cfg(test)]
