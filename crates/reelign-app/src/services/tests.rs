@@ -15,6 +15,8 @@ use tokio::{
 type Test = Result<(), Box<dyn Error>>;
 const SRT: &str = "1\n00:00:00,100 --> 00:00:01,200\n<i>Here</i>\n";
 const FILE: &str = "/mount/Show.S02E04.mkv";
+/// The server hangs up on this request after a second without an answer.
+const SILENCE: [u8; 0] = [];
 
 struct Server {
     url: Url,
@@ -74,6 +76,9 @@ impl Server {
                 }
                 if let Ok(mut requests) = log.lock() {
                     requests.push(String::from_utf8_lossy(&data).into_owned());
+                }
+                if reply == SILENCE {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 let _ = socket.write_all(&reply).await;
             }
@@ -814,6 +819,7 @@ mod library;
 mod library_sources;
 mod manual;
 mod partial;
+mod silence;
 
 #[tokio::test]
 async fn a_changed_plex_identity_invalidates_previous_provider_matches() -> Test {

@@ -45,7 +45,7 @@ struct CheckEdition {
 
 // The exclusive worker owns this queue. Rebuild it from committed requests so a crash
 // between committing a batch and dispatching it, or after reserving a job, loses no work.
-pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Result<()> {
+pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Result<usize> {
     db::query!("DELETE FROM jobs WHERE queue = 'media'")
         .delete()
         .await?;
@@ -63,10 +63,11 @@ pub(crate) async fn prepare_worker(expected: Option<NonZeroU16>) -> laravel::Res
     )
     .select_as::<CheckEdition>()
     .await?;
-    if !jobs.is_empty() {
+    let titles = jobs.len();
+    if titles > 0 {
         queue::bulk(jobs).await?;
     }
-    Ok(())
+    Ok(titles)
 }
 
 async fn pending_requests() -> laravel::Result<Vec<CheckEdition>> {

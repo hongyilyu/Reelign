@@ -9,7 +9,7 @@ use reqwest::{Client, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use super::{Attempt, Failure, Lookup, Outcome, Remote, Source, Track, held, http};
+use super::{Attempt, Cooldown, Failure, Lookup, Outcome, Remote, Source, Track, held, http};
 use crate::{
     comparison::FILE_LIMIT,
     discovery::{Name, supported},
@@ -22,6 +22,7 @@ pub(super) struct Providers {
     pub subdl_api: Url,
     pub subdl_download: Url,
     pub open_quota: AtomicU64,
+    pub cooldowns: [Cooldown; 2],
 }
 
 #[derive(Deserialize)]
@@ -81,10 +82,12 @@ impl Providers {
             .ok_or(Failure::Configuration)?
             .as_ref()
             .map_err(|e| *e)?;
+        let [cooldown, _] = &self.cooldowns;
         let api = |path| self.open_api.join(path).map_err(|_| Failure::Configuration);
         let mut query = lookup.query("query", "episode");
         query.insert("languages", language.to_owned());
         let results: Results = http::json(
+            cooldown,
             client
                 .get(api("subtitles")?)
                 .header("api-key", http::header_value(key)?)
@@ -145,6 +148,7 @@ impl Providers {
             return Err(Failure::Quota(until));
         }
         let download: Remote<Download> = http::ticket(
+            cooldown,
             client
                 .post(api("download")?)
                 .header("api-key", http::header_value(key)?)
@@ -170,7 +174,7 @@ impl Providers {
         {
             return Err(Failure::InvalidResponse);
         }
-        let bytes = http::download(client.get(link)).await?;
+        let bytes = http::download(cooldown, client.get(link)).await?;
         Track::read(&download.file_name, id, language, bytes)
     }
 
@@ -187,6 +191,7 @@ impl Providers {
             .ok_or(Failure::Configuration)?
             .as_ref()
             .map_err(|e| *e)?;
+        let [_, cooldown] = &self.cooldowns;
         let mut query = lookup.query("film_name", "tv");
         let code = match language {
             "zh-cn" => "ZH".to_owned(),
@@ -196,6 +201,7 @@ impl Providers {
         query.insert("languages", code.clone());
         query.insert("full_season", "0".into());
         let response: Subdl = http::json(
+            cooldown,
             client
                 .get(self.subdl_api.clone())
                 .query(&query)
@@ -256,7 +262,7 @@ impl Providers {
                 .subdl_download
                 .join(&entry.url)
                 .map_err(|_| Failure::InvalidResponse)?;
-            let bytes = http::download(client.get(url)).await?;
+            let bytes = http::download(cooldown, client.get(url)).await?;
             let lookup = lookup.clone();
             let id = id.to_owned();
             let language = language.to_owned();
