@@ -1,10 +1,18 @@
 use super::*;
+use crate::Catalog;
 use crate::services::{Report, Sources};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, os::unix::fs::MetadataExt};
+use std::{
+    collections::BTreeSet,
+    os::unix::fs::MetadataExt,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
+    sync::{Notify, mpsc},
+    time::timeout,
 };
 
 const SECTION: &str = "GET /library/sections/7/all?type=1 HTTP/1.1";
@@ -98,8 +106,18 @@ impl Server {
         )
     }
 
+    /// Execute a command, with the refresh that follows a save.
     async fn run(&self, command: Command, replies: &[(&str, &str, Value)]) -> crate::Snapshot {
-        self.script(execute(command), replies, |_| {
+        let action = async {
+            let saves = matches!(command, Command::Publish(_));
+            let catalog = execute(command).await?;
+            if !saves {
+                return Ok(catalog);
+            }
+            refresh::round(&self.dir, &mut (0, 0), &mpsc::unbounded_channel().0).await?;
+            execute(Command::List).await
+        };
+        self.script(action, replies, |_| {
             assert!(self.output.is_file());
             Ok(())
         })
@@ -248,7 +266,7 @@ async fn retry_rechecks_the_original_mapping_and_part_without_rewriting() -> Res
         let refreshed = &success.items[0].editions[0].publications[0];
         assert!(refreshed.refreshed && !refreshed.needs_refresh);
         assert!(refreshed.detail.is_none());
-        assert!(server.run(retry(), &[]).await.is_err());
+        assert_eq!(server.run(retry(), &[]).await?, success);
         let after = f.output.metadata()?;
         assert_eq!(
             (before.ino(), before.modified()?),
@@ -430,6 +448,12 @@ async fn refresh_is_opt_in_and_requires_a_verified_library_copy() -> Result<(), 
         let saved = &catalog.items[0].editions[0].publications[0];
         assert_eq!(saved.state, SaveState::Saved);
         assert!(saved.needs_refresh);
+        // Switched off, the copy goes on waiting.
+        server.enable(false)?;
+        let (mut turn, told) = ((0, 0), mpsc::unbounded_channel().0);
+        let round = refresh::round(data.path(), &mut turn, &told);
+        assert_eq!(server.script(round, &[], |_| Ok(())).await??, Some(0));
+        server.enable(true)?;
         let retry = || Command::RetryRefresh(saved.id);
         let replies = [(ITEM, "200 OK", movie())];
         let revoked = server
@@ -455,6 +479,409 @@ async fn refresh_is_opt_in_and_requires_a_verified_library_copy() -> Result<(), 
                 .await
                 .is_err()
         );
+        Ok(())
+    })
+    .await
+}
+
+/// The next request and what it asks for.
+async fn heard(listener: &TcpListener) -> io::Result<(TcpStream, String)> {
+    let (mut socket, _) = timeout(Duration::from_secs(20), listener.accept()).await??;
+    let mut lines = BufReader::new(&mut socket).lines();
+    let first = lines.next_line().await?.unwrap_or_default();
+    while lines
+        .next_line()
+        .await?
+        .is_some_and(|line| !line.is_empty())
+    {}
+    Ok((socket, first))
+}
+
+async fn answer(mut socket: TcpStream, status: &str, body: &str) -> io::Result<()> {
+    let length = body.len();
+    let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {length}");
+    socket
+        .write_all(format!("{head}\r\n\r\n{body}").as_bytes())
+        .await
+}
+
+#[test]
+fn a_save_never_waits_for_plex_and_its_refresh_survives_a_restart() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let (f, server, saves) = runtime.block_on(async {
+        let app = boot(data.path().into()).await?;
+        app.scope(async || {
+            let f = Fixture::new().await?;
+            let server = Server::new(data.path(), &f).await?;
+            server.enable(true)?;
+            let outdated = f.approve(Proposal::Offset).await?;
+            let approval = f.approve(Proposal::Offset).await?;
+            Ok::<_, Error>((f, server, vec![reviewed(outdated), reviewed(approval)]))
+        })
+        .await
+    })?;
+    let start = || crate::Backend::start_in(data.path().into());
+    let run = |backend: &crate::Backend, command| runtime.block_on(backend.execute(command));
+    let copy = |catalog: Catalog| catalog.items[0].editions[0].publications[0].clone();
+
+    let backend = start()?;
+    // Plex hears about what was saved, also if the rest failed.
+    let partly = run(&backend, Command::Publish(saves));
+    assert!(matches!(partly, Err(Error::Partial { failed: 1, .. })));
+    let saved = copy(run(&backend, Command::List)?);
+    assert!(saved.state == SaveState::Saved && saved.needs_refresh);
+    let (silent, asked) = runtime.block_on(heard(&server.listener))?;
+    assert_eq!(asked, ITEM);
+    // Plex has not answered yet. Work on the folders goes on.
+    assert!(copy(run(&backend, Command::Rescan(f.folder))?).needs_refresh);
+    // It was done during a round, so the next one starts without a pause.
+    let ended = Instant::now();
+    drop(silent);
+    let (silent, asked) = runtime.block_on(heard(&server.listener))?;
+    assert_eq!(asked, ITEM);
+    assert!(ended.elapsed() < refresh::PAUSES[0]);
+    drop(backend);
+    drop(silent);
+
+    let backend = start()?;
+    let told = runtime.block_on(async {
+        for (expected, body) in [(ITEM, movie().to_string()), (PUT, String::new())] {
+            let (socket, asked) = heard(&server.listener).await?;
+            assert_eq!(asked, expected);
+            answer(socket, "200 OK", &body).await?;
+        }
+        let told = timeout(Duration::from_secs(20), backend.refreshed()).await?;
+        Ok::<_, io::Error>(told)
+    })?;
+    let refreshed = copy(run(&backend, Command::List)?);
+    assert_eq!(told, Some(refreshed.id));
+    assert!(refreshed.refreshed && !refreshed.needs_refresh);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_undone_or_forgotten_while_plex_thinks_is_not_refreshed() -> Result<(), Error> {
+    struct Slow(Mutex<Option<Command>>);
+    impl Plex for Slow {
+        fn verify<'a>(&'a self, _: &'a Path, _: &'a refresh::Item) -> refresh::Request<'a> {
+            Box::pin(async {
+                let command = self.0.lock().map_err(|_| ())?.take().ok_or(())?;
+                execute(command).await.map(|_| ()).map_err(|_| ())
+            })
+        }
+        fn refresh(&self, _: u64) -> refresh::Request<'_> {
+            panic!("Refreshed a copy that is gone")
+        }
+    }
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        for undo in [true, false] {
+            let f = Fixture::new().await?;
+            let server = Server::new(data.path(), &f).await?;
+            server.enable(true)?;
+            let catalog = execute(save(f.approve(Proposal::Offset).await?)).await?;
+            let editions = catalog.items.iter().flat_map(|item| &item.editions);
+            let mut copies = editions.flat_map(|edition| &edition.publications);
+            let copy = copies.find(|copy| copy.needs_refresh);
+            let id = copy.ok_or(Error::Invalid("Missing copy"))?.id;
+            let command = if undo {
+                Command::Undo(vec![id])
+            } else {
+                Command::Forget(f.folder)
+            };
+            let slow = Slow(Mutex::new(Some(command)));
+            assert!(refresh::request(id, &slow).await.is_err());
+            assert_eq!(f.output.exists(), !undo);
+        }
+        let (mut turn, told) = ((0, 0), mpsc::unbounded_channel().0);
+        let round = refresh::round(data.path(), &mut turn, &told);
+        assert_eq!(round.await?, None, "No copy waits any more");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_retry_has_nothing_left_to_do_if_the_background_was_first() -> Result<(), Error> {
+    struct Overtaken;
+    impl Plex for Overtaken {
+        fn verify<'a>(&'a self, _: &'a Path, _: &'a refresh::Item) -> refresh::Request<'a> {
+            Box::pin(async {
+                let told = db::query!("UPDATE publications SET refresh='sent'");
+                told.update().await.map(|_| ()).map_err(|_| ())
+            })
+        }
+        fn refresh(&self, _: u64) -> refresh::Request<'_> {
+            panic!("Refreshed a copy twice")
+        }
+    }
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let server = Server::new(data.path(), &f).await?;
+        server.enable(true)?;
+        let catalog = execute(save(f.approve(Proposal::Offset).await?)).await?;
+        let id = catalog.items[0].editions[0].publications[0].id;
+        let retry = || crate::catalog::execute_with(Command::RetryRefresh(id), Some(&Overtaken));
+        assert!(retry().await?.items[0].editions[0].publications[0].refreshed);
+        // An undone copy is not one that Plex has.
+        let undone = execute(Command::Undo(vec![id])).await?;
+        assert!(retry().await.is_err());
+        let mut noted = undone.clone();
+        noted.note_refreshed(&[id].into());
+        assert_eq!(noted, undone);
+        Ok(())
+    })
+    .await
+}
+
+/// Films with the Plex keys 1, 2 and so on. Each has a saved copy that Plex has to hear about.
+async fn waiting(data: &Path, plex: &TcpListener, count: u64) -> Result<Vec<Fixture>, Error> {
+    let url = format!("http://{}", plex.local_addr()?);
+    let (mut films, mut mappings) = (vec![], vec![]);
+    for key in 1..=count {
+        let f = Fixture::new().await?;
+        let folder = format!("/mapped/{key}");
+        let item = json!({
+            "server":url, "section":7, "remote":format!("{folder}/Film (2025).mkv"),
+            "id":{"rating_key":key, "media":52, "part":95}, "edition_title":"Original",
+            "lookup":{"title":"Film", "year":2025}
+        });
+        let (id, item) = (f.edition, item.to_string());
+        db::query!("UPDATE editions SET plex_edition={item} WHERE id={id}")
+            .update()
+            .await?;
+        mappings.push(json!({
+            "local":f.root.path(), "server":folder, "section":7, "kind":"movie"
+        }));
+        films.push(f);
+    }
+    let sources = json!({"plex":{"url":url, "mappings":mappings}});
+    private(&data.join("sources.json"), &sources.to_string())?;
+    private(&data.join("plex.token"), "fixture-token")?;
+    private(&data.join("workflow.json"), r#"{"refresh":true}"#)?;
+    for f in &films {
+        execute(save(f.approve(Proposal::Offset).await?)).await?;
+    }
+    Ok(films)
+}
+
+/// The next request in short, as "GET 1".
+async fn heard_short(plex: &TcpListener) -> io::Result<(TcpStream, String)> {
+    let (socket, asked) = heard(plex).await?;
+    let mut words = asked.split(['/', ' ']);
+    let (verb, key) = (words.next(), words.nth(3));
+    let short = [verb, key].map(Option::unwrap_or_default).join(" ");
+    Ok((socket, short))
+}
+
+/// Answer the next request. Plex refuses those in `refused`.
+async fn serve(plex: &TcpListener, refused: &[&str]) -> io::Result<String> {
+    let (socket, asked) = heard_short(plex).await?;
+    let key = &asked[4..];
+    if refused.contains(&asked.as_str()) {
+        answer(socket, "404 Not Found", "").await?;
+    } else {
+        let mut film = movie();
+        let row = &mut film["MediaContainer"]["Metadata"][0];
+        row["ratingKey"] = json!(key);
+        row["Media"][0]["Part"][0]["file"] = json!(format!("/mapped/{key}/Film (2025).mkv"));
+        answer(socket, "200 OK", &film.to_string()).await?;
+    }
+    Ok(asked)
+}
+
+#[tokio::test]
+async fn a_silent_plex_is_asked_again_and_one_copy_never_holds_up_the_others() -> Result<(), Error>
+{
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _films = waiting(data.path(), &listener, 3).await?;
+        let mut shown = execute(Command::List).await?;
+        let (told, mut news) = mpsc::unbounded_channel();
+        let plex = async {
+            let mut all = vec![];
+            for _ in 0..2 {
+                let (silent, asked) = heard_short(&listener).await?;
+                tokio::time::sleep(refresh::SILENCE + Duration::from_millis(100)).await;
+                drop(silent);
+                // The others are not asked for now either.
+                let early = timeout(Duration::from_millis(100), listener.accept()).await;
+                assert!(early.is_err());
+                all.push(asked);
+            }
+            for _ in 0..5 {
+                all.push(serve(&listener, &["GET 2"]).await?);
+            }
+            for expected in [Some(3), Some(1)] {
+                let told = timeout(Duration::from_secs(20), news.recv()).await?;
+                assert_eq!(told, expected);
+            }
+            Ok::<_, io::Error>(all)
+        };
+        let pauses = [Duration::from_millis(300)];
+        let lane = refresh::supervise(
+            app.clone(),
+            data.path().into(),
+            &pauses,
+            Arc::default(),
+            told,
+        );
+        let all = tokio::select! {
+            () = lane => panic!("The supervisor ended"),
+            result = plex => result?,
+        };
+        let then = ["GET 3", "PUT 3", "GET 1", "PUT 1", "GET 2"];
+        assert_eq!(all, [&["GET 1", "GET 2"], &then[..]].concat());
+        let waiting = db::query!("SELECT id FROM publications WHERE refresh != 'sent'");
+        assert_eq!(waiting.scalar::<i64>().await?, Some(2));
+        // The window has to look as if it had read the library again.
+        shown.note_refreshed(&[1, 3].into());
+        assert_eq!(shown, execute(Command::List).await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn pauses_grow_until_plex_takes_a_copy_or_the_user_does_something() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _films = waiting(data.path(), &listener, 2).await?;
+        let wake = Arc::new(Notify::new());
+        let (told, mut news) = mpsc::unbounded_channel();
+        let round = async |refused: &[&str], expected: &[&str]| {
+            for expected in expected {
+                assert_eq!(serve(&listener, refused).await?, *expected);
+            }
+            Ok::<_, io::Error>(())
+        };
+        let plex = async {
+            let none = ["GET 1", "GET 2"];
+            round(&none, &none).await?;
+            round(&none, &none).await?;
+            // The second pause is an hour long.
+            let early = timeout(Duration::from_secs(1), listener.accept()).await;
+            assert!(early.is_err());
+            // A save ends it, and the next pause is short again.
+            wake.notify_one();
+            let one = ["GET 1", "PUT 1", "GET 2"];
+            round(&["PUT 1", "GET 2"], &one).await?;
+            // Plex refused that refresh, so nobody hears about it and it is asked again.
+            assert!(news.try_recv().is_err());
+            round(&["GET 2"], &one).await?;
+            assert_eq!(news.try_recv(), Ok(1));
+            // The pause after a success is short too.
+            round(&["GET 2"], &["GET 2"]).await
+        };
+        let pauses = [Duration::from_millis(20), Duration::from_hours(1)];
+        let lane = refresh::supervise(app.clone(), data.path().into(), &pauses, wake.clone(), told);
+        tokio::select! {
+            () = lane => panic!("The supervisor ended"),
+            result = plex => Ok(result?),
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn only_one_window_asks_plex_at_a_time() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let f = Fixture::new().await?;
+        let server = Server::new(data.path(), &f).await?;
+        server.enable(true)?;
+        execute(save(f.approve(Proposal::Offset).await?)).await?;
+        let other = fs::File::create(data.path().join("refresh.lock"))?;
+        other.lock()?;
+        let (mut turn, told) = ((0, 0), mpsc::unbounded_channel().0);
+        let round = refresh::round(data.path(), &mut turn, &told);
+        assert_eq!(server.script(round, &[], |_| Ok(())).await??, Some(0));
+        other.unlock()?;
+        let replies = [(ITEM, "200 OK", movie()), (PUT, "200 OK", Value::Null)];
+        let round = refresh::round(data.path(), &mut turn, &told);
+        let sent = server.script(round, &replies, |_| {
+            assert!(other.try_lock().is_err());
+            Ok(())
+        });
+        assert_eq!(sent.await??, Some(1));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_save_ends_a_round_and_comes_first_in_the_next() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _films = waiting(data.path(), &listener, 4).await?;
+        let new = db::query!("UPDATE publications SET refresh=NULL WHERE id > 2");
+        new.update().await?;
+        let (mut turn, told) = ((0, 0), mpsc::unbounded_channel().0);
+        let plex = async {
+            let (socket, asked) = heard_short(&listener).await?;
+            let new = db::query!("UPDATE publications SET refresh='pending' WHERE id > 2");
+            new.update().await?;
+            answer(socket, "404 Not Found", "").await?;
+            Ok::<_, Error>(asked)
+        };
+        let round = refresh::round(data.path(), &mut turn, &told);
+        let (sent, asked) = tokio::join!(round, plex);
+        assert_eq!((sent?, asked?.as_str()), (Some(0), "GET 1"));
+        let plex = async {
+            // A slow answer is not a silence, also not for the copies after it.
+            tokio::time::sleep(refresh::SILENCE + Duration::from_millis(100)).await;
+            let mut films = String::new();
+            for _ in 0..7 {
+                films += &serve(&listener, &["GET 2"]).await?[4..];
+            }
+            Ok::<_, io::Error>(films)
+        };
+        let round = refresh::round(data.path(), &mut turn, &told);
+        let (sent, films) = tokio::join!(round, plex);
+        assert_eq!((sent?, films?.as_str()), (Some(3), "3344211"));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_round_that_fails_is_not_the_last() -> Result<(), Error> {
+    let data = tempfile::tempdir()?;
+    let app = boot(data.path().into()).await?;
+    app.scope(async || {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let _films = waiting(data.path(), &listener, 1).await?;
+        let lock = data.path().join("refresh.lock");
+        fs::create_dir(&lock)?;
+        let plex = async {
+            let early = timeout(Duration::from_millis(300), listener.accept()).await;
+            assert!(early.is_err(), "Asked without the lock");
+            fs::remove_dir(&lock)?;
+            serve(&listener, &[]).await
+        };
+        let pauses = [Duration::from_millis(20)];
+        let lane = refresh::supervise(
+            app.clone(),
+            data.path().into(),
+            &pauses,
+            Arc::default(),
+            mpsc::unbounded_channel().0,
+        );
+        tokio::select! {
+            () = lane => panic!("The supervisor ended"),
+            asked = plex => assert_eq!(asked?, "GET 1"),
+        }
         Ok(())
     })
     .await

@@ -106,6 +106,8 @@ pub struct Library {
     request: Request,
     folder_work: Option<FolderWork>,
     refresh_pending: bool,
+    /// Saved copies Plex was told about in the background.
+    refreshed: HashSet<i64>,
     poll: Option<Task<()>>,
     error: Option<String>,
 }
@@ -150,6 +152,7 @@ impl Library {
             request: Request::Idle,
             folder_work: None,
             refresh_pending: false,
+            refreshed: HashSet::new(),
             poll: None,
             error: None,
         };
@@ -158,6 +161,7 @@ impl Library {
             .filter(|arg| !arg.as_encoded_bytes().starts_with(b"-"))
             .map(PathBuf::from);
         view.send(Command::List, cx);
+        Self::follow_refreshes(cx);
         if let Some(path) = path {
             let resolve = cx.background_executor().spawn(async move {
                 let is_dir = path.is_dir();
@@ -180,6 +184,22 @@ impl Library {
             };
         }
         view
+    }
+
+    /// Plex hears about saved copies in the background. Show it without reading the library again.
+    fn follow_refreshes(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(refreshed) = this.update(cx, |view, _| view.backend.refreshed())
+                && let Some(copy) = refreshed.await
+            {
+                let _ = this.update(cx, |view, cx| {
+                    view.refreshed.insert(copy);
+                    view.shelf.catalog.note_refreshed(&view.refreshed);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn load_preferences(backend: &Backend, cx: &mut Context<Self>) -> Preferences {
@@ -239,8 +259,10 @@ impl Library {
             && self.ticking.is_none()
     }
 
-    fn receive(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
+    fn receive(&mut self, mut catalog: Catalog, cx: &mut Context<Self>) {
         self.loaded = true;
+        // Plex may have been told while the library was read.
+        catalog.note_refreshed(&self.refreshed);
         if catalog != self.shelf.catalog {
             let finished = self.shelf.catalog.active && !catalog.active && !catalog.paused;
             self.shelf = Shelf::new(catalog);

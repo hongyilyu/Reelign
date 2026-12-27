@@ -89,7 +89,7 @@ The [server API reference](https://developer.plex.tv/pms/) gives no reliable rea
 
 Enable **Refresh the exact Plex item after saving** separately from library search. The check must have resolved an exact Plex match. After verifying the installed library copy, Reelign checks the mapping, server, section, title or episode, media and part again. If the metadata omits the section, Reelign also checks the section listing. It requests `PUT /library/metadata/{ratingKey}/refresh` for that one item. Local exports do not request refreshes. The token must allow item refresh and the server must be able to read the file.
 
-If the request is pending after a failure or restart, check the mapping, credentials and file, then choose **Retry Plex refresh** in **Files and details**. A lost response can mean the server already received the request. Retry may repeat the request. It never saves the subtitle again. These checks use local server doubles. Live refresh and player pickup remain unverified.
+The save does not wait for this. If the request fails or Reelign is closed first, it stays pending and Reelign asks again by itself, at most an hour later. To ask at once, check the mapping, credentials and file, then choose **Retry Plex refresh** in **Files and details**. A lost response can mean the server already received the request. Asking again may repeat it, but never saves the subtitle again. These checks use local server doubles. Live refresh and player pickup remain unverified.
 
 ## What comes with the app
 

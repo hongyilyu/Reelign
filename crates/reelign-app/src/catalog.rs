@@ -25,8 +25,8 @@ pub use model::{
     AiTiming, Catalog, Change, Command, Doubt, Edition, Episode, Fix, Gap, Inspection, Item, Line,
     Needs, Outcome, Place, Preview, Problem, Question, Untimed, Verdict,
 };
-pub(crate) use publication::marked;
 pub use publication::{Approval, Proposal, Publication, Save, SaveState};
+pub(crate) use publication::{REFRESH_PAUSES, marked, supervise_refreshes};
 pub use series::{Series, Shared};
 pub use targets::Target;
 #[cfg(test)]

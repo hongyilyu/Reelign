@@ -6,6 +6,7 @@ mod proposal;
 use proposal::render;
 mod refresh;
 pub(super) use proposal::read_checked;
+pub(crate) use refresh::{PAUSES as REFRESH_PAUSES, supervise as supervise_refreshes};
 pub(super) use refresh::{Plex, configured};
 mod source;
 pub(super) use files::{STALE, sha256};
@@ -516,6 +517,7 @@ fn export_name(video: &Path, token: &str) -> OsString {
     name
 }
 
+/// `plex` is there if refreshes are on. It hears about the copy after the save.
 pub(super) async fn publish(fix: Fix, plex: Option<&dyn Plex>) -> Result<(), Error> {
     let Fix { approval, save, .. } = fix;
     recover_pending(approval.id, save == Save::Export).await?;
@@ -551,12 +553,6 @@ pub(super) async fn publish(fix: Fix, plex: Option<&dyn Plex>) -> Result<(), Err
             return Ok(());
         }
         return Err(error);
-    }
-    if let Some(client) = plex.filter(|_| plan.plex_item.is_some()) {
-        // The journal keeps this independently retryable. Never print paths, tokens or responses.
-        if refresh::request(record.id, client).await.is_err() {
-            eprintln!("Plex refresh pending. Could not verify the saved copy and Plex item.");
-        }
     }
     Ok(())
 }
@@ -714,13 +710,16 @@ pub(super) async fn release_deleted(root: i64) -> Result<(), Error> {
 }
 
 pub(super) async fn retry_refresh(id: i64, plex: Option<&dyn Plex>) -> Result<(), Error> {
-    refresh::request(
-        id,
-        plex.ok_or(Error::Invalid(
-            "Reconnect the verified Plex server to retry.",
-        ))?,
-    )
-    .await
+    let plex = plex.ok_or(Error::Invalid(
+        "Reconnect the verified Plex server to retry.",
+    ))?;
+    let Err(error) = refresh::request(id, plex).await else {
+        return Ok(());
+    };
+    // The background may have told Plex first. Then there is nothing left to do.
+    let sent =
+        db::query!("SELECT 1 FROM publications WHERE id={id} AND state='saved' AND refresh='sent'");
+    sent.scalar::<i64>().await?.map(|_| ()).ok_or(error)
 }
 
 async fn install(plan: &Plan, record: &mut Record) -> Result<(), Error> {
